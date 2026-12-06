@@ -21,7 +21,7 @@ def test_liveness_does_not_need_a_connection_and_shutdown_disposes_pool(monkeypa
         response = client.get("/health")
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
-        assert set(client.get("/openapi.json").json()["paths"]) == {"/health", "/health/db"}
+        assert {"/health", "/health/db"} <= client.get("/openapi.json").json()["paths"].keys()
     connect.assert_not_called()
     dispose.assert_called_once()
 

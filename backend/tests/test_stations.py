@@ -1,0 +1,257 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import stations
+from app.db.session import get_db
+from app.main import app
+from app.models.tables import Alert, Base, RainReading, Station, WaterLevelReading
+
+NOW = datetime(2026, 12, 6, 1, tzinfo=UTC)
+START = "2026-12-06T00:58:00Z"
+END = "2026-12-06T00:59:00Z"
+BOUNDS = {"start": START, "end": END}
+
+
+def water_reading(device_id, seconds_ago, water_level):
+    return WaterLevelReading(
+        device_id=device_id,
+        water_level=water_level,
+        rssi=-55,
+        uptime_ms=4_294_967_295,
+        timestamp=NOW - timedelta(seconds=seconds_ago),
+    )
+
+
+def rain_reading(device_id, seconds_ago, rain_mm):
+    return RainReading(
+        device_id=device_id,
+        rain_mm=rain_mm,
+        rain_rate=16.76 if rain_mm else 0,
+        timestamp=NOW - timedelta(seconds=seconds_ago),
+    )
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(stations, "datetime", Mock(now=Mock(return_value=NOW)))
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    with factory.begin() as db:
+        db.add_all([
+            Station(device_id="empty"),
+            Station(device_id="live", mqtt_online=True, last_heartbeat_at=NOW - timedelta(seconds=89)),
+            Station(
+                device_id="timed-out",
+                mqtt_online=True,
+                last_heartbeat_at=NOW - timedelta(seconds=90),
+                status_at=NOW - timedelta(seconds=1),  # A retained replay does not extend the timer.
+            ),
+            Station(
+                device_id="last-will",
+                mqtt_online=False,
+                last_heartbeat_at=NOW - timedelta(seconds=30),
+                status_at=NOW,
+                fw="0.1.0",
+                rssi=-72,
+                uptime_ms=180_000,
+                water_sensor_status="DEGRADED",
+                rain_sensor_status="ERROR",
+            ),
+            Station(device_id="telemetry-only"),
+            Station(device_id="rain-only"),
+            Station(device_id="retained-only", status_at=NOW, fw="0.1.0", rain_sensor_status="HEALTHY"),
+        ])
+        db.flush()
+        db.add_all([
+            water_reading("last-will", 60, 42.5),
+            water_reading("last-will", 30, 50.0),
+            water_reading("last-will", 121, 27.0),
+            water_reading("last-will", 120, 32.0),
+            water_reading("last-will", 90, 38.0),
+            water_reading("last-will", 30, 51.0),
+            water_reading("live", 80, 99.0),
+            water_reading("telemetry-only", 0, 21.0),
+            rain_reading("last-will", 75, 0.56),
+            rain_reading("last-will", 15, 1.68),
+            rain_reading("last-will", 121, 0),
+            rain_reading("last-will", 120, 0),
+            rain_reading("last-will", 15, 1.96),
+            rain_reading("live", 60, 2.24),
+            rain_reading("rain-only", 0, 0),
+            Alert(device_id="last-will", level="watch", water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
+            Alert(device_id="last-will", level="warning", water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
+            Alert(device_id="live", level="danger", water_level=80.0, timestamp=NOW),
+        ])
+
+    def override_db():
+        with factory() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
+    try:
+        with TestClient(app) as http:
+            yield http
+    finally:
+        engine.dispose()
+
+
+def test_station_list_reports_current_connectivity(client):
+    response = client.get("/stations")
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert {item["device_id"]: item["online"] for item in items} == {
+        "empty": False, "live": True, "timed-out": False, "last-will": False,
+        "telemetry-only": False, "rain-only": False, "retained-only": False,
+    }
+    assert next(item for item in items if item["device_id"] == "live") == {
+        "device_id": "live", "online": True, "last_heartbeat_at": "2026-12-06T00:58:31Z",
+    }
+
+
+def test_latest_returns_newest_reading_of_each_sensor_even_offline(client):
+    response = client.get("/stations/last-will/latest")
+    assert response.status_code == 200
+    assert response.json() == {
+        "device_id": "last-will",
+        "water": {"water_level": 51.0, "rssi": -55, "uptime_ms": 4_294_967_295, "timestamp": "2026-12-06T00:59:30Z"},
+        "rain": {"rain_mm": 1.96, "rain_rate": 16.76, "rssi": None, "uptime_ms": None, "timestamp": "2026-12-06T00:59:45Z"},
+    }
+
+
+@pytest.mark.parametrize("device_id, present, absent", [("telemetry-only", "water", "rain"), ("rain-only", "rain", "water")])
+def test_latest_and_history_with_readings_from_only_one_sensor(client, device_id, present, absent):
+    response = client.get(f"/stations/{device_id}/latest")
+    assert response.status_code == 200
+    latest = response.json()
+    assert latest["device_id"] == device_id
+    assert latest[present]["timestamp"] == "2026-12-06T01:00:00Z"
+    assert latest[absent] is None
+    if present == "rain":
+        assert latest["rain"]["rain_mm"] == 0
+
+    history = client.get(f"/stations/{device_id}/history", params={"start": START, "end": NOW.isoformat()})
+    assert history.status_code == 200
+    assert history.json() == {"device_id": device_id, present: [latest[present]], absent: []}
+
+
+def test_history_filters_station_and_includes_bounds_in_time_order(client):
+    response = client.get("/stations/last-will/history", params=BOUNDS)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["device_id"] == "last-will"
+    assert [(item["timestamp"], item["water_level"]) for item in data["water"]] == [
+        (START, 32.0),
+        ("2026-12-06T00:58:30Z", 38.0),
+        (END, 42.5),
+    ]
+    assert [(item["timestamp"], item["rain_mm"]) for item in data["rain"]] == [
+        (START, 0.0),
+        ("2026-12-06T00:58:45Z", 0.56),
+    ]
+
+
+def test_history_allows_equal_bounds_and_utc_offset(client):
+    response = client.get("/stations/last-will/history", params={"start": END, "end": "2026-12-06T00:59:00+00:00"})
+    assert response.status_code == 200
+    assert [item["timestamp"] for item in response.json()["water"]] == [END]
+    assert response.json()["rain"] == []
+
+
+def test_status_preserves_metadata_after_offline_status(client):
+    response = client.get("/stations/last-will/status")
+    assert response.status_code == 200
+    assert response.json() == {
+        "device_id": "last-will", "online": False, "last_heartbeat_at": "2026-12-06T00:59:30Z",
+        "fw": "0.1.0", "uptime_ms": 180_000, "rssi": -72,
+        "sensors": {"water_level": "DEGRADED", "rain": "ERROR"}, "timestamp": "2026-12-06T01:00:00Z",
+    }
+
+
+def test_heartbeat_expiry_and_retained_status(client):
+    assert client.get("/stations/live/status").json()["online"] is True
+    timed_out = client.get("/stations/timed-out/status").json()
+    assert timed_out["online"] is False
+    assert timed_out["last_heartbeat_at"] == "2026-12-06T00:58:30Z"
+    assert timed_out["timestamp"] == "2026-12-06T00:59:59Z"
+    retained_only = client.get("/stations/retained-only/status").json()
+    assert retained_only["online"] is False
+    assert retained_only["last_heartbeat_at"] is None
+    assert retained_only["sensors"] == {"water_level": None, "rain": "HEALTHY"}
+
+
+def test_telemetry_alone_never_supplies_status(client):
+    response = client.get("/stations/telemetry-only/status")
+    assert response.status_code == 200
+    assert response.json() == {
+        "device_id": "telemetry-only", "online": False, "last_heartbeat_at": None,
+        "fw": None, "uptime_ms": None, "rssi": None,
+        "sensors": {"water_level": None, "rain": None}, "timestamp": None,
+    }
+
+
+def test_alerts_are_station_specific_and_newest_first(client):
+    response = client.get("/stations/last-will/alerts")
+    assert response.status_code == 200
+    assert response.json() == {"items": [
+        {"device_id": "last-will", "level": "warning", "water_level": 51.0, "timestamp": "2026-12-06T00:59:30Z"},
+        {"device_id": "last-will", "level": "watch", "water_level": 32.0, "timestamp": START},
+    ]}
+
+
+@pytest.mark.parametrize("resource", ["latest", "status", "history", "alerts"])
+def test_unknown_station_returns_404(client, resource):
+    params = BOUNDS if resource == "history" else None
+    response = client.get(f"/stations/unknown/{resource}", params=params)
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Station not found"}
+
+
+def test_station_without_readings_or_alerts(client):
+    latest = client.get("/stations/empty/latest")
+    assert latest.status_code == 404
+    assert latest.json() == {"detail": "Telemetry not found"}
+    history = client.get("/stations/empty/history", params=BOUNDS)
+    assert history.status_code == 200
+    assert history.json() == {"device_id": "empty", "water": [], "rain": []}
+    alerts = client.get("/stations/empty/alerts")
+    assert alerts.status_code == 200
+    assert alerts.json() == {"items": []}
+
+
+@pytest.mark.parametrize("params", [
+    {"start": START},
+    {"end": END},
+    {"start": END, "end": START},
+    {"start": "2026-02-30T01:00:00Z", "end": END},
+    {"start": "2026-12-06T00:58:00", "end": END},
+    {"start": "2026-12-06T07:58:00+07:00", "end": END},
+    {"start": "0", "end": END},
+])
+def test_invalid_history_range_returns_validation_details(client, params):
+    response = client.get("/stations/last-will/history", params=params)
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_database_errors_return_safe_503_without_breaking_health(monkeypatch):
+    db = Mock(spec=Session)
+    secret = "postgresql://test:unit-test-secret@localhost/test"
+    error = OperationalError("SELECT 1", {}, Exception(secret))
+    db.execute.side_effect = db.scalar.side_effect = db.get.side_effect = error
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+
+    with TestClient(app) as client:
+        for path in ("", "/demo/latest", "/demo/status", "/demo/history", "/demo/alerts"):
+            params = BOUNDS if path.endswith("/history") else None
+            response = client.get(f"/stations{path}", params=params)
+            assert response.status_code == 503
+            assert response.json() == {"detail": "Database unavailable"}
+        assert client.get("/health").status_code == 200
