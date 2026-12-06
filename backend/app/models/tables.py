@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, false
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
@@ -19,12 +19,19 @@ def _text_enum(enum: type[StrEnum], constraint_name: str) -> Enum:
     )
 
 
+def _measurement_check(column: str, name: str) -> CheckConstraint:
+    # Subtracting a finite number from itself yields zero. NaN and infinities
+    # yield NaN in PostgreSQL and NULL in SQLite.
+    return CheckConstraint(f"{column} >= 0 AND COALESCE({column} - {column}, -1) = 0", name=name)
+
+
 class Base(DeclarativeBase):
     pass
 
 
 class Station(Base):
     __tablename__ = "stations"
+    __table_args__ = (CheckConstraint("uptime_ms >= 0", name="ck_stations_uptime_ms"),)
 
     device_id: Mapped[str] = mapped_column(primary_key=True)
     # Live online status sets this flag, and offline status clears it. Online replays only update metadata.
@@ -44,7 +51,11 @@ class Station(Base):
 
 class WaterLevelReading(Base):
     __tablename__ = "water_level_readings"
-    __table_args__ = (Index("ix_water_level_readings_device_timestamp", "device_id", "timestamp", "id"),)
+    __table_args__ = (
+        _measurement_check("water_level", "ck_water_level_readings_water_level"),
+        CheckConstraint("uptime_ms >= 0", name="ck_water_level_readings_uptime_ms"),
+        Index("ix_water_level_readings_device_timestamp", "device_id", "timestamp", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id"))
@@ -52,12 +63,16 @@ class WaterLevelReading(Base):
     rssi: Mapped[int | None]
     uptime_ms: Mapped[int | None] = mapped_column(BigInteger)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    legacy_telemetry_id: Mapped[int | None] = mapped_column(unique=True)
 
 
 class RainReading(Base):
     __tablename__ = "rain_readings"
-    __table_args__ = (Index("ix_rain_readings_device_timestamp", "device_id", "timestamp", "id"),)
+    __table_args__ = (
+        _measurement_check("rain_mm", "ck_rain_readings_rain_mm"),
+        _measurement_check("rain_rate", "ck_rain_readings_rain_rate"),
+        CheckConstraint("uptime_ms >= 0", name="ck_rain_readings_uptime_ms"),
+        Index("ix_rain_readings_device_timestamp", "device_id", "timestamp", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id"))
@@ -66,12 +81,14 @@ class RainReading(Base):
     rssi: Mapped[int | None]
     uptime_ms: Mapped[int | None] = mapped_column(BigInteger)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    legacy_telemetry_id: Mapped[int | None] = mapped_column(unique=True)
 
 
 class Alert(Base):
     __tablename__ = "alerts"
-    __table_args__ = (Index("ix_alerts_device_timestamp", "device_id", "timestamp", "id"),)
+    __table_args__ = (
+        _measurement_check("water_level", "ck_alerts_water_level"),
+        Index("ix_alerts_device_timestamp", "device_id", "timestamp", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id"))

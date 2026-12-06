@@ -10,7 +10,7 @@ from app.services import stations as station_service
 router = APIRouter(
     prefix="/stations",
     tags=["Stations"],
-    responses={503: {"description": "Database unavailable"}},
+    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable"}},
 )
 DbSession = Annotated[Session, Depends(get_db)]
 
@@ -20,7 +20,7 @@ def list_stations(db: DbSession) -> StationList:
     return station_service.list_stations(db)
 
 
-@router.get("/{device_id}/latest", responses={404: {"description": "Station or telemetry not found"}})
+@router.get("/{device_id}/latest", responses={404: {"description": "Station not found"}})
 def latest(device_id: str, db: DbSession) -> LatestReadings:
     return station_service.latest(db, device_id)
 

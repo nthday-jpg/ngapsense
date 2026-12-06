@@ -1,38 +1,30 @@
-import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Self
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, model_validator
 
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 
-UTC_TIMESTAMP_PATTERN = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|\+00:00)"
-)
-
-
 def as_utc(value: datetime) -> datetime:
-    return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:
+        raise ValueError("Timestamp is outside the supported UTC range") from None
 
 
-def require_utc_timestamp(value: object) -> str:
-    if not isinstance(value, str) or UTC_TIMESTAMP_PATTERN.fullmatch(value) is None:
-        raise ValueError("Use an RFC 3339 timestamp in UTC, for example 2026-12-06T01:00:00Z")
-    return value
-
-
-UtcTimestamp = Annotated[datetime, AfterValidator(as_utc)]
-UtcQueryTimestamp = Annotated[AwareDatetime, BeforeValidator(require_utc_timestamp)]
+UtcTimestamp = Annotated[AwareDatetime, AfterValidator(as_utc)]
 
 
 class HistoryRange(BaseModel):
-    start: UtcQueryTimestamp
-    end: UtcQueryTimestamp
+    start: UtcTimestamp
+    end: UtcTimestamp
 
     @model_validator(mode="after")
-    def validate_order(self) -> Self:
+    def validate_range(self) -> Self:
         if self.start > self.end:
             raise ValueError("start must be earlier than or equal to end")
+        if self.end - self.start > timedelta(hours=24):
+            raise ValueError("Maximum range is 24 hours")
         return self
 
 

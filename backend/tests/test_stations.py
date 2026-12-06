@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import DateTime, create_engine
+from sqlalchemy.dialects.sqlite import DATETIME
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -40,9 +42,13 @@ def rain_reading(device_id, seconds_ago, rain_mm):
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(stations, "datetime", Mock(now=Mock(return_value=NOW)))
+def station_db():
+    class SQLiteTestDateTime(DATETIME):
+        # SQLite drops offsets by default. All fixture times are UTC.
+        _storage_format = DATETIME._storage_format + "+00:00"
+
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine.dialect.colspecs = {**engine.dialect.colspecs, DateTime: SQLiteTestDateTime}
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine)
     with factory.begin() as db:
@@ -92,16 +98,23 @@ def client(monkeypatch):
             Alert(device_id="live", level=AlertLevel.DANGER, water_level=80.0, timestamp=NOW),
         ])
 
+    try:
+        yield factory
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def client(monkeypatch, station_db):
+    monkeypatch.setattr(stations, "datetime", Mock(now=Mock(return_value=NOW)))
+
     def override_db():
-        with factory() as db:
+        with station_db() as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
-    try:
-        with TestClient(app) as http:
-            yield http
-    finally:
-        engine.dispose()
+    with TestClient(app) as http:
+        yield http
 
 
 def test_station_list_reports_current_connectivity(client):
@@ -160,10 +173,22 @@ def test_history_filters_station_and_includes_bounds_in_time_order(client):
 
 
 def test_history_allows_equal_bounds_and_utc_offset(client):
-    response = client.get("/stations/last-will/history", params={"start": END, "end": "2026-12-06T00:59:00+00:00"})
+    response = client.get(
+        "/stations/last-will/history",
+        params={"start": "2026-12-06T07:59:00+07:00", "end": "2026-12-05T19:59:00-05:00"},
+    )
     assert response.status_code == 200
     assert [item["timestamp"] for item in response.json()["water"]] == [END]
     assert response.json()["rain"] == []
+
+
+def test_history_accepts_exactly_24_hours(client):
+    response = client.get(
+        "/stations/last-will/history",
+        params={"start": "2026-12-05T07:59:00+07:00", "end": END},
+    )
+    assert response.status_code == 200
+    assert response.json()["water"][-1]["timestamp"] == END
 
 
 def test_status_preserves_metadata_after_offline_status(client):
@@ -207,6 +232,21 @@ def test_alerts_are_station_specific_and_newest_first(client):
     ]}
 
 
+def test_alerts_return_only_100_latest_with_timestamp_ties(client, station_db):
+    with station_db.begin() as db:
+        db.add_all(
+            Alert(
+                device_id="live", level=AlertLevel.DANGER, water_level=80 + number,
+                timestamp=NOW + timedelta(seconds=number // 2),
+            )
+            for number in range(105)
+        )
+
+    response = client.get("/stations/live/alerts")
+    assert response.status_code == 200
+    assert [item["water_level"] for item in response.json()["items"]] == list(range(184, 84, -1))
+
+
 @pytest.mark.parametrize("resource", ["latest", "status", "history", "alerts"])
 def test_unknown_station_returns_404(client, resource):
     params = BOUNDS if resource == "history" else None
@@ -217,8 +257,8 @@ def test_unknown_station_returns_404(client, resource):
 
 def test_station_without_readings_or_alerts(client):
     latest = client.get("/stations/empty/latest")
-    assert latest.status_code == 404
-    assert latest.json() == {"detail": "Telemetry not found"}
+    assert latest.status_code == 200
+    assert latest.json() == {"device_id": "empty", "water": None, "rain": None}
     history = client.get("/stations/empty/history", params=BOUNDS)
     assert history.status_code == 200
     assert history.json() == {"device_id": "empty", "water": [], "rain": []}
@@ -233,8 +273,10 @@ def test_station_without_readings_or_alerts(client):
     {"start": END, "end": START},
     {"start": "2026-02-30T01:00:00Z", "end": END},
     {"start": "2026-12-06T00:58:00", "end": END},
-    {"start": "2026-12-06T07:58:00+07:00", "end": END},
-    {"start": "0", "end": END},
+    {"start": START, "end": "2026-12-06T00:59:00"},
+    {"start": "0001-01-01T00:00:00+07:00", "end": END},
+    {"start": "2026-12-05T07:58:59+07:00", "end": END},
+    {"start": "invalid", "end": END},
 ])
 def test_invalid_history_range_returns_validation_details(client, params):
     response = client.get("/stations/last-will/history", params=params)
@@ -242,10 +284,17 @@ def test_invalid_history_range_returns_validation_details(client, params):
     assert isinstance(response.json()["detail"], list)
 
 
-def test_database_errors_return_safe_503_without_breaking_health(monkeypatch):
+@pytest.mark.parametrize(("error_type", "driver_error", "expected", "detail"), [
+    (OperationalError, psycopg.errors.AdminShutdown, 503, "Database unavailable"),
+    (OperationalError, psycopg.errors.QueryCanceled, 500, "Internal server error"),
+    (ProgrammingError, psycopg.errors.UndefinedTable, 500, "Internal server error"),
+])
+def test_station_database_errors_have_safe_responses_and_logs(
+    monkeypatch, caplog, error_type, driver_error, expected, detail,
+):
     db = Mock(spec=Session)
     secret = "postgresql://test:unit-test-secret@localhost/test"
-    error = OperationalError("SELECT 1", {}, Exception(secret))
+    error = error_type("SELECT sensitive_sql", {"password": "private-param"}, driver_error(secret))
     db.execute.side_effect = db.scalar.side_effect = db.get.side_effect = error
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
 
@@ -253,6 +302,8 @@ def test_database_errors_return_safe_503_without_breaking_health(monkeypatch):
         for path in ("", "/demo/latest", "/demo/status", "/demo/history", "/demo/alerts"):
             params = BOUNDS if path.endswith("/history") else None
             response = client.get(f"/stations{path}", params=params)
-            assert response.status_code == 503
-            assert response.json() == {"detail": "Database unavailable"}
+            assert response.status_code == expected
+            assert response.json() == {"detail": detail}
         assert client.get("/health").status_code == 200
+    assert f"/stations/{{device_id}}/latest ({error_type.__name__}, SQLSTATE {driver_error.sqlstate})" in caplog.text
+    assert not any(value in caplog.text for value in (secret, "sensitive_sql", "private-param"))

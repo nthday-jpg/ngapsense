@@ -22,7 +22,7 @@ HEARTBEAT_TIMEOUT = timedelta(seconds=90)
 
 
 class StationDataNotFound(LookupError):
-    """The requested station or its telemetry is missing."""
+    """The requested station is missing."""
 
 
 def _current_online():
@@ -45,35 +45,19 @@ def list_stations(db: Session) -> StationList:
 
 
 def latest(db: Session, device_id: str) -> LatestReadings:
-    # Read the newest row from each series in the same database snapshot.
-    latest_water_id = (
-        select(WaterLevelReading.id)
-        .where(WaterLevelReading.device_id == Station.device_id)
+    _require_station(db, device_id)
+    water = db.scalar(
+        select(WaterLevelReading)
+        .where(WaterLevelReading.device_id == device_id)
         .order_by(WaterLevelReading.timestamp.desc(), WaterLevelReading.id.desc())
         .limit(1)
-        .correlate(Station)
-        .scalar_subquery()
     )
-    latest_rain_id = (
-        select(RainReading.id)
-        .where(RainReading.device_id == Station.device_id)
+    rain = db.scalar(
+        select(RainReading)
+        .where(RainReading.device_id == device_id)
         .order_by(RainReading.timestamp.desc(), RainReading.id.desc())
         .limit(1)
-        .correlate(Station)
-        .scalar_subquery()
     )
-    query = (
-        select(Station.device_id, WaterLevelReading, RainReading)
-        .outerjoin(WaterLevelReading, WaterLevelReading.id == latest_water_id)
-        .outerjoin(RainReading, RainReading.id == latest_rain_id)
-        .where(Station.device_id == device_id)
-    )
-    row = db.execute(query).one_or_none()
-    if row is None:
-        raise StationDataNotFound("Station not found")
-    _, water, rain = row
-    if water is None and rain is None:
-        raise StationDataNotFound("Telemetry not found")
     return LatestReadings(
         device_id=device_id,
         water=WaterLevelReadingResponse.model_validate(water) if water is not None else None,
@@ -119,5 +103,10 @@ def history(db: Session, device_id: str, bounds: HistoryRange) -> TelemetryHisto
 
 def alerts(db: Session, device_id: str) -> AlertList:
     _require_station(db, device_id)
-    query = select(Alert).where(Alert.device_id == device_id).order_by(Alert.timestamp.desc(), Alert.id.desc())
+    query = (
+        select(Alert)
+        .where(Alert.device_id == device_id)
+        .order_by(Alert.timestamp.desc(), Alert.id.desc())
+        .limit(100)
+    )
     return AlertList(items=[AlertEvent.model_validate(row) for row in db.scalars(query)])

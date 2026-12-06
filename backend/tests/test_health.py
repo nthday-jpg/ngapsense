@@ -4,7 +4,8 @@ from unittest.mock import Mock
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeoutError
+from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db, get_engine
@@ -46,7 +47,7 @@ def test_db_endpoint_success_failure_and_recovery_without_api_restart():
             assert client.get("/health/db").status_code == 200
             assert str(db.execute.call_args.args[0]) == "SELECT 1"
             db.execute.side_effect = OperationalError(
-                "SELECT 1", {}, Exception("postgresql://test:unit-test-secret@localhost/test")
+                "SELECT 1", {}, psycopg.errors.CannotConnectNow("postgresql://test:unit-test-secret@localhost/test")
             )
             response = client.get("/health/db")
             assert response.status_code == 503
@@ -57,6 +58,22 @@ def test_db_endpoint_success_failure_and_recovery_without_api_restart():
             assert client.get("/health/db").status_code == 200
     finally:
         app.dependency_overrides.clear()
+
+
+def test_database_health_returns_safe_500_for_programming_error(monkeypatch, caplog):
+    db = Mock(spec=Session)
+    db.execute.side_effect = ProgrammingError(
+        "SELECT private_query", {"password": "private-param"}, psycopg.errors.SyntaxError("private-message")
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    with TestClient(app) as client:
+        response = client.get("/health/db")
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Internal server error"}
+        assert client.get("/health").status_code == 200
+    assert "/health/db (ProgrammingError, SQLSTATE 42601)" in caplog.text
+    assert "private-" not in caplog.text
+    assert "private_query" not in caplog.text
 
 
 def test_pool_timeout_returns_503():
