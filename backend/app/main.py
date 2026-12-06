@@ -1,12 +1,13 @@
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.stations import router as stations_router
 from app.db.session import get_db, get_engine
 
 
@@ -21,6 +22,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
+app.include_router(stations_router)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error(_request: Request, _error: SQLAlchemyError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
 @app.get("/health")
