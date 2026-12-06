@@ -6,7 +6,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.session import get_session_factory
+from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
+from app.db.session import get_engine
 from app.models.tables import Alert, RainReading, Station, WaterLevelReading
 
 RAIN_MM_PER_TIP = 0.2794
@@ -18,7 +19,7 @@ def seed_station(
     last_reading_at: datetime,
     water_levels: list[float],
     tip_seconds: tuple[int, ...],
-    alert_samples: dict[int, str],
+    alert_samples: dict[int, AlertLevel],
 ) -> bool:
     # Claim the device ID before writing children, including when two runs overlap.
     statement = (
@@ -83,7 +84,7 @@ def main() -> None:
     now = datetime.now(UTC).replace(microsecond=0)
     offline_last_heartbeat = now - timedelta(minutes=5)
     try:
-        with get_session_factory().begin() as db:
+        with Session(get_engine()) as db, db.begin():
             online_added = seed_station(
                 db,
                 Station(
@@ -94,13 +95,13 @@ def main() -> None:
                     fw="0.1.0",
                     uptime_ms=400_000,
                     rssi=-55,
-                    water_sensor_status="HEALTHY",
-                    rain_sensor_status="HEALTHY",
+                    water_sensor_status=WaterSensorHealth.HEALTHY,
+                    rain_sensor_status=RainSensorHealth.HEALTHY,
                 ),
                 last_reading_at=now,
                 water_levels=[25, 30, 38, 50, 65, 80, 84],
                 tip_seconds=(12, 40, 55, 68, 90, 105, 119, 142, 158, 177),
-                alert_samples={30: "watch", 90: "warning", 150: "danger"},
+                alert_samples={30: AlertLevel.WATCH, 90: AlertLevel.WARNING, 150: AlertLevel.DANGER},
             )
             offline_added = seed_station(
                 db,
@@ -112,13 +113,13 @@ def main() -> None:
                     fw="0.1.0",
                     uptime_ms=650_000,
                     rssi=-72,
-                    water_sensor_status="DEGRADED",
-                    rain_sensor_status="ERROR",
+                    water_sensor_status=WaterSensorHealth.DEGRADED,
+                    rain_sensor_status=RainSensorHealth.ERROR,
                 ),
                 last_reading_at=offline_last_heartbeat - timedelta(seconds=5),
                 water_levels=[21, 26, 31, 30, 27],
                 tip_seconds=(-190,),
-                alert_samples={60: "watch"},
+                alert_samples={60: AlertLevel.WATCH},
             )
     except (RuntimeError, SQLAlchemyError):
         raise SystemExit("Could not seed demo data. Check DATABASE_URL and run database initialization first.") from None

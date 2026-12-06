@@ -406,12 +406,12 @@ ngapsense/
 │   │   ├── core/
 │   │   │   └── config.py  # DATABASE_URL from environment or root .env
 │   │   ├── db/
-│   │   │   ├── session.py # Engine, session factory and get_db dependency
+│   │   │   ├── session.py # Shared engine and get_db dependency
 │   │   │   ├── init_db.py # Create application tables
 │   │   │   └── seed_db.py # Insert demo stations and readings
 │   │   ├── models/        # SQLAlchemy tables
 │   │   ├── schemas/       # Pydantic request and response models
-│   │   └── services/
+│   │   └── services/      # Station queries and connectivity rules
 │   ├── mqtt_listener.py   # Existing standalone listener, unchanged
 │   ├── .env.example       # Existing MQTT configuration example
 │   └── tests/             # Station APIs, configuration, sessions, and health
@@ -445,6 +445,8 @@ All time columns use PostgreSQL `TIMESTAMPTZ`. Both readings tables and alerts h
 messages. `/stations` and `/status` report online only while
 `mqtt_online` is true and less than 90 seconds have elapsed since `last_heartbeat_at`. Sensor columns
 store the reported MQTT health strings and use SQL `NULL` until those fields arrive.
+Python enums define the sensor statuses and alert levels. PostgreSQL stores the existing text values
+with `CHECK` constraints, and the REST API returns the same strings.
 The local `users` table stores `username`. The planned authentication contract uses `email` as its
 login identifier.
 
@@ -487,7 +489,7 @@ the raw password for `POSTGRES_PASSWORD`; percent-encode reserved characters
 only inside the URL (for example `@` becomes `%40`). Do not commit `.env`.
 Missing/invalid `DATABASE_URL` prevents API startup with a clear configuration
 error that does not include the supplied value. Restart FastAPI after changing
-the URL because its engine/session factory are cached for the process lifetime.
+the URL because its engine is cached for the process lifetime.
 For Supabase, use its PostgreSQL connection details with the `postgresql+psycopg://` scheme
 and the required SSL settings. The database role needs permission to create the application tables.
 

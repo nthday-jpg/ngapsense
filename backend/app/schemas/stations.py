@@ -1,8 +1,10 @@
 import re
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, model_validator
+
+from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 
 UTC_TIMESTAMP_PATTERN = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|\+00:00)"
@@ -47,8 +49,8 @@ class StationList(BaseModel):
 
 
 class SensorStatus(BaseModel):
-    water_level: Literal["HEALTHY", "DEGRADED", "ERROR"] | None
-    rain: Literal["HEALTHY", "ERROR"] | None
+    water_level: WaterSensorHealth | None
+    rain: RainSensorHealth | None
 
 
 class StationStatus(StationSummary):
@@ -92,7 +94,7 @@ class AlertEvent(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     device_id: str
-    level: Literal["watch", "warning", "danger"]
+    level: AlertLevel
     water_level: float
     timestamp: UtcTimestamp
 

@@ -8,10 +8,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api import stations
+from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 from app.db.session import get_db
 from app.main import app
 from app.models.tables import Alert, Base, RainReading, Station, WaterLevelReading
+from app.services import stations
 
 NOW = datetime(2026, 12, 6, 1, tzinfo=UTC)
 START = "2026-12-06T00:58:00Z"
@@ -62,12 +63,12 @@ def client(monkeypatch):
                 fw="0.1.0",
                 rssi=-72,
                 uptime_ms=180_000,
-                water_sensor_status="DEGRADED",
-                rain_sensor_status="ERROR",
+                water_sensor_status=WaterSensorHealth.DEGRADED,
+                rain_sensor_status=RainSensorHealth.ERROR,
             ),
             Station(device_id="telemetry-only"),
             Station(device_id="rain-only"),
-            Station(device_id="retained-only", status_at=NOW, fw="0.1.0", rain_sensor_status="HEALTHY"),
+            Station(device_id="retained-only", status_at=NOW, fw="0.1.0", rain_sensor_status=RainSensorHealth.HEALTHY),
         ])
         db.flush()
         db.add_all([
@@ -86,9 +87,9 @@ def client(monkeypatch):
             rain_reading("last-will", 15, 1.96),
             rain_reading("live", 60, 2.24),
             rain_reading("rain-only", 0, 0),
-            Alert(device_id="last-will", level="watch", water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
-            Alert(device_id="last-will", level="warning", water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
-            Alert(device_id="live", level="danger", water_level=80.0, timestamp=NOW),
+            Alert(device_id="last-will", level=AlertLevel.WATCH, water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
+            Alert(device_id="last-will", level=AlertLevel.WARNING, water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
+            Alert(device_id="live", level=AlertLevel.DANGER, water_level=80.0, timestamp=NOW),
         ])
 
     def override_db():

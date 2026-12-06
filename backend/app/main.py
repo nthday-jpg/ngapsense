@@ -3,12 +3,12 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
-from app.db.session import get_db, get_engine
+from app.db.session import get_db, get_engine, is_database_available
+from app.services.stations import StationDataNotFound
 
 
 @asynccontextmanager
@@ -30,6 +30,11 @@ async def database_error(_request: Request, _error: SQLAlchemyError) -> JSONResp
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
+@app.exception_handler(StationDataNotFound)
+async def station_data_not_found(_request: Request, error: StationDataNotFound) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": str(error)})
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -37,8 +42,6 @@ async def health() -> dict[str, str]:
 
 @app.get("/health/db")
 def database_health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
-    try:
-        db.execute(text("SELECT 1")).scalar_one()
-    except SQLAlchemyError:
-        return JSONResponse(status_code=503, content={"database": "unavailable"})
-    return JSONResponse(content={"database": "connected"})
+    if is_database_available(db):
+        return JSONResponse(content={"database": "connected"})
+    return JSONResponse(status_code=503, content={"database": "unavailable"})

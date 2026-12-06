@@ -3,8 +3,9 @@
 from collections.abc import Generator
 from functools import lru_cache
 
-from sqlalchemy import Engine, create_engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.core.config import get_database_url
 
@@ -23,12 +24,15 @@ def get_engine() -> Engine:
     )
 
 
-@lru_cache(maxsize=1)
-def get_session_factory() -> sessionmaker[Session]:
-    return sessionmaker(bind=get_engine())
-
-
 def get_db() -> Generator[Session, None, None]:
     # close() also rolls back unfinished transactions and returns the connection to the pool.
-    with get_session_factory()() as session:
+    with Session(get_engine()) as session:
         yield session
+
+
+def is_database_available(db: Session) -> bool:
+    try:
+        db.execute(text("SELECT 1")).scalar_one()
+    except SQLAlchemyError:
+        return False
+    return True
