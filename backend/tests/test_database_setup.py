@@ -94,6 +94,20 @@ def test_seed_is_repeatable_and_refresh_preserves_unmanaged_stations(engine, mon
     demo_before = snapshot(DEMO_IDS)
     assert [len(rows) for rows in demo_before] == [3, 7, 5, 4]
     assert all(row.device_id != seed_db.EMPTY_ID for rows in demo_before[1:] for row in rows)
+    stations, water, rain, _ = demo_before
+    assert {row.device_id: row.mqtt_online for row in stations} == {
+        seed_db.ONLINE_ID: True, seed_db.OFFLINE_ID: False, seed_db.EMPTY_ID: False,
+    }
+    for device_id in (seed_db.ONLINE_ID, seed_db.OFFLINE_ID):
+        water_rows = sorted((row for row in water if row.device_id == device_id), key=lambda row: row.timestamp)
+        rain_rows = sorted((row for row in rain if row.device_id == device_id), key=lambda row: row.timestamp)
+        for old, new in zip(water_rows, water_rows[1:]):
+            assert new.timestamp - old.timestamp == timedelta(seconds=5)
+        assert not {row.timestamp for row in water_rows} & {row.timestamp for row in rain_rows}
+        for old, new in zip(rain_rows, rain_rows[1:]):
+            assert new.timestamp - old.timestamp == timedelta(seconds=60)
+            assert new.rain_rate == pytest.approx((new.rain_mm - old.rain_mm) * 60)
+    assert any(row.rain_mm == row.rain_rate == 0 for row in rain)
 
     clock.now.return_value = NOW + timedelta(minutes=10)
     seed_db.main()

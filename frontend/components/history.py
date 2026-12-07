@@ -5,6 +5,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from constants import RAIN_CHART_GAP, WATER_CHART_GAP
 from services.api import ApiError, get_history
 
 MAX_RANGE = timedelta(hours=24)
@@ -36,11 +37,12 @@ def custom_bounds(zone: ZoneInfo) -> tuple[datetime, datetime]:
     return start, end
 
 
-def readings_frame(readings: list[dict], zone: ZoneInfo, max_gap: timedelta) -> pd.DataFrame:
+def readings_frame(readings: list[dict], zone: ZoneInfo, chart_gap: timedelta) -> pd.DataFrame:
     frame = pd.DataFrame.from_records(readings)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="ISO8601", utc=True).dt.tz_convert(zone)
+    timestamps = [datetime.fromisoformat(reading["timestamp"]) for reading in readings]
+    frame["timestamp"] = pd.to_datetime(timestamps, utc=True).tz_convert(zone)
     frame = frame.sort_values("timestamp", kind="stable")
-    frame["gap_before"] = frame["timestamp"].diff().gt(max_gap)
+    frame["gap_before"] = frame["timestamp"].diff().gt(chart_gap)
     return frame
 
 
@@ -88,7 +90,7 @@ def render_chart(
 
 
 @st.fragment
-def render_history(device_id: str, zone: ZoneInfo, max_gap: timedelta) -> None:
+def render_history(device_id: str, zone: ZoneInfo) -> None:
     with st.container(border=True):
         st.subheader("Lịch sử quan trắc")
         st.caption(f"Trạm {device_id} · Giờ Việt Nam (UTC+7)")
@@ -99,7 +101,7 @@ def render_history(device_id: str, zone: ZoneInfo, max_gap: timedelta) -> None:
         custom = custom_bounds(zone) if choice == CUSTOM else None
         request = (device_id, choice, custom)
         snapshot = st.session_state.get("history_snapshot")
-        if refresh or snapshot is None or snapshot[0] != request:
+        if refresh or not isinstance(snapshot, dict) or snapshot["request"] != request:
             if custom is None:
                 end = datetime.now(zone)
                 start = end - PRESETS[choice]
@@ -116,10 +118,10 @@ def render_history(device_id: str, zone: ZoneInfo, max_gap: timedelta) -> None:
                     data = get_history(device_id, start, end)
                 except ApiError as exc:
                     error = f"Lịch sử chưa tải được. {exc.user_message}"
-            snapshot = (request, (start, end), data, error)
+            snapshot = {"request": request, "bounds": (start, end), "data": data, "error": error}
             st.session_state.history_snapshot = snapshot
 
-        _, bounds, data, error = snapshot
+        bounds, data, error = snapshot["bounds"], snapshot["data"], snapshot["error"]
         if error:
             st.warning(error)
             return
@@ -132,17 +134,21 @@ def render_history(device_id: str, zone: ZoneInfo, max_gap: timedelta) -> None:
 
         st.markdown("**Mực nước**")
         if data["water"]:
-            water = readings_frame(data["water"], zone, max_gap)
+            water = readings_frame(data["water"], zone, WATER_CHART_GAP)
             render_chart(water, "water_level", "cm", bounds, color="#1476ab")
         else:
             st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
 
         if data["rain"]:
-            rain = readings_frame(data["rain"], zone, max_gap)
+            rain = readings_frame(data["rain"], zone, RAIN_CHART_GAP)
             total, rate = st.columns(2)
             with total:
                 st.markdown("**Lượng mưa tích lũy từ khi ESP32 khởi động**")
                 render_chart(rain, "rain_mm", "mm", bounds, color="#157a70", line_shape="hv")
+                st.caption(
+                    "Lượng mưa được tích lũy kể từ khi ESP32 khởi động. "
+                    "Giá trị có thể giảm khi thiết bị khởi động lại."
+                )
             with rate:
                 st.markdown("**Cường độ mưa**")
                 render_chart(rain, "rain_rate", "mm/h", bounds, color="#6757a6")

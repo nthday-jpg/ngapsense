@@ -53,14 +53,15 @@ def seed_demo(db: Session, *, refresh: bool) -> int:
     db.flush()
     new_ids = {station.device_id for station in new_stations}
 
-    # Offsets are seconds before seed time. Demo alert thresholds are 30, 50 and 80 cm.
+    # Offsets are seconds before seed time. Water samples arrive every 5 seconds.
+    # Demo alert thresholds are 30, 50 and 80 cm.
     for device_id, seconds_ago, level, alert in [
-        (ONLINE_ID, 90, 25.0, None),
-        (ONLINE_ID, 60, 34.0, AlertLevel.WATCH),
-        (ONLINE_ID, 30, 54.0, AlertLevel.WARNING),
+        (ONLINE_ID, 15, 25.0, None),
+        (ONLINE_ID, 10, 34.0, AlertLevel.WATCH),
+        (ONLINE_ID, 5, 54.0, AlertLevel.WARNING),
         (ONLINE_ID, 0, 82.0, AlertLevel.DANGER),
-        (OFFLINE_ID, 380, 26.0, None),
-        (OFFLINE_ID, 350, 32.0, AlertLevel.WATCH),
+        (OFFLINE_ID, 330, 26.0, None),
+        (OFFLINE_ID, 325, 32.0, AlertLevel.WATCH),
         (OFFLINE_ID, 320, 28.0, None),
     ]:
         if device_id in new_ids:
@@ -69,11 +70,12 @@ def seed_demo(db: Session, *, refresh: bool) -> int:
             if alert is not None:
                 db.add(Alert(device_id=device_id, level=alert, water_level=level, timestamp=timestamp))
 
+    # Rain samples arrive every minute. Intensity reflects the increase in mm over that minute.
     for device_id, seconds_ago, rain_mm, rain_rate in [
-        (ONLINE_ID, 112, 0.0, 0.0),
-        (ONLINE_ID, 62, 0.28, 16.76),
-        (ONLINE_ID, 12, 0.56, 33.53),
-        (OFFLINE_ID, 408, 0.0, 0.0),
+        (ONLINE_ID, 132, 0.0, 0.0),
+        (ONLINE_ID, 72, 0.28, 16.8),
+        (ONLINE_ID, 12, 0.84, 33.6),
+        (OFFLINE_ID, 418, 0.0, 0.0),
         (OFFLINE_ID, 358, 0.0, 0.0),
     ]:
         if device_id in new_ids:

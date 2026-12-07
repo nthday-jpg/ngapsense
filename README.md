@@ -77,8 +77,9 @@ for at least five minutes, when it becomes `ERROR`. Device connectivity is separ
 
 - `water_level` is in cm, `rain_mm` is accumulated rainfall in mm since boot, and `rain_rate`
   is in mm/h. Zero is a valid reading. `rssi` is in dBm and `uptime_ms` is the ESP32 counter in ms.
-- Each sensor publishes on its own configurable schedule. An error in one sensor leaves the other
-  sensor free to publish. The backend adds a UTC receipt timestamp to each message independently.
+- The planned cadence is 5 s for water, 60 s for rain, and 30 s for heartbeat, with a 90 s
+  heartbeat timeout. An error in one sensor leaves the other sensor free to publish. The backend
+  adds a UTC receipt timestamp to each message independently.
 - Use the topic's `device_id` and discard messages with a conflicting payload ID. A station
   becomes known on valid telemetry or status. For `status`,
   require boolean `online` and merge optional `fw`, `uptime_ms`, `rssi` and supplied sensor keys
@@ -92,7 +93,9 @@ for at least five minutes, when it becomes `ERROR`. Device connectivity is separ
   The current receipt-only ACK cannot complete a planned command.
 
 The firmware and listener still use the current topics. The telemetry split and database ingestion
-are planned for the MQTT integration stage.
+are planned for the MQTT integration stage. When adding ingestion, the backend needs an allowlist
+of accepted `device_id` values. The unauthenticated public EMQX broker is suitable only for
+simulation. An allowlist cannot prevent impersonation of an accepted ID.
 
 ## REST API
 
@@ -175,27 +178,30 @@ uv run streamlit run frontend/app.py --server.port 8501
 ```
 
 Set `API_BASE_URL` in the root `.env` or in the Streamlit process environment. The process
-variable takes precedence. The default is `http://127.0.0.1:8000`. The dashboard refreshes
-about every 5 s and also has a manual refresh button. It displays sensor, heartbeat, and alert
-times in `Asia/Ho_Chi_Minh` (UTC+7). Each reading is marked stale after 15 s, allowing three
-intervals at the current firmware's 5 s telemetry cadence. Each sensor uses its own timestamp.
-Station connectivity and sensor health come from the API.
+variable takes precedence, and the default is `http://127.0.0.1:8000`. The Streamlit process
+reads the setting at startup. Latest readings, station status, and alerts refresh every 5 s.
+The station list refreshes about every 30 s. **Làm mới dữ liệu** refreshes both the list and the
+live readings, status, and alerts. The dashboard displays sensor, heartbeat, and alert times in
+`Asia/Ho_Chi_Minh` (UTC+7). Using each sensor's own timestamp, it marks water readings stale
+after 15 s and rain readings stale after 180 s. Station connectivity and sensor health come from
+the API.
 
 In **Lịch sử quan trắc** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
 24 hours, or enter a custom start and end in Vietnam time (UTC+7). The dashboard queries the current
 station's history API in UTC for up to 24 hours at a time, independently of the 5 s live refresh.
 Use **Làm mới lịch sử** to fetch the selected window again. The Plotly charts show water level (cm),
 rainfall accumulated since the ESP32 booted (mm), and rain intensity (mm/h). Rainfall accumulation
-can drop when the device reboots. Each series uses its own recorded timestamps, and lines break
-when consecutive readings are more than 15 s apart.
+can drop when the device reboots. Each series uses its own recorded timestamps. Lines break when
+consecutive water readings are more than 15 s apart or rain readings are more than 180 s apart.
 
 To print MQTT messages, optionally configure `backend/.env` from `backend/.env.example` and run
 `uv run python backend/mqtt_listener.py`.
 
 Seeding is explicit and intended for a development database. `demo-esp32-01` starts online and
 times out after 90 s without heartbeats. `demo-esp32-02` is offline with saved readings, and
-`demo-esp32-03` has no readings. Rerunning the seed skips existing demo IDs. To reset the three
-managed IDs and their samples in one transaction, run:
+`demo-esp32-03` has no readings. The demo water and rain series sample every 5 s and 60 s,
+respectively, with independent timestamps. Rerunning the seed skips existing demo IDs. To reset
+the three managed IDs and their samples in one transaction, run:
 
 ```powershell
 uv run --directory backend python -m app.db.seed_db --refresh
