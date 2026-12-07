@@ -53,31 +53,24 @@ inline const char *waterHealthStatus(unsigned long now) {
 }
 
 struct RainSensorHealth {
-  int lastPinState;
   unsigned long pinLowSinceMs;
+  bool stuck;
 };
 
-RainSensorHealth rainHealth = {HIGH, 0};
+RainSensorHealth rainHealth = {0, false};
 
-inline void recordRainPinState(int reading, unsigned long now) {
-  if (reading == LOW) {
-    if (rainHealth.lastPinState != LOW) {
-      rainHealth.pinLowSinceMs = now;
-    }
-  } else {
-    rainHealth.pinLowSinceMs = 0;
-  }
-  rainHealth.lastPinState = reading;
+inline void recordRainPinState(int reading, unsigned long changedAt,
+                               unsigned long now) {
+  // Latch a stuck contact until it opens, including across millis() wraparound.
+  rainHealth.stuck = reading == LOW &&
+                     ((rainHealth.stuck && changedAt == rainHealth.pinLowSinceMs) ||
+                      now - changedAt >= RAIN_STUCK_MS);
+  rainHealth.pinLowSinceMs = changedAt;
 }
 
-inline const char *rainHealthStatus(unsigned long now) {
-  // A reed switch closes only briefly for each bucket tip. Staying closed for
-  // minutes means the contact is stuck.
-  if (rainHealth.lastPinState == LOW &&
-      now - rainHealth.pinLowSinceMs >= RAIN_STUCK_MS) {
-    return "ERROR";
-  }
-  return "HEALTHY";
+inline const char *rainHealthStatus() {
+  // HEALTHY means the stuck-contact check has detected no fault.
+  return rainHealth.stuck ? "ERROR" : "HEALTHY";
 }
 
 #endif

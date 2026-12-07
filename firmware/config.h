@@ -13,6 +13,9 @@
 #define MQTT_HOST "broker.emqx.io"
 #define MQTT_PORT 1883
 #define MQTT_RETRY_INTERVAL_MS 5000UL
+#define MQTT_TCP_CONNECT_TIMEOUT_MS 1500UL
+#define MQTT_SOCKET_TIMEOUT_S 2
+#define MQTT_PACKET_BUFFER_SIZE 320
 
 // Change this to a unique value. Topics on a public broker are visible to
 // everyone, so a unique device ID avoids collisions with other projects.

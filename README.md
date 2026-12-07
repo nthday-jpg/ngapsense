@@ -31,7 +31,7 @@ Topics below are relative to `ngapsense/{device_id}/`.
 
 | Topic suffix | Behavior |
 | --- | --- |
-| `telemetry` | Combined water and rain payload, QoS 0, non-retained. Sent every 5 s while connected and a valid water reading is available. A water read failure suppresses the combined message. |
+| `telemetry` | Unified water and rain payload, QoS 0, non-retained. Sent every 5 s while connected when at least one sensor has valid data. |
 | `status` | Retained online announcement and 30 s health heartbeat at QoS 0. The broker publishes a retained QoS 1 Last Will. |
 | `alert` | Reserved. The listener subscribes, and the firmware sends no alerts. |
 | `cmd` | The ESP32 subscribes at QoS 0 and logs the payload. |
@@ -42,7 +42,7 @@ The combined telemetry has `device_id`, `water_level`, `rain_mm`, `rain_rate`, `
 `alert`, and `cmd/ack`. It runs independently of FastAPI.
 
 The online announcement is `{"online":true,"fw":"0.1.0"}`. The Last Will is `{"online":false}`.
-The heartbeat runs after connecting and every 30 s, including when the water sensor fails.
+The heartbeat runs on each MQTT connect and every 30 s while connected, even if both sensors fail.
 
 ```json
 {
@@ -58,14 +58,14 @@ The heartbeat runs after connecting and every 30 s, including when the water sen
 Water sensor health is `HEALTHY`, `DEGRADED`, or `ERROR`. A failed read has no echo or a
 distance outside 2–400 cm. Three consecutive failures or more than 15 s since the last valid
 reading give `ERROR`. One or two failures, or no valid reading yet, give `DEGRADED` unless
-the error condition applies. Rain sensor health is `HEALTHY` unless the contact stays closed
-for at least five minutes, when it becomes `ERROR`. Device connectivity is separate.
+the error condition applies. A rain contact held LOW for five minutes gives `ERROR` until it
+opens. Rain `HEALTHY` means the stuck-contact diagnostic has detected no fault. An open
+or disconnected switch can look the same as dry weather. The diagnostic cannot verify
+calibration or that each bucket tip produces a pulse.
 
 ### Unified telemetry contract
 
-The target for firmware and ingestion is one non-retained message on
-`ngapsense/{device_id}/telemetry` every 5 s. Each accepted message becomes one database record
-with a UTC timestamp assigned by the backend at receipt.
+The firmware sends one unified message on `ngapsense/{device_id}/telemetry`.
 
 ```json
 {
@@ -78,15 +78,30 @@ with a UTC timestamp assigned by the backend at receipt.
 }
 ```
 
-- The ESP32 reads water level every 1 s and the rain gauge records individual bucket tips.
-  `water_level` is in cm, `rain_mm` is accumulated rainfall in mm since boot, and `rain_rate`
-  is the rainfall in the trailing 60 s expressed in mm/h. The rate is recalculated at each publish.
-  `rssi` is in dBm and `uptime_ms` is the ESP32 counter in ms.
-- When the water reading is unavailable, send `water_level: null`. When the rain readings are
-  unavailable, send both `rain_mm: null` and `rain_rate: null`. A valid reading may be zero.
-  Measurements must be finite and nonnegative. When neither sensor has a valid measurement,
-  skip the telemetry message and record. Heartbeat runs independently every 30 s.
+- The firmware reads water level every 1 s and uses the latest read attempt, including any
+  failure, for telemetry. The rain sensor records individual bucket tips. `water_level`
+  is in cm. `rain_mm` accumulates since boot at 0.2794 mm per tip. `rain_rate` expresses
+  the tips in the trailing 60 s in mm/h and is recalculated for each publish. `rssi` is
+  in dBm and `uptime_ms` is the ESP32 millisecond counter.
+- A failed water read gives JSON `null` for `water_level`. A diagnosed rain contact
+  fault gives JSON `null` for both `rain_mm` and `rain_rate`. Valid readings are finite
+  and nonnegative, including zero. If both sensors fail, firmware skips telemetry until
+  at least one recovers. After a failed publish or a disconnect, firmware waits for the
+  next scheduled slot and sends current data. QoS 0 provides no delivery or database
+  acknowledgement.
+- A GPIO interrupt captures rain tips during HC-SR04 and network waits. Further falling
+  edges within 50 ms of a tip are ignored. Spurious edges outside that interval can be
+  counted. The rate buffer retains the most recent 64 tips, so the reported rate caps at
+  about 1,072.9 mm/h. Additional accepted tips still add to `rain_mm`.
+- The echo wait is limited to 30 ms, the TCP connect timeout is 1.5 s, and the MQTT socket
+  timeout is 2 s. Network calls, including DNS, can delay water samples, telemetry and
+  heartbeats. Sampling and publish timers use elapsed milliseconds and skip missed slots
+  without replaying them.
 
+### Planned MQTT ingestion and commands
+
+- Store each accepted telemetry message as one database record with a UTC timestamp
+  assigned at receipt.
 - Use the topic's `device_id` and discard messages with a conflicting payload ID. A station
   becomes known on valid telemetry or status. For `status`,
   require boolean `online` and merge optional `fw`, `uptime_ms`, `rssi` and supplied sensor keys
@@ -100,11 +115,9 @@ with a UTC timestamp assigned by the backend at receipt.
   The current receipt-only ACK cannot complete a planned command.
 
 The backend, REST API, and dashboard support unified telemetry with nullable fields using demo
-data. The current firmware already uses the same topic and sends the combined payload every
-5 s when a valid water reading is available. Its nullable payload behavior still needs to be
-implemented. The standalone listener only prints messages. Database ingestion from MQTT is
-pending. When adding ingestion, the backend needs an allowlist of accepted `device_id` values.
-The unauthenticated public EMQX broker is suitable only for simulation.
+data. MQTT ingestion remains pending. When adding ingestion, the backend needs an allowlist
+of accepted `device_id` values. The unauthenticated public EMQX broker is suitable only for
+simulation.
 
 ## REST API
 
@@ -218,9 +231,6 @@ series for the selected station and window. **Làm mới lịch sử** reloads t
 of the 5 s live polling. A null breaks only the affected measurement line. A gap of more than
 15 s between records breaks all lines. The rainfall total can drop when the ESP32 reboots.
 
-To print MQTT messages, optionally configure `backend/.env` from `backend/.env.example` and run
-`uv run python backend/mqtt_listener.py`.
-
 Seeding is explicit and intended for a development database. `demo-esp32-01` starts online and
 times out after 90 s without heartbeats. `demo-esp32-02` is offline with saved readings, and
 `demo-esp32-03` has no readings. The seed includes 5 s samples, zero readings, partial sensor
@@ -260,6 +270,32 @@ check before any import.
 
 ## Testing and next steps
 
+### Check firmware messages with Wokwi and the MQTT listener
+
+From the repository root, run `uv run python firmware/bundle.py`. Use
+`firmware/dist/wokwi_sketch.ino` as the sketch in an ESP32 Wokwi project, along with
+`firmware/diagram.json` and `firmware/libraries.txt`. Choose a unique `DEVICE_ID` on the
+public broker before bundling if the default ID is already in use.
+
+After `uv sync --locked`, run `uv run python -u backend/mqtt_listener.py`. To override the
+listener defaults, use `backend/.env.example` as a template for `backend/.env` and match
+the broker and topic root in `firmware/config.h`. The listener can run on its own.
+Start the simulation and watch `ngapsense/{device_id}/telemetry` and
+`ngapsense/{device_id}/status`.
+
+- Check the 5 s telemetry cadence and the 30 s heartbeat using `uptime_ms`. With no rain
+  after boot, both rain fields are zero. Press the rain button once to see about 0.28 mm
+  added and 16.76 mm/h for 60 s after the tip.
+- Set the simulated distance to 120 cm to read zero water. Run a test diagram with ECHO
+  disconnected to get `water_level: null` while rain is available.
+- Ctrl-click the Wokwi rain button (Cmd-click on macOS) to hold it LOW. After five minutes
+  of simulated time, both rain fields become `null` if water is available. With ECHO also
+  disconnected, only the status heartbeat continues. Click again to release the button
+  and verify that rain measurements resume. [Wokwi pushbutton reference](https://docs.wokwi.com/parts/wokwi-pushbutton#stickiness)
+- The listener prints messages from the broker. It runs independently of database ingestion.
+
+### Application checks
+
 ```powershell
 uv sync --locked
 uv run pytest -q
@@ -272,6 +308,6 @@ station endpoints from `/docs`. With FastAPI still running, stop the test Postgr
 check `/health` (**200**) and `/health/db` (**503**). Start PostgreSQL and check that `/health/db`
 returns **200** again.
 
-Next, implement nullable telemetry in firmware and add MQTT ingestion. Administrator login, automatic
+Next, add MQTT ingestion. Administrator login, automatic
 alerts and notifications, demo controls, chatbot queries, and forecast
 integration remain planned.

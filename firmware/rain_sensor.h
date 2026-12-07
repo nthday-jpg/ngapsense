@@ -16,91 +16,77 @@
 
 const float RAIN_MM_PER_TIP = 0.2794f;
 
-// Ignore contact bounce from the reed switch (or from the simulated button).
+// Ignore further falling edges within 50 ms of an accepted tip.
 const unsigned long RAIN_DEBOUNCE_MS = 50UL;
 
 // Rainfall rate is measured over this trailing window.
 const unsigned long RAIN_RATE_WINDOW_MS = 60000UL;
 
-// Number of recent tip timestamps kept for the rate calculation. 64 tips in
-// 60 s is about 18 mm/h, well above any demo value.
+// The rate uses at most the most recent 64 tips (1072.896 mm/h in 60 s).
+// Additional tips still contribute to the accumulated total.
 const int RAIN_HISTORY_SIZE = 64;
 
-// Accumulated rainfall since boot, in mm.
-float rainTotalMm = 0.0f;
-unsigned long rainTipCount = 0;
-
+// The GPIO ISR and the loop share this event state under the same spinlock.
+portMUX_TYPE rainMux = portMUX_INITIALIZER_UNLOCKED;
+int rainPinState = HIGH;
+unsigned long rainPinChangedAt = 0;
+uint64_t rainTipCount = 0;
+unsigned long lastRainTipMs = 0;
 unsigned long rainTipTimes[RAIN_HISTORY_SIZE];
 int rainTipHead = 0;
 int rainTipHistoryCount = 0;
 
+inline void ARDUINO_ISR_ATTR onRainPinChange() {
+  portENTER_CRITICAL_ISR(&rainMux);
+  int reading = digitalRead(RAIN_PIN);
+  if (reading != rainPinState) {
+    unsigned long now = millis();
+    rainPinState = reading;
+    rainPinChangedAt = now;
+    if (reading == LOW && (rainTipHistoryCount == 0 ||
+                           now - lastRainTipMs >= RAIN_DEBOUNCE_MS)) {
+      lastRainTipMs = now;
+      rainTipCount++;
+      rainTipTimes[rainTipHead] = now;
+      rainTipHead = (rainTipHead + 1) % RAIN_HISTORY_SIZE;
+      if (rainTipHistoryCount < RAIN_HISTORY_SIZE) {
+        rainTipHistoryCount++;
+      }
+    }
+  }
+  portEXIT_CRITICAL_ISR(&rainMux);
+}
+
 inline void setupRainSensor() {
   pinMode(RAIN_PIN, INPUT_PULLUP);
+  rainPinState = digitalRead(RAIN_PIN);
+  rainPinChangedAt = millis();
+  // Track both edges to diagnose how long the contact stays closed.
+  attachInterrupt(digitalPinToInterrupt(RAIN_PIN), onRainPinChange, CHANGE);
 }
 
-inline void registerRainTip(unsigned long now) {
-  rainTotalMm += RAIN_MM_PER_TIP;
-  rainTipCount++;
-  rainTipTimes[rainTipHead] = now;
-  rainTipHead = (rainTipHead + 1) % RAIN_HISTORY_SIZE;
-  if (rainTipHistoryCount < RAIN_HISTORY_SIZE) {
-    rainTipHistoryCount++;
-  }
-
-  Serial.print("Rain tip #");
-  Serial.print(rainTipCount);
-  Serial.print(" - total ");
-  Serial.print(rainTotalMm, 2);
-  Serial.println(" mm");
-}
-
-// Call on every loop iteration. Counts one tip each time the button goes from
-// released (HIGH) to pressed (LOW), after the signal has been stable for
-// RAIN_DEBOUNCE_MS.
-inline void updateRainSensor() {
-  static int lastReading = HIGH;
-  static int stableReading = HIGH;
-  static unsigned long lastChangeMs = 0;
-
-  int reading = digitalRead(RAIN_PIN);
+inline bool readRainSensor(float &totalMm, float &rateMmH) {
+  portENTER_CRITICAL(&rainMux);
   unsigned long now = millis();
-
-  if (reading != lastReading) {
-    lastReading = reading;
-    lastChangeMs = now;
-  }
-
-  if (now - lastChangeMs >= RAIN_DEBOUNCE_MS && reading != stableReading) {
-    stableReading = reading;
-    if (stableReading == LOW) {
-      registerRainTip(now);
+  // Remove expired entries so they cannot reappear after millis() wraps.
+  while (rainTipHistoryCount > 0) {
+    int oldest = (rainTipHead - rainTipHistoryCount + RAIN_HISTORY_SIZE) %
+                 RAIN_HISTORY_SIZE;
+    if (now - rainTipTimes[oldest] < RAIN_RATE_WINDOW_MS) {
+      break;
     }
+    rainTipHistoryCount--;
   }
+  int recentTips = rainTipHistoryCount;
+  uint64_t totalTips = rainTipCount;
+  int pinState = rainPinState;
+  unsigned long changedAt = rainPinChangedAt;
+  portEXIT_CRITICAL(&rainMux);
 
-  recordRainPinState(stableReading, now);
-}
-
-// Number of tips recorded inside the rate window.
-inline unsigned long rainTipsInWindow(unsigned long now) {
-  unsigned long count = 0;
-  for (int i = 0; i < rainTipHistoryCount; i++) {
-    int index = (rainTipHead - 1 - i + RAIN_HISTORY_SIZE) % RAIN_HISTORY_SIZE;
-    if (now - rainTipTimes[index] < RAIN_RATE_WINDOW_MS) {
-      count++;
-    }
-  }
-  return count;
-}
-
-// Accumulated rainfall since boot, in mm.
-inline float readRainTotalMm() {
-  return rainTotalMm;
-}
-
-// Current rainfall intensity in mm/h, over the trailing rate window.
-inline float readRainRateMmPerHour(unsigned long now) {
-  unsigned long tips = rainTipsInWindow(now);
-  return tips * RAIN_MM_PER_TIP * (3600000.0f / RAIN_RATE_WINDOW_MS);
+  recordRainPinState(pinState, changedAt, now);
+  totalMm = totalTips * RAIN_MM_PER_TIP;
+  rateMmH = recentTips * RAIN_MM_PER_TIP * (3600000.0f / RAIN_RATE_WINDOW_MS);
+  return !rainHealth.stuck;
 }
 
 #endif

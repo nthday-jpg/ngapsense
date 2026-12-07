@@ -1,3 +1,4 @@
+#include <math.h>
 #include <string.h>
 
 #include "config.h"
@@ -13,6 +14,8 @@ PubSubClient mqttClient(netClient);
 unsigned long lastSensorRead = 0;
 unsigned long lastTelemetry = 0;
 unsigned long lastHealth = 0;
+// Store every read attempt, including failures.
+float waterLevel = WATER_LEVEL_NO_ECHO;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   char message[128];
@@ -27,9 +30,10 @@ void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   Serial.print(": ");
   Serial.println(message);
 
-  // The servo/gate logic is not implemented yet, but acknowledge receipt so
-  // the backend knows the command reached the device.
-  mqttClient.publish(TOPIC_CMD_ACK, "{\"result\":\"received\"}");
+  // Acknowledge receipt of the command.
+  if (!mqttClient.publish(TOPIC_CMD_ACK, "{\"result\":\"received\"}")) {
+    Serial.println("MQTT command ACK publish failed");
+  }
 }
 
 void setup() {
@@ -39,75 +43,91 @@ void setup() {
   setupWaterSensor();
   setupRainSensor();
   setupWiFi();
+  netClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
   setupMqtt(mqttClient, onMqttMessage);
 }
 
 void loop() {
-  updateRainSensor();
-
-  if (ensureWiFi()) {
-    ensureMqtt(mqttClient);
+  bool wasConnected = mqttClient.connected();
+  bool wifiConnected = ensureWiFi();
+  if (wifiConnected && ensureMqtt(mqttClient)) {
     mqttClient.loop();
   }
 
+  bool mqttConnected = wifiConnected && mqttClient.connected();
   unsigned long now = millis();
-  if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
+  bool sensorDue = now - lastSensorRead >= SENSOR_INTERVAL_MS;
+  bool telemetryDue = now - lastTelemetry >= TELEMETRY_INTERVAL_MS;
+  bool healthDue = mqttConnected &&
+                   (!wasConnected || now - lastHealth >= HEALTH_INTERVAL_MS);
+
+  // Consume the slot even when disconnected, both readings are invalid, or
+  // publish fails.
+  if (telemetryDue) {
+    lastTelemetry = now;
+  }
+
+  if (sensorDue) {
     lastSensorRead = now;
+    waterLevel = readWaterLevel();
+    recordWaterReading(waterLevel, millis());
+  }
 
-    float level = readWaterLevel();
-    recordWaterReading(level, now);
-    float rainTotal = readRainTotalMm();
-    float rainRate = readRainRateMmPerHour(now);
+  if (sensorDue || (telemetryDue && mqttConnected) || healthDue) {
+    float rainTotal;
+    float rainRate;
+    bool rainAvailable = readRainSensor(rainTotal, rainRate);
+    now = millis();
 
-    Serial.print("Rain: ");
-    Serial.print(rainTotal, 2);
-    Serial.print(" mm (");
-    Serial.print(rainRate, 2);
-    Serial.println(" mm/h)");
+    if (sensorDue) {
+      if (rainAvailable) {
+        Serial.print("Rain: ");
+        Serial.print(rainTotal, 2);
+        Serial.print(" mm (");
+        Serial.print(rainRate, 2);
+        Serial.println(" mm/h)");
+      } else {
+        Serial.println("Rain: sensor error (contact stuck LOW)");
+      }
 
-    if (level == WATER_LEVEL_NO_ECHO) {
-      Serial.println("Water level: sensor error (no echo)");
-    } else if (level == WATER_LEVEL_OUT_OF_RANGE) {
-      Serial.println("Water level: sensor error (out of range)");
-    } else {
-      Serial.print("Water level: ");
-      Serial.print(level, 2);
-      Serial.println(" cm");
+      if (waterLevel == WATER_LEVEL_NO_ECHO) {
+        Serial.println("Water level: sensor error (no echo)");
+      } else if (waterLevel == WATER_LEVEL_OUT_OF_RANGE) {
+        Serial.println("Water level: sensor error (out of range)");
+      } else {
+        Serial.print("Water level: ");
+        Serial.print(waterLevel, 2);
+        Serial.println(" cm");
+      }
     }
 
-    if (level >= 0 && mqttClient.connected() &&
-        now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
-      lastTelemetry = now;
-      if (publishTelemetry(mqttClient, level, rainTotal, rainRate, WiFi.RSSI(),
-                           now)) {
-        Serial.println("Telemetry published");
+    if (healthDue) {
+      lastHealth = now;
+      const char *waterStatus = waterHealthStatus(now);
+      const char *rainStatus = rainHealthStatus();
+      if (publishHealth(mqttClient, waterStatus, rainStatus, WiFi.RSSI(), now)) {
+        Serial.print("Health report sent (QoS 0): water=");
+        Serial.print(waterStatus);
+        Serial.print(", rain=");
+        Serial.println(rainStatus);
+      } else {
+        Serial.println("Health report publish failed");
+      }
+    }
+
+    if (telemetryDue && mqttConnected) {
+      bool waterAvailable = isfinite(waterLevel) && waterLevel >= 0.0f;
+      if (!waterAvailable && !rainAvailable) {
+        Serial.println("Telemetry skipped: no valid measurements");
+      } else if (publishTelemetry(mqttClient, waterLevel, waterAvailable,
+                                  rainTotal, rainRate, rainAvailable, WiFi.RSSI(),
+                                  now)) {
+        Serial.println("Telemetry sent (QoS 0)");
       } else {
         Serial.println("Telemetry publish failed");
       }
     }
   }
-
-  // Publish a health report on every (re)connect and then at a fixed interval.
-  // This keeps running even when the water level sensor stops returning data.
-  static bool mqttWasConnected = false;
-  bool mqttConnected = mqttClient.connected();
-
-  if (mqttConnected &&
-      (!mqttWasConnected || now - lastHealth >= HEALTH_INTERVAL_MS)) {
-    lastHealth = now;
-    const char *waterStatus = waterHealthStatus(now);
-    const char *rainStatus = rainHealthStatus(now);
-
-    if (publishHealth(mqttClient, waterStatus, rainStatus, WiFi.RSSI(), now)) {
-      Serial.print("Health report: water=");
-      Serial.print(waterStatus);
-      Serial.print(", rain=");
-      Serial.println(rainStatus);
-    } else {
-      Serial.println("Health report publish failed");
-    }
-  }
-  mqttWasConnected = mqttConnected;
 
   delay(10);
 }
