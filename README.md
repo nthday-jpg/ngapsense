@@ -13,17 +13,14 @@ flowchart LR
   Broker --> Listener[Standalone MQTT listener]
   Broker -. planned ingestion .-> API[FastAPI]
   API <--> DB[(PostgreSQL)]
-  UI[Streamlit] -. planned REST integration .-> API
+  UI[Streamlit] --> API
 ```
 
 | Component | Current status |
 | --- | --- |
 | ESP32 and MQTT | An HC-SR04 measures water level and a pushbutton simulates a tipping-bucket rain gauge. Firmware publishes measurements and device health. The paho-mqtt listener prints messages. |
 | Backend and storage | FastAPI, Pydantic, SQLAlchemy ORM, and psycopg provide health checks and station read APIs. PostgreSQL runs locally or on Supabase. Demo data supports frontend development. |
-| Dashboard and analytics | Streamlit is a placeholder. The standalone scikit-learn prototype in `AI/` awaits integration. |
-
-The repository contains no course report, so the FR codes from the earlier README could not be
-verified and are omitted here.
+| Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The standalone scikit-learn prototype in `AI/` awaits integration. |
 
 ## MQTT contract
 
@@ -170,9 +167,29 @@ uv run --directory backend python -m app.db.seed_db
 uv run uvicorn app.main:app --app-dir backend --reload --port 8000
 ```
 
-FastAPI starts with a valid URL even when PostgreSQL is offline. In a separate terminal use
-`uv run streamlit run frontend/app.py --server.port 8501` for the frontend placeholder. To print
-MQTT messages, optionally configure `backend/.env` from `backend/.env.example` and run
+FastAPI starts with a valid URL even when PostgreSQL is offline. In a separate terminal, run
+the dashboard and open `http://localhost:8501`.
+
+```powershell
+uv run streamlit run frontend/app.py --server.port 8501
+```
+
+Set `API_BASE_URL` in the root `.env` or in the Streamlit process environment. The process
+variable takes precedence. The default is `http://127.0.0.1:8000`. The dashboard refreshes
+about every 5 s and also has a manual refresh button. It displays sensor, heartbeat, and alert
+times in `Asia/Ho_Chi_Minh` (UTC+7). Each reading is marked stale after 15 s, allowing three
+intervals at the current firmware's 5 s telemetry cadence. Each sensor uses its own timestamp.
+Station connectivity and sensor health come from the API.
+
+In **Lịch sử quan trắc** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
+24 hours, or enter a custom start and end in Vietnam time (UTC+7). The dashboard queries the current
+station's history API in UTC for up to 24 hours at a time, independently of the 5 s live refresh.
+Use **Làm mới lịch sử** to fetch the selected window again. The Plotly charts show water level (cm),
+rainfall accumulated since the ESP32 booted (mm), and rain intensity (mm/h). Rainfall accumulation
+can drop when the device reboots. Each series uses its own recorded timestamps, and lines break
+when consecutive readings are more than 15 s apart.
+
+To print MQTT messages, optionally configure `backend/.env` from `backend/.env.example` and run
 `uv run python backend/mqtt_listener.py`.
 
 Seeding is explicit and intended for a development database. `demo-esp32-01` starts online and
@@ -229,6 +246,6 @@ station endpoints from `/docs`. With FastAPI still running, stop the test Postgr
 check `/health` (**200**) and `/health/db` (**503**). Start PostgreSQL and check that `/health/db`
 returns **200** again.
 
-Next, split telemetry in firmware and add MQTT ingestion, then connect Streamlit to the station
-APIs. Administrator login, automatic alerts and notifications, demo controls, chatbot queries, and
-forecast integration remain planned.
+Next, split telemetry in firmware and add MQTT ingestion. Administrator login, automatic
+alerts and notifications, demo controls, chatbot queries, and forecast
+integration remain planned.
