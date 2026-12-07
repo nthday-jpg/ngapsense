@@ -4,7 +4,14 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.schemas.stations import AlertList, HistoryRange, LatestReadings, StationList, StationStatus, TelemetryHistory
+from app.schemas.stations import (
+    AlertList,
+    HistoryRange,
+    LatestTelemetry,
+    StationList,
+    StationStatus,
+    TelemetryHistory,
+)
 from app.services import stations as station_service
 
 router = APIRouter(
@@ -21,7 +28,7 @@ def list_stations(db: DbSession) -> StationList:
 
 
 @router.get("/{device_id}/latest", responses={404: {"description": "Station not found"}})
-def latest(device_id: str, db: DbSession) -> LatestReadings:
+def latest(device_id: str, db: DbSession) -> LatestTelemetry:
     return station_service.latest(db, device_id)
 
 

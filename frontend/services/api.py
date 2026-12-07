@@ -85,10 +85,22 @@ def valid_station(item: object) -> bool:
     )
 
 
-def valid_reading(record: object, *measurements: str) -> bool:
+def valid_telemetry(record: object) -> bool:
+    if not isinstance(record, dict) or not valid_timestamp(record.get("timestamp")):
+        return False
+    if any(
+        field not in record or (record[field] is not None and not valid_measurement(record[field]))
+        for field in ("water_level", "rain_mm", "rain_rate")
+    ):
+        return False
+    if (record["rain_mm"] is None) != (record["rain_rate"] is None):
+        return False
+    if record["water_level"] is None and record["rain_mm"] is None:
+        return False
     return (
-        isinstance(record, dict) and valid_timestamp(record.get("timestamp"))
-        and all(valid_measurement(record.get(field)) for field in measurements)
+        "rssi" in record and (record["rssi"] is None or type(record["rssi"]) is int)
+        and "uptime_ms" in record
+        and (record["uptime_ms"] is None or (type(record["uptime_ms"]) is int and record["uptime_ms"] >= 0))
     )
 
 
@@ -116,11 +128,9 @@ def get_status(device_id: str) -> dict:
 
 def get_latest(device_id: str) -> dict:
     data = get_json(station_path(device_id, "latest"))
-    if data.get("device_id") != device_id or "water" not in data or "rain" not in data:
+    if data.get("device_id") != device_id or "reading" not in data:
         raise ApiError("response")
-    if data["water"] is not None and not valid_reading(data["water"], "water_level"):
-        raise ApiError("response")
-    if data["rain"] is not None and not valid_reading(data["rain"], "rain_mm", "rain_rate"):
+    if data["reading"] is not None and not valid_telemetry(data["reading"]):
         raise ApiError("response")
     return data
 
@@ -130,12 +140,8 @@ def get_history(device_id: str, start: datetime, end: datetime) -> dict:
         raise ValueError("History bounds must include a timezone")
     query = urlencode({"start": start.astimezone(UTC).isoformat(), "end": end.astimezone(UTC).isoformat()})
     data = get_json(f"{station_path(device_id, 'history')}?{query}")
-    water, rain = data.get("water"), data.get("rain")
-    if data.get("device_id") != device_id or not isinstance(water, list) or not isinstance(rain, list):
-        raise ApiError("response")
-    if not all(valid_reading(record, "water_level") for record in water) or not all(
-        valid_reading(record, "rain_mm", "rain_rate") for record in rain
-    ):
+    items = data.get("items")
+    if data.get("device_id") != device_id or not isinstance(items, list) or not all(map(valid_telemetry, items)):
         raise ApiError("response")
     return data
 
@@ -146,7 +152,9 @@ def get_alerts(device_id: str) -> list[dict]:
         raise ApiError("response")
     for item in items:
         if (
-            not valid_reading(item, "water_level")
+            not isinstance(item, dict)
+            or not valid_timestamp(item.get("timestamp"))
+            or not valid_measurement(item.get("water_level"))
             or item.get("device_id") != device_id
             or not isinstance(item.get("level"), str)
         ):

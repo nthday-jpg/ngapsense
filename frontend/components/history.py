@@ -6,7 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from constants import RAIN_CHART_GAP, WATER_CHART_GAP
+from constants import TELEMETRY_CHART_GAP
 from services.api import ApiError, get_history
 
 MAX_RANGE = timedelta(hours=24)
@@ -38,12 +38,14 @@ def custom_bounds(zone: ZoneInfo) -> tuple[datetime, datetime]:
     return start, end
 
 
-def readings_frame(readings: list[dict], zone: ZoneInfo, chart_gap: timedelta) -> pd.DataFrame:
+def readings_frame(readings: list[dict], zone: ZoneInfo) -> pd.DataFrame:
     frame = pd.DataFrame.from_records(readings)
     timestamps = [datetime.fromisoformat(reading["timestamp"]) for reading in readings]
     frame["timestamp"] = pd.to_datetime(timestamps, utc=True).tz_convert(zone)
     frame = frame.sort_values("timestamp", kind="stable")
-    frame["gap_before"] = frame["timestamp"].diff().gt(chart_gap)
+    frame["gap_before"] = frame["timestamp"].diff().gt(TELEMETRY_CHART_GAP)
+    # Plotly receives Vietnam wall-clock dates regardless of the browser timezone.
+    frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
     return frame
 
 
@@ -57,16 +59,14 @@ def reading_trace(
     line_shape: str = "linear",
     dash: str = "solid",
 ) -> go.Scatter:
-    # Send local wall-clock dates to Plotly so the display uses UTC+7 in every browser.
-    local_dates = frame["timestamp"].dt.tz_localize(None)
     dates, values = [], []
-    for date, value, gap_before in zip(local_dates, frame[field], frame["gap_before"], strict=True):
+    for date, value, gap_before in zip(frame["timestamp"], frame[field], frame["gap_before"], strict=True):
         if gap_before:
             # A null separator breaks the line without introducing a timestamp or a reading.
             dates.append(None)
             values.append(None)
         dates.append(date)
-        values.append(value)
+        values.append(None if pd.isna(value) else value)
 
     return go.Scatter(
         x=dates,
@@ -151,36 +151,37 @@ def render_history(station_ids: list[str], zone: ZoneInfo) -> None:
 
         start, end = bounds
         st.caption(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S}")
-        if not data["water"] and not data["rain"]:
+        if not data["items"]:
             st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")
             return
 
+        frame = readings_frame(data["items"], zone)
+        has_water = bool(frame["water_level"].notna().any())
+        has_rain = bool(frame["rain_mm"].notna().any())
         figure = make_subplots(specs=[[{"secondary_y": True}]])
-        if data["water"]:
-            water = readings_frame(data["water"], zone, WATER_CHART_GAP)
-            figure.add_trace(reading_trace(water, "water_level", "cm", label="Mực nước", color="#303842"))
+        if has_water:
+            figure.add_trace(reading_trace(frame, "water_level", "cm", label="Mực nước", color="#303842"))
         else:
             st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
 
-        if data["rain"]:
-            rain = readings_frame(data["rain"], zone, RAIN_CHART_GAP)
+        if has_rain:
             figure.add_trace(reading_trace(
-                rain, "rain_mm", "mm", label="Mưa tích lũy", color="#626f7c", line_shape="hv", dash="dash",
+                frame, "rain_mm", "mm", label="Mưa tích lũy", color="#626f7c", line_shape="hv", dash="dash",
             ), secondary_y=True)
         else:
             st.info("Chưa có số đo mưa trong khoảng thời gian này.")
 
         figure.update_layout(showlegend=True)
-        figure.update_yaxes(title_text="cm", secondary_y=False, visible=bool(data["water"]))
-        figure.update_yaxes(title_text="mm", secondary_y=True, visible=bool(data["rain"]), showgrid=False)
+        figure.update_yaxes(title_text="cm", secondary_y=False, visible=has_water)
+        figure.update_yaxes(title_text="mm", secondary_y=True, visible=has_rain, showgrid=False)
         render_chart(figure, bounds, "history_combined_chart", height=320)
 
-        if data["rain"]:
+        if has_rain:
             st.caption(
                 "Lượng mưa được tích lũy kể từ khi ESP32 khởi động. "
                 "Giá trị có thể giảm khi thiết bị khởi động lại."
             )
             st.markdown("**Cường độ mưa**")
-            intensity = go.Figure(reading_trace(rain, "rain_rate", "mm/h", label="Cường độ mưa", color="#303842"))
+            intensity = go.Figure(reading_trace(frame, "rain_rate", "mm/h", label="Cường độ mưa", color="#303842"))
             intensity.update_yaxes(title_text="mm/h")
             render_chart(intensity, bounds, "history_rain_rate_chart", height=230)

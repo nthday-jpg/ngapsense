@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from components.history import render_history
-from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, RAIN_FRESHNESS, WATER_FRESHNESS
+from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, TELEMETRY_FRESHNESS
 from services.monitoring import ALERT_LIMIT_PER_STATION, update_live, update_station_list
 
 SENSOR_HEALTH = {
@@ -34,38 +34,39 @@ def local_time(timestamp: str | None) -> str:
     return datetime.fromisoformat(timestamp).astimezone(LOCAL_TIME).strftime("%d/%m/%Y %H:%M:%S")
 
 
-def reading_time(reading, now, freshness_limit):
+def telemetry_time(reading, now, reading_error=None):
     if reading is None:
-        return "Chưa có số đo"
+        return "Chưa tải được số đo" if reading_error else "Chưa có số đo"
     timestamp = reading["timestamp"]
     age = now - datetime.fromisoformat(timestamp)
-    freshness = "Dữ liệu đã cũ" if age > freshness_limit else "Dữ liệu mới"
+    freshness = "Dữ liệu đã cũ" if age > TELEMETRY_FRESHNESS else "Dữ liệu mới"
     return f"{local_time(timestamp)} · {freshness}"
 
 
-def station_row(station, latest, now):
-    water, rain = latest.get("water"), latest.get("rain")
+def station_row(station, reading, now, reading_error=None):
+    values = reading or {}
     return {
         "Mã trạm": station["device_id"],
         "Kết nối": "🟢 Online" if station["online"] else "🟠 Offline",
-        "Mực nước (cm)": water["water_level"] if water is not None else None,
-        "Mưa tích lũy (mm)": rain["rain_mm"] if rain is not None else None,
-        "Cường độ mưa (mm/h)": rain["rain_rate"] if rain is not None else None,
-        "Cập nhật mực nước": reading_time(water, now, WATER_FRESHNESS) if water is not None else None,
-        "Cập nhật lượng mưa": reading_time(rain, now, RAIN_FRESHNESS) if rain is not None else None,
+        "Mực nước (cm)": values.get("water_level"),
+        "Mưa tích lũy (mm)": values.get("rain_mm"),
+        "Cường độ mưa (mm/h)": values.get("rain_rate"),
+        "Cập nhật telemetry": telemetry_time(reading, now, reading_error),
     }
 
 
-def render_overview(stations, selected, row, alerts_by_id, list_error, reading_error):
+def render_overview(stations, selected, reading, now, alerts_by_id, list_error, reading_error):
     st.header("Tổng quan hệ thống", anchor="overview", width="stretch")
     cards = []
-    for field, timestamp, unit, label in (
-        ("Mực nước (cm)", "Cập nhật mực nước", "cm", "Mực nước gần nhất"),
-        ("Mưa tích lũy (mm)", "Cập nhật lượng mưa", "mm", "Mưa tích lũy từ khi khởi động"),
+    updated = telemetry_time(reading, now, reading_error)
+    for field, unit, label in (
+        ("water_level", "cm", "Mực nước gần nhất"),
+        ("rain_mm", "mm", "Mưa tích lũy từ khi khởi động"),
     ):
-        value = row.get(field)
-        missing = "Chưa tải được số đo" if reading_error else "Chưa có số đo"
-        details = f"{selected or 'Chưa chọn trạm'} · {row.get(timestamp) or missing}"
+        value = reading[field] if reading is not None else None
+        details = f"{selected or 'Chưa chọn trạm'} · {updated}"
+        if reading is not None and value is None:
+            details += " · Số đo không khả dụng"
         cards.append((label, "—" if value is None else f"{value:.2f} {unit}", details))
 
     total = len(stations) if stations is not None else None
@@ -98,7 +99,7 @@ def select_table_station(visible_ids):
 
 def render_station_table(stations, rows, selected, list_error, latest_errors):
     st.subheader("Giám sát trạm quan trắc", anchor="stations")
-    st.caption("Số đo gần nhất của từng cảm biến · Giờ Việt Nam (UTC+7)")
+    st.caption("Bản ghi telemetry gần nhất của mỗi trạm · Giờ Việt Nam (UTC+7). Dấu — biểu thị số đo không khả dụng.")
     if list_error:
         st.warning(f"Danh sách trạm chưa cập nhật được. {list_error.user_message}")
     if not stations:
@@ -232,11 +233,11 @@ def dashboard(alert_slot):
     alerts = state.get("alerts_by_id", {})
     now = datetime.now(UTC)
     rows = {
-        device_id: station_row(station, latest.get(device_id, {}), now)
+        device_id: station_row(station, latest.get(device_id), now, latest_errors.get(device_id))
         for device_id, station in (stations or {}).items()
     }
     render_overview(
-        stations, selected, rows.get(selected, {}), alerts, state.get("stations_error"), latest_errors.get(selected),
+        stations, selected, latest.get(selected), now, alerts, state.get("stations_error"), latest_errors.get(selected),
     )
     with st.container(border=True, key="station_panel"):
         render_station_table(stations, rows, selected, state.get("stations_error"), latest_errors)

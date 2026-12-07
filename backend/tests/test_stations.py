@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 from app.db.session import get_db
 from app.main import app
-from app.models.tables import Alert, Base, RainReading, Station, WaterLevelReading
+from app.models.tables import Alert, Base, Station, Telemetry
 from app.services import stations
 
 NOW = datetime(2026, 12, 6, 1, tzinfo=UTC)
@@ -22,21 +22,14 @@ END = "2026-12-06T00:59:00Z"
 BOUNDS = {"start": START, "end": END}
 
 
-def water_reading(device_id, seconds_ago, water_level):
-    return WaterLevelReading(
+def telemetry(device_id, seconds_ago, *, water_level=None, rain_mm=None):
+    return Telemetry(
         device_id=device_id,
         water_level=water_level,
+        rain_mm=rain_mm,
+        rain_rate=None if rain_mm is None else (16.76 if rain_mm else 0.0),
         rssi=-55,
         uptime_ms=4_294_967_295,
-        timestamp=NOW - timedelta(seconds=seconds_ago),
-    )
-
-
-def rain_reading(device_id, seconds_ago, rain_mm):
-    return RainReading(
-        device_id=device_id,
-        rain_mm=rain_mm,
-        rain_rate=16.76 if rain_mm else 0,
         timestamp=NOW - timedelta(seconds=seconds_ago),
     )
 
@@ -78,21 +71,17 @@ def station_db():
         ])
         db.flush()
         db.add_all([
-            water_reading("last-will", 60, 42.5),
-            water_reading("last-will", 30, 50.0),
-            water_reading("last-will", 121, 27.0),
-            water_reading("last-will", 120, 32.0),
-            water_reading("last-will", 90, 38.0),
-            water_reading("last-will", 30, 51.0),
-            water_reading("live", 80, 99.0),
-            water_reading("telemetry-only", 0, 21.0),
-            rain_reading("last-will", 75, 0.56),
-            rain_reading("last-will", 15, 1.68),
-            rain_reading("last-will", 121, 0),
-            rain_reading("last-will", 120, 0),
-            rain_reading("last-will", 15, 1.96),
-            rain_reading("live", 60, 2.24),
-            rain_reading("rain-only", 0, 0),
+            telemetry("last-will", 60, water_level=42.5),
+            telemetry("last-will", 15, water_level=50.0, rain_mm=1.68),
+            telemetry("last-will", 121, water_level=27.0, rain_mm=0.0),
+            telemetry("last-will", 120, water_level=32.0, rain_mm=0.0),
+            telemetry("last-will", 90, water_level=38.0),
+            telemetry("last-will", 75, rain_mm=0.56),
+            telemetry("last-will", 60, water_level=43.0),
+            telemetry("last-will", 15, rain_mm=1.96),
+            telemetry("live", 80, water_level=99.0, rain_mm=2.24),
+            telemetry("telemetry-only", 0, water_level=21.0),
+            telemetry("rain-only", 0, rain_mm=0.0),
             Alert(device_id="last-will", level=AlertLevel.WATCH, water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
             Alert(device_id="last-will", level=AlertLevel.WARNING, water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
             Alert(device_id="live", level=AlertLevel.DANGER, water_level=80.0, timestamp=NOW),
@@ -130,45 +119,48 @@ def test_station_list_reports_current_connectivity(client):
     }
 
 
-def test_latest_returns_newest_reading_of_each_sensor_even_offline(client):
+def test_latest_returns_one_row_offline_and_preserves_null_at_timestamp_tie(client):
     response = client.get("/stations/last-will/latest")
     assert response.status_code == 200
     assert response.json() == {
         "device_id": "last-will",
-        "water": {"water_level": 51.0, "rssi": -55, "uptime_ms": 4_294_967_295, "timestamp": "2026-12-06T00:59:30Z"},
-        "rain": {"rain_mm": 1.96, "rain_rate": 16.76, "rssi": None, "uptime_ms": None, "timestamp": "2026-12-06T00:59:45Z"},
+        "reading": {
+            "timestamp": "2026-12-06T00:59:45Z", "water_level": None, "rain_mm": 1.96,
+            "rain_rate": 16.76, "rssi": -55, "uptime_ms": 4_294_967_295,
+        },
     }
 
 
-@pytest.mark.parametrize("device_id, present, absent", [("telemetry-only", "water", "rain"), ("rain-only", "rain", "water")])
-def test_latest_and_history_with_readings_from_only_one_sensor(client, device_id, present, absent):
+@pytest.mark.parametrize(("device_id", "measurements"), [
+    ("live", (99.0, 2.24, 16.76)),
+    ("telemetry-only", (21.0, None, None)),
+    ("rain-only", (None, 0.0, 0.0)),
+])
+def test_latest_and_history_preserve_reading_fields(client, device_id, measurements):
     response = client.get(f"/stations/{device_id}/latest")
     assert response.status_code == 200
     latest = response.json()
     assert latest["device_id"] == device_id
-    assert latest[present]["timestamp"] == "2026-12-06T01:00:00Z"
-    assert latest[absent] is None
-    if present == "rain":
-        assert latest["rain"]["rain_mm"] == 0
+    reading = latest["reading"]
+    assert (reading["water_level"], reading["rain_mm"], reading["rain_rate"]) == measurements
 
     history = client.get(f"/stations/{device_id}/history", params={"start": START, "end": NOW.isoformat()})
     assert history.status_code == 200
-    assert history.json() == {"device_id": device_id, present: [latest[present]], absent: []}
+    assert history.json() == {"device_id": device_id, "items": [reading]}
 
 
-def test_history_filters_station_and_includes_bounds_in_time_order(client):
+def test_history_filters_station_and_includes_bounds_in_timestamp_and_id_order(client):
     response = client.get("/stations/last-will/history", params=BOUNDS)
     assert response.status_code == 200
     data = response.json()
     assert data["device_id"] == "last-will"
-    assert [(item["timestamp"], item["water_level"]) for item in data["water"]] == [
-        (START, 32.0),
-        ("2026-12-06T00:58:30Z", 38.0),
-        (END, 42.5),
-    ]
-    assert [(item["timestamp"], item["rain_mm"]) for item in data["rain"]] == [
-        (START, 0.0),
-        ("2026-12-06T00:58:45Z", 0.56),
+    assert [(item["timestamp"], item["water_level"], item["rain_mm"], item["rain_rate"])
+            for item in data["items"]] == [
+        (START, 32.0, 0.0, 0.0),
+        ("2026-12-06T00:58:30Z", 38.0, None, None),
+        ("2026-12-06T00:58:45Z", None, 0.56, 16.76),
+        (END, 42.5, None, None),
+        (END, 43.0, None, None),
     ]
 
 
@@ -178,8 +170,7 @@ def test_history_allows_equal_bounds_and_utc_offset(client):
         params={"start": "2026-12-06T07:59:00+07:00", "end": "2026-12-05T19:59:00-05:00"},
     )
     assert response.status_code == 200
-    assert [item["timestamp"] for item in response.json()["water"]] == [END]
-    assert response.json()["rain"] == []
+    assert [item["timestamp"] for item in response.json()["items"]] == [END, END]
 
 
 def test_history_accepts_exactly_24_hours(client):
@@ -188,7 +179,7 @@ def test_history_accepts_exactly_24_hours(client):
         params={"start": "2026-12-05T07:59:00+07:00", "end": END},
     )
     assert response.status_code == 200
-    assert response.json()["water"][-1]["timestamp"] == END
+    assert response.json()["items"][-1]["timestamp"] == END
 
 
 def test_status_preserves_metadata_after_offline_status(client):
@@ -258,10 +249,10 @@ def test_unknown_station_returns_404(client, resource):
 def test_station_without_readings_or_alerts(client):
     latest = client.get("/stations/empty/latest")
     assert latest.status_code == 200
-    assert latest.json() == {"device_id": "empty", "water": None, "rain": None}
+    assert latest.json() == {"device_id": "empty", "reading": None}
     history = client.get("/stations/empty/history", params=BOUNDS)
     assert history.status_code == 200
-    assert history.json() == {"device_id": "empty", "water": [], "rain": []}
+    assert history.json() == {"device_id": "empty", "items": []}
     alerts = client.get("/stations/empty/alerts")
     assert alerts.status_code == 200
     assert alerts.json() == {"items": []}

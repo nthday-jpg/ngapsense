@@ -53,33 +53,25 @@ class StationStatus(StationSummary):
     timestamp: UtcTimestamp | None
 
 
-class SensorReading(BaseModel):
+class TelemetryReading(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    timestamp: UtcTimestamp
+    water_level: float | None
+    rain_mm: float | None
+    rain_rate: float | None
     rssi: int | None
     uptime_ms: int | None
-    timestamp: UtcTimestamp
 
 
-class WaterLevelReadingResponse(SensorReading):
-    water_level: float
-
-
-class RainReadingResponse(SensorReading):
-    rain_mm: float
-    rain_rate: float
-
-
-class LatestReadings(BaseModel):
+class LatestTelemetry(BaseModel):
     device_id: str
-    water: WaterLevelReadingResponse | None
-    rain: RainReadingResponse | None
+    reading: TelemetryReading | None
 
 
 class TelemetryHistory(BaseModel):
     device_id: str
-    water: list[WaterLevelReadingResponse]
-    rain: list[RainReadingResponse]
+    items: list[TelemetryReading]
 
 
 class AlertEvent(BaseModel):

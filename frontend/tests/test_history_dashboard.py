@@ -11,16 +11,27 @@ from streamlit.testing.v1 import AppTest
 
 FRONTEND = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 7, 6, 10, tzinfo=UTC)
-WATER = [
-    {"timestamp": "2026-12-07T06:00:06Z", "water_level": 10.0},
-    {"timestamp": "2026-12-07T06:00:11Z", "water_level": 11.0},
-    {"timestamp": "2026-12-07T06:00:27Z", "water_level": 12.0},
+
+def reading(timestamp, water_level=None, rain_mm=None, rain_rate=None):
+    return {
+        "timestamp": f"2026-12-07T{timestamp}Z",
+        "water_level": water_level,
+        "rain_mm": rain_mm,
+        "rain_rate": rain_rate,
+        "rssi": -58,
+        "uptime_ms": 100_000,
+    }
+
+
+READINGS = [
+    reading("06:01:08", rain_mm=0.0, rain_rate=0.0),
+    reading("06:00:06", 10.0, 0.28, 16.8),
+    reading("06:00:11", rain_mm=0.28, rain_rate=16.8),
+    reading("06:00:16", 11.0),
+    reading("06:00:31", 12.0, 0.28, 16.8),
+    reading("06:00:47", 12.0, 0.28, 16.8),
 ]
-RAIN = [
-    {"timestamp": "2026-12-07T06:04:09Z", "rain_mm": 0.56, "rain_rate": 0.0},
-    {"timestamp": "2026-12-07T06:01:08Z", "rain_mm": 0.0, "rain_rate": 0.0},
-    {"timestamp": "2026-12-07T06:00:08Z", "rain_mm": 0.28, "rain_rate": 16.8},
-]
+LATEST = reading("06:05:09", 12.0, 0.0, 0.0)
 
 
 class FixedClock(datetime):
@@ -46,8 +57,8 @@ def dashboard(monkeypatch):
         "stations": stations,
         "clock": 100,
         "latest_by_device": {},
-        "history": {"water": WATER, "rain": RAIN},
-        "latest": {"water": WATER[-1], "rain": RAIN[1]},
+        "history": READINGS,
+        "latest": LATEST,
         "sensors": {"water_level": None, "rain": None},
         "alerts": [],
         "http_errors": {},
@@ -71,16 +82,16 @@ def dashboard(monkeypatch):
                 "rssi": None, "sensors": state["sensors"],
             }
         elif endpoint == "latest":
-            body = {"device_id": device} | state["latest_by_device"].get(device, state["latest"])
+            body = {"device_id": device, "reading": state["latest_by_device"].get(device, state["latest"])}
         elif endpoint == "alerts":
             body = {"items": [alert for alert in state["alerts"] if alert["device_id"] == device]}
         elif endpoint == "history":
             start, end = bounds(url)
-            body = {"device_id": device} | {
-                sensor: [
-                    reading for reading in readings if start <= datetime.fromisoformat(reading["timestamp"]) <= end
-                ]
-                for sensor, readings in state["history"].items()
+            body = {
+                "device_id": device,
+                "items": [
+                    item for item in state["history"] if start <= datetime.fromisoformat(item["timestamp"]) <= end
+                ],
             }
         else:
             raise AssertionError(url.path)
@@ -193,44 +204,54 @@ def test_history_respects_custom_window(dashboard):
     app.time_input[1].set_value(time(13, 2))
     next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     data = app.session_state["history_snapshot"]["data"]
-    assert data["water"] == []
-    assert data["rain"] == [RAIN[1]]
+    assert data["items"] == [READINGS[0]]
     assert len(app.get("plotly_chart")) == 2
     assert not app.exception
 
 
-@pytest.mark.parametrize(("water", "rain", "chart_count", "notice"), [
-    (WATER, [], 1, "Chưa có số đo mưa"),
-    ([], RAIN, 2, "Chưa có số đo mực nước"),
-    ([], [], 0, "Trạm chưa có số đo"),
+@pytest.mark.parametrize(("items", "chart_count", "notice"), [
+    ([reading("06:00:06", 10.0)], 1, "Chưa có số đo mưa"),
+    ([READINGS[0]], 2, "Chưa có số đo mực nước"),
+    ([], 0, "Trạm chưa có số đo"),
 ])
-def test_partial_or_empty_history(dashboard, water, rain, chart_count, notice):
+def test_partial_or_empty_history(dashboard, items, chart_count, notice):
     app, state, _ = dashboard
-    state["history"] = {"water": water, "rain": rain}
+    state["history"] = items
     app.run()
     assert len(app.get("plotly_chart")) == chart_count
     assert any(info.value.startswith(notice) for info in app.info)
     assert not app.exception
 
 
-def test_chart_uses_independent_local_dates_and_preserves_zero_and_rain_reset(dashboard):
+def test_charts_keep_sensor_nulls_and_break_all_lines_after_a_telemetry_gap(dashboard):
     app, _, _ = dashboard
     charts = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
     water, total = charts[0]["data"]
     rate = charts[1]["data"][0]
     assert water.get("yaxis", "y") == "y" and total["yaxis"] == "y2"
     assert charts[0]["layout"]["yaxis2"]["side"] == "right"
-    assert water["x"] == ["2026-12-07T13:00:06", "2026-12-07T13:00:11", None, "2026-12-07T13:00:27"]
-    assert water["y"] == [10.0, 11.0, None, 12.0]
-    assert water["mode"] == "lines+markers"
-    assert total["x"] == rate["x"] == [
-        "2026-12-07T13:00:08", "2026-12-07T13:01:08", None, "2026-12-07T13:04:09",
+    assert water["x"] == total["x"] == rate["x"] == [
+        "2026-12-07T13:00:06", "2026-12-07T13:00:11", "2026-12-07T13:00:16",
+        "2026-12-07T13:00:31", None, "2026-12-07T13:00:47", None, "2026-12-07T13:01:08",
     ]
-    assert total["y"] == [0.28, 0.0, None, 0.56]
-    assert rate["y"] == [16.8, 0.0, None, 0.0]
+    assert water["y"] == [10.0, None, 11.0, 12.0, None, 12.0, None, None]
+    assert total["y"] == [0.28, 0.28, None, 0.28, None, 0.28, None, 0.0]
+    assert rate["y"] == [16.8, 16.8, None, 16.8, None, 16.8, None, 0.0]
+    assert all(trace["connectgaps"] is False for trace in (water, total, rate))
+    assert water["mode"] == "lines+markers"
     assert total["line"]["shape"] == "hv"
     assert len({tuple(chart["layout"]["xaxis"]["range"]) for chart in charts}) == 1
     assert any("Giá trị có thể giảm khi thiết bị khởi động lại." in caption.value for caption in app.caption)
+
+
+def test_malformed_history_is_reported_without_breaking_live_dashboard(dashboard):
+    app, state, _ = dashboard
+    state["history"] = [READINGS[0] | {"rain_rate": None}]
+    app.run()
+    assert "Phản hồi từ backend không đúng định dạng" in app.warning[-1].value
+    assert not app.get("plotly_chart")
+    assert overview(app, "strong")[:2] == ["12.00 cm", "0.00 mm"]
+    assert not app.exception
 
 
 def test_history_connection_failure_can_be_retried(dashboard):
@@ -277,17 +298,24 @@ def test_station_list_changes_update_history_options(dashboard):
     assert not app.exception
 
 
-@pytest.mark.parametrize(("water", "rain", "expected", "missing"), [
-    (None, None, ["—", "—"], 2),
-    (None, RAIN[1], ["—", "0.00 mm"], 1),
-    (WATER[-1] | {"water_level": 0}, None, ["0.00 cm", "—"], 1),
+@pytest.mark.parametrize(("latest", "expected", "notice", "missing"), [
+    (None, ["—", "—"], "Chưa có số đo", 2),
+    (READINGS[0], ["—", "0.00 mm"], "Số đo không khả dụng", 1),
+    (reading("06:05:09", 0), ["0.00 cm", "—"], "Số đo không khả dụng", 1),
 ])
-def test_latest_missing_readings_and_valid_zero(dashboard, water, rain, expected, missing):
+def test_latest_missing_readings_and_valid_zero(dashboard, latest, expected, notice, missing):
     app, state, _ = dashboard
-    state["latest"] = {"water": water, "rain": rain}
+    state["latest"] = latest
     app.run()
     assert overview(app, "strong")[:2] == expected
-    assert sum(note.endswith("Chưa có số đo") for note in overview(app, "small")) == missing
+    notes = overview(app, "small")[:2]
+    assert sum(note.endswith(notice) for note in notes) == missing
+    update = app.dataframe[0].value.iloc[0]["Cập nhật telemetry"]
+    if latest is not None:
+        assert all(update in note for note in notes)
+    else:
+        assert update == "Chưa có số đo"
+    assert sum(node.value.endswith("Chưa có thông tin") for node in app.markdown) == 2
     assert not app.exception
 
 
@@ -308,9 +336,9 @@ def test_status_503_preserves_latest_and_shows_unknown_sensor_health(dashboard):
 
 def test_latest_response_error_keeps_other_sections(dashboard):
     app, state, _ = dashboard
-    state["latest"] = {"water": {"water_level": "0"}, "rain": None}
+    state["latest"] = LATEST | {"water_level": "0"}
     state["sensors"] = {"water_level": "ERROR", "rain": "SELF_TEST"}
-    state["alerts"] = [WATER[-1] | {"level": "future_level", "device_id": "station-1"}]
+    state["alerts"] = [LATEST | {"level": "future_level", "device_id": "station-1"}]
     app.run()
     assert overview(app, "strong") == ["—", "—", "2", "1 / 2", "1"]
     assert any("Phản hồi từ backend không đúng định dạng" in node.value for node in app.caption)
@@ -350,33 +378,27 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     assert not app.exception
 
 
-@pytest.mark.parametrize(("water_age", "rain_age", "water_freshness", "rain_freshness"), [
-    (10, 60, "Dữ liệu mới", "Dữ liệu mới"),
-    (15, 180, "Dữ liệu mới", "Dữ liệu mới"),
-    (16, 181, "Dữ liệu đã cũ", "Dữ liệu đã cũ"),
-    (16, 180, "Dữ liệu đã cũ", "Dữ liệu mới"),
-])
-def test_water_and_rain_freshness(dashboard, water_age, rain_age, water_freshness, rain_freshness):
+@pytest.mark.parametrize(("age", "freshness"), [(10, "Dữ liệu mới"), (15, "Dữ liệu mới"), (16, "Dữ liệu đã cũ")])
+def test_telemetry_freshness(dashboard, age, freshness):
     from frontend.app import station_row
 
-    water = WATER[-1] | {"timestamp": (NOW - timedelta(seconds=water_age)).isoformat()}
-    rain = RAIN[0] | {"timestamp": (NOW - timedelta(seconds=rain_age)).isoformat()}
+    timestamp = NOW - timedelta(seconds=age)
+    latest = LATEST | {"timestamp": timestamp.isoformat()}
     offline = {"device_id": "station-2", "online": False}
-    row = station_row(offline, {"water": water, "rain": rain}, NOW)
-    assert row["Cập nhật mực nước"].endswith(water_freshness)
-    assert row["Cập nhật lượng mưa"].endswith(rain_freshness)
-    assert row["Mực nước (cm)"] == water["water_level"]
-    assert row["Mưa tích lũy (mm)"] == rain["rain_mm"]
+    row = station_row(offline, latest, NOW)
+    assert row["Cập nhật telemetry"] == f"07/12/2026 13:09:{60 - age:02} · {freshness}"
+    assert row["Mực nước (cm)"] == latest["water_level"]
+    assert row["Mưa tích lũy (mm)"] == latest["rain_mm"]
 
 
 def test_overview_filters_and_table_selection(dashboard):
     from streamlit.proto.WidgetStates_pb2 import WidgetStates
 
     app, state, requests = dashboard
-    state["latest_by_device"]["station-2"] = {"water": None, "rain": RAIN[1]}
+    state["latest_by_device"]["station-2"] = READINGS[0]
     state["alerts"] = [
-        WATER[-1] | {"level": "warning", "device_id": "station-1"},
-        WATER[0] | {"level": "watch", "device_id": "station-2"},
+        LATEST | {"level": "warning", "device_id": "station-1"},
+        READINGS[1] | {"level": "watch", "device_id": "station-2"},
     ]
     app.run()
     assert overview(app, "strong") == ["12.00 cm", "0.00 mm", "2", "1 / 2", "2"]
@@ -391,7 +413,7 @@ def test_overview_filters_and_table_selection(dashboard):
     table = app.dataframe[0].value.iloc[0]
     assert table["Mưa tích lũy (mm)"] == 0
     assert table["Cường độ mưa (mm/h)"] == 0
-    assert table["Cập nhật lượng mưa"].endswith("Dữ liệu đã cũ")
+    assert table["Cập nhật telemetry"].endswith("Dữ liệu đã cũ")
     assert not requests
 
     # AppTest has no dataframe row setter. Send the same row-selection state as the grid.

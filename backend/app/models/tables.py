@@ -1,7 +1,18 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, false
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Double,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    false,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
@@ -19,10 +30,13 @@ def _text_enum(enum: type[StrEnum], constraint_name: str) -> Enum:
     )
 
 
-def _measurement_check(column: str, name: str) -> CheckConstraint:
+def _measurement_check(column: str, name: str, *, nullable: bool = False) -> CheckConstraint:
     # Subtracting a finite number from itself yields zero. NaN and infinities
     # yield NaN in PostgreSQL and NULL in SQLite.
-    return CheckConstraint(f"{column} >= 0 AND COALESCE({column} - {column}, -1) = 0", name=name)
+    valid = f"{column} >= 0 AND COALESCE({column} - {column}, -1) = 0"
+    if nullable:
+        valid = f"{column} IS NULL OR ({valid})"
+    return CheckConstraint(valid, name=name)
 
 
 class Base(DeclarativeBase):
@@ -49,38 +63,26 @@ class Station(Base):
     )
 
 
-class WaterLevelReading(Base):
-    __tablename__ = "water_level_readings"
+class Telemetry(Base):
+    __tablename__ = "telemetry"
     __table_args__ = (
-        _measurement_check("water_level", "ck_water_level_readings_water_level"),
-        CheckConstraint("uptime_ms >= 0", name="ck_water_level_readings_uptime_ms"),
-        Index("ix_water_level_readings_device_timestamp", "device_id", "timestamp", "id"),
+        _measurement_check("water_level", "ck_telemetry_water_level", nullable=True),
+        _measurement_check("rain_mm", "ck_telemetry_rain_mm", nullable=True),
+        _measurement_check("rain_rate", "ck_telemetry_rain_rate", nullable=True),
+        CheckConstraint("(rain_mm IS NULL) = (rain_rate IS NULL)", name="ck_telemetry_rain_pair"),
+        CheckConstraint("water_level IS NOT NULL OR rain_mm IS NOT NULL", name="ck_telemetry_has_measurement"),
+        CheckConstraint("uptime_ms >= 0", name="ck_telemetry_uptime_ms"),
+        Index("ix_telemetry_device_timestamp", "device_id", "timestamp", "id"),
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id"))
-    water_level: Mapped[float]
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    water_level: Mapped[float | None] = mapped_column(Double)
+    rain_mm: Mapped[float | None] = mapped_column(Double)
+    rain_rate: Mapped[float | None] = mapped_column(Double)
     rssi: Mapped[int | None]
     uptime_ms: Mapped[int | None] = mapped_column(BigInteger)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-
-
-class RainReading(Base):
-    __tablename__ = "rain_readings"
-    __table_args__ = (
-        _measurement_check("rain_mm", "ck_rain_readings_rain_mm"),
-        _measurement_check("rain_rate", "ck_rain_readings_rain_rate"),
-        CheckConstraint("uptime_ms >= 0", name="ck_rain_readings_uptime_ms"),
-        Index("ix_rain_readings_device_timestamp", "device_id", "timestamp", "id"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id"))
-    rain_mm: Mapped[float]
-    rain_rate: Mapped[float]
-    rssi: Mapped[int | None]
-    uptime_ms: Mapped[int | None] = mapped_column(BigInteger)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class Alert(Base):

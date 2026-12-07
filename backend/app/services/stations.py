@@ -3,19 +3,18 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
-from app.models.tables import Alert, RainReading, Station, WaterLevelReading
+from app.models.tables import Alert, Station, Telemetry
 from app.schemas.stations import (
     AlertEvent,
     AlertList,
     HistoryRange,
-    LatestReadings,
-    RainReadingResponse,
+    LatestTelemetry,
     SensorStatus,
     StationList,
     StationStatus,
     StationSummary,
     TelemetryHistory,
-    WaterLevelReadingResponse,
+    TelemetryReading,
 )
 
 HEARTBEAT_TIMEOUT = timedelta(seconds=90)
@@ -44,24 +43,17 @@ def list_stations(db: Session) -> StationList:
     return StationList(items=[StationSummary.model_validate(row) for row in db.execute(query)])
 
 
-def latest(db: Session, device_id: str) -> LatestReadings:
+def latest(db: Session, device_id: str) -> LatestTelemetry:
     _require_station(db, device_id)
-    water = db.scalar(
-        select(WaterLevelReading)
-        .where(WaterLevelReading.device_id == device_id)
-        .order_by(WaterLevelReading.timestamp.desc(), WaterLevelReading.id.desc())
+    row = db.scalar(
+        select(Telemetry)
+        .where(Telemetry.device_id == device_id)
+        .order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
         .limit(1)
     )
-    rain = db.scalar(
-        select(RainReading)
-        .where(RainReading.device_id == device_id)
-        .order_by(RainReading.timestamp.desc(), RainReading.id.desc())
-        .limit(1)
-    )
-    return LatestReadings(
+    return LatestTelemetry(
         device_id=device_id,
-        water=WaterLevelReadingResponse.model_validate(water) if water is not None else None,
-        rain=RainReadingResponse.model_validate(rain) if rain is not None else None,
+        reading=TelemetryReading.model_validate(row) if row is not None else None,
     )
 
 
@@ -84,20 +76,14 @@ def status(db: Session, device_id: str) -> StationStatus:
 
 def history(db: Session, device_id: str, bounds: HistoryRange) -> TelemetryHistory:
     _require_station(db, device_id)
-    water_query = (
-        select(WaterLevelReading)
-        .where(WaterLevelReading.device_id == device_id, WaterLevelReading.timestamp.between(bounds.start, bounds.end))
-        .order_by(WaterLevelReading.timestamp, WaterLevelReading.id)
-    )
-    rain_query = (
-        select(RainReading)
-        .where(RainReading.device_id == device_id, RainReading.timestamp.between(bounds.start, bounds.end))
-        .order_by(RainReading.timestamp, RainReading.id)
+    query = (
+        select(Telemetry)
+        .where(Telemetry.device_id == device_id, Telemetry.timestamp.between(bounds.start, bounds.end))
+        .order_by(Telemetry.timestamp, Telemetry.id)
     )
     return TelemetryHistory(
         device_id=device_id,
-        water=[WaterLevelReadingResponse.model_validate(row) for row in db.scalars(water_query)],
-        rain=[RainReadingResponse.model_validate(row) for row in db.scalars(rain_query)],
+        items=[TelemetryReading.model_validate(row) for row in db.scalars(query)],
     )
 
 

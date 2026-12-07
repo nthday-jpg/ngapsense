@@ -67,7 +67,7 @@ def update_live(state, selected: str | None, refresh: bool, list_error: ApiError
                         blocked = error
                 else:
                     values[device_id] = data
-        state.latest_by_id = latest
+        state.latest_by_id = {device_id: data["reading"] for device_id, data in latest.items()}
         state.alerts_by_id = alerts
         state.latest_errors = latest_errors
         state.alert_errors = alert_errors

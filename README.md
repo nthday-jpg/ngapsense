@@ -12,14 +12,14 @@ flowchart LR
   ESP[Wokwi ESP32 and sensors] --> Broker[EMQX MQTT broker]
   Broker --> Listener[Standalone MQTT listener]
   Broker -. planned ingestion .-> API[FastAPI]
-  API <--> DB[(PostgreSQL)]
+  API <--> DB[(PostgreSQL telemetry)]
   UI[Streamlit] --> API
 ```
 
 | Component | Current status |
 | --- | --- |
 | ESP32 and MQTT | An HC-SR04 measures water level and a pushbutton simulates a tipping-bucket rain gauge. Firmware publishes measurements and device health. The paho-mqtt listener prints messages. |
-| Backend and storage | FastAPI, Pydantic, SQLAlchemy ORM, and psycopg provide health checks and station read APIs. PostgreSQL runs locally or on Supabase. Demo data supports frontend development. |
+| Backend and storage | FastAPI, Pydantic, SQLAlchemy ORM, and psycopg provide health checks and station read APIs. PostgreSQL stores one telemetry record per sampling instant. FastAPI and Streamlit use the same measurement fields for latest and history. Demo data supports frontend development. |
 | Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The standalone scikit-learn prototype in `AI/` awaits integration. |
 
 ## MQTT contract
@@ -61,25 +61,32 @@ reading give `ERROR`. One or two failures, or no valid reading yet, give `DEGRAD
 the error condition applies. Rain sensor health is `HEALTHY` unless the contact stays closed
 for at least five minutes, when it becomes `ERROR`. Device connectivity is separate.
 
-### Planned telemetry and backend handling
+### Unified telemetry contract
 
-`ngapsense/{device_id}/telemetry/water`
-
-```json
-{"device_id":"esp32-01","water_level":25.4,"rssi":-55,"uptime_ms":120000}
-```
-
-`ngapsense/{device_id}/telemetry/rain`
+The target for firmware and ingestion is one non-retained message on
+`ngapsense/{device_id}/telemetry` every 5 s. Each accepted message becomes one database record
+with a UTC timestamp assigned by the backend at receipt.
 
 ```json
-{"device_id":"esp32-01","rain_mm":12.57,"rain_rate":16.76,"rssi":-55,"uptime_ms":120000}
+{
+  "device_id": "esp32-01-7f3a9c",
+  "water_level": null,
+  "rain_mm": 12.57,
+  "rain_rate": 16.76,
+  "rssi": -55,
+  "uptime_ms": 120000
+}
 ```
 
-- `water_level` is in cm, `rain_mm` is accumulated rainfall in mm since boot, and `rain_rate`
-  is in mm/h. Zero is a valid reading. `rssi` is in dBm and `uptime_ms` is the ESP32 counter in ms.
-- The planned cadence is 5 s for water, 60 s for rain, and 30 s for heartbeat, with a 90 s
-  heartbeat timeout. An error in one sensor leaves the other sensor free to publish. The backend
-  adds a UTC receipt timestamp to each message independently.
+- The ESP32 reads water level every 1 s and the rain gauge records individual bucket tips.
+  `water_level` is in cm, `rain_mm` is accumulated rainfall in mm since boot, and `rain_rate`
+  is the rainfall in the trailing 60 s expressed in mm/h. The rate is recalculated at each publish.
+  `rssi` is in dBm and `uptime_ms` is the ESP32 counter in ms.
+- When the water reading is unavailable, send `water_level: null`. When the rain readings are
+  unavailable, send both `rain_mm: null` and `rain_rate: null`. A valid reading may be zero.
+  Measurements must be finite and nonnegative. When neither sensor has a valid measurement,
+  skip the telemetry message and record. Heartbeat runs independently every 30 s.
+
 - Use the topic's `device_id` and discard messages with a conflicting payload ID. A station
   becomes known on valid telemetry or status. For `status`,
   require boolean `online` and merge optional `fw`, `uptime_ms`, `rssi` and supplied sensor keys
@@ -92,10 +99,12 @@ for at least five minutes, when it becomes `ERROR`. Device connectivity is separ
   example `{"command_id":"cmd-123","action":"LED_ON","result":"success"}`.
   The current receipt-only ACK cannot complete a planned command.
 
-The firmware and listener still use the current topics. The telemetry split and database ingestion
-are planned for the MQTT integration stage. When adding ingestion, the backend needs an allowlist
-of accepted `device_id` values. The unauthenticated public EMQX broker is suitable only for
-simulation. An allowlist cannot prevent impersonation of an accepted ID.
+The backend, REST API, and dashboard support unified telemetry with nullable fields using demo
+data. The current firmware already uses the same topic and sends the combined payload every
+5 s when a valid water reading is available. Its nullable payload behavior still needs to be
+implemented. The standalone listener only prints messages. Database ingestion from MQTT is
+pending. When adding ingestion, the backend needs an allowlist of accepted `device_id` values.
+The unauthenticated public EMQX broker is suitable only for simulation.
 
 ## REST API
 
@@ -109,14 +118,31 @@ Local development endpoints are available without authentication. Inspect their 
 | `GET /health` | **200** with `{"status":"ok"}`, independent of PostgreSQL. |
 | `GET /health/db` | **200** with `{"database":"connected"}`, or **503** with `{"database":"unavailable"}`. |
 | `GET /stations` | `{"items":[...]}` containing `device_id`, `online`, and nullable `last_heartbeat_at` per station. |
-| `GET /stations/{device_id}/latest` | `device_id`, `water`, and `rain`. A known station returns **200**, including when offline or missing any or all readings. A missing sensor reading is `null`. |
+| `GET /stations/{device_id}/latest` | `device_id` and `reading`, the complete latest telemetry record by timestamp and ID descending. A known station returns **200** even when offline. `reading` is `null` until the station has a record. |
 | `GET /stations/{device_id}/status` | The list entry fields plus `fw`, `rssi`, `uptime_ms`, `sensors` with nullable `water_level` and `rain` states, and `timestamp` for the last status. Unknown metadata is `null`. |
-| `GET /stations/{device_id}/history` | `device_id` and separate `water` and `rain` arrays in ascending timestamp and ID order. Empty series return `[]`. |
+| `GET /stations/{device_id}/history` | `device_id` and `items`, one list of telemetry records in ascending timestamp and ID order. An empty range returns `items: []`. |
 | `GET /stations/{device_id}/alerts` | `{"items":[...]}` containing up to the **100** most recent alerts in descending timestamp and ID order. Each item has `device_id`, `level`, `water_level` in cm, and `timestamp`. |
 
-Each water or rain reading includes the respective measurement fields from MQTT, its own
-`timestamp`, and nullable `rssi` and `uptime_ms`. Latest picks the greatest ID when timestamps
-tie. An empty station returns `{"device_id":"esp32-01","water":null,"rain":null}`.
+Both endpoints use the same reading object. It contains the stored UTC timestamp, all three
+nullable measurements, and nullable `rssi` and `uptime_ms`. They return the recorded nulls
+and zeros. A missing measurement in the latest record stays null even if an older record
+contains a value for that sensor.
+
+```json
+{
+  "device_id": "esp32-01",
+  "reading": {
+    "timestamp": "2026-12-08T00:00:05Z",
+    "water_level": null,
+    "rain_mm": 12.57,
+    "rain_rate": 16.76,
+    "rssi": -55,
+    "uptime_ms": 120000
+  }
+}
+```
+
+The history response wraps the same objects as `{"device_id":"esp32-01","items":[...]}`.
 `last_heartbeat_at` tracks live online status. The read API reports a station online only
 while `mqtt_online` is true and its last heartbeat is less than 90 s old.
 
@@ -145,14 +171,14 @@ must record that status.
 | Table | Fields |
 | --- | --- |
 | `stations` | `device_id` (PK), `mqtt_online` (default false), nullable `last_heartbeat_at`, `status_at`, `fw`, `uptime_ms`, `rssi`, `water_sensor_status`, and `rain_sensor_status`. |
-| `water_level_readings` | Generated `id` (PK), `device_id` (FK to `stations`), `water_level`, `timestamp`, nullable `rssi` and `uptime_ms`. |
-| `rain_readings` | Generated `id` (PK), `device_id` (FK to `stations`), `rain_mm`, `rain_rate`, `timestamp`, nullable `rssi` and `uptime_ms`. |
+| `telemetry` | Generated `BIGINT` ID (PK), `device_id` (FK to `stations`), required `timestamp` (`TIMESTAMPTZ`), nullable `water_level`, `rain_mm` and `rain_rate` (`DOUBLE PRECISION`), `rssi` (`INTEGER`) and `uptime_ms` (`BIGINT`). |
 | `alerts` | Generated `id` (PK), `device_id` (FK to `stations`), `level` (`watch`, `warning`, `danger`), `water_level`, and `timestamp`. |
 | `users` | Generated `id` (PK), unique `username`, and `password_hash` for provisioned accounts. |
 
-Times use `TIMESTAMPTZ`. Both reading tables and the alerts table index
-`(device_id, timestamp, id)`. Sensor states and alert levels have enum checks. Measurements must
-be finite and nonnegative. An uptime is either `NULL` or a nonnegative bigint.
+Times use `TIMESTAMPTZ`. Telemetry and alerts each index `(device_id, timestamp, id)`.
+Telemetry requires at least one sensor reading. Rain fields are both present or both null.
+Present measurements must be finite and nonnegative. An uptime is either `NULL` or a
+nonnegative bigint. Sensor states and alert levels have enum checks.
 
 ## Run locally
 
@@ -181,62 +207,56 @@ Set `API_BASE_URL` in the root `.env` or in the Streamlit process environment. T
 variable takes precedence, and the default is `http://127.0.0.1:8000`. The Streamlit process
 reads the setting at startup. Latest readings, station status, and alerts refresh every 5 s.
 The station list refreshes about every 30 s. **Làm mới dữ liệu** refreshes both the list and the
-live readings, status, and alerts. The dashboard displays sensor, heartbeat, and alert times in
-`Asia/Ho_Chi_Minh` (UTC+7). Using each sensor's own timestamp, it marks water readings stale
-after 15 s and rain readings stale after 180 s. Station connectivity and sensor health come from
-the API.
+live readings, status, and alerts. The station table shows one latest telemetry timestamp in
+Vietnam time (UTC+7), including for offline stations. A record is stale when it is more than
+15 s old. A null measurement is displayed as unavailable. Connectivity, heartbeat, Wi-Fi signal,
+and sensor health come from station status.
 
-In **Lịch sử quan trắc** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
-24 hours, or enter a custom start and end in Vietnam time (UTC+7). The dashboard queries the current
-station's history API in UTC for up to 24 hours at a time, independently of the 5 s live refresh.
-Use **Làm mới lịch sử** to fetch the selected window again. The Plotly charts show water level (cm),
-rainfall accumulated since the ESP32 booted (mm), and rain intensity (mm/h). Rainfall accumulation
-can drop when the device reboots. Each series uses its own recorded timestamps. Lines break when
-consecutive water readings are more than 15 s apart or rain readings are more than 180 s apart.
+In **Dữ liệu lịch sử** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
+24 hours, or enter a custom start and end in Vietnam time. The dashboard requests one time
+series for the selected station and window. **Làm mới lịch sử** reloads that window independently
+of the 5 s live polling. A null breaks only the affected measurement line. A gap of more than
+15 s between records breaks all lines. The rainfall total can drop when the ESP32 reboots.
 
 To print MQTT messages, optionally configure `backend/.env` from `backend/.env.example` and run
 `uv run python backend/mqtt_listener.py`.
 
 Seeding is explicit and intended for a development database. `demo-esp32-01` starts online and
 times out after 90 s without heartbeats. `demo-esp32-02` is offline with saved readings, and
-`demo-esp32-03` has no readings. The demo water and rain series sample every 5 s and 60 s,
-respectively, with independent timestamps. Rerunning the seed skips existing demo IDs. To reset
-the three managed IDs and their samples in one transaction, run:
+`demo-esp32-03` has no readings. The seed includes 5 s samples, zero readings, partial sensor
+failures, a telemetry gap, and alerts. Rerunning it skips existing demo IDs. To refresh the
+three managed demo IDs and their samples in one transaction, run the following command.
 
 ```powershell
 uv run --directory backend python -m app.db.seed_db --refresh
 ```
 
-### Update an existing local database
+### Start a fresh development database after the schema change
 
-1. Back up the development database with `pg_dump` before changing its schema. If an older
-   `telemetry` table contains readings that still need to be copied, run `app.db.init_db` from an
-   isolated checkout of commit `2784350` first, against that local database. That version copies
-   the two series using `legacy_telemetry_id` to avoid duplicates. Verify the copy and retain the
-   original table and any existing legacy IDs for provenance.
-2. Run the current `init_db` to create missing tables. SQLAlchemy's `create_all()` leaves existing
-   tables unchanged. Existing nullable `legacy_telemetry_id` columns and their unique constraints
-   can stay in place. The current backend no longer uses them.
-3. Apply the SQL below once to the tables created by `2784350`. For a mixed schema, execute only
-   the missing constraints. If validation fails, roll back and review the invalid rows against
-   the source data before retrying. The transaction makes no changes to the stored measurements.
+For an existing development database that only contains demo data, create a fresh database in
+the local PostgreSQL instance. With Docker Compose, use the configured `POSTGRES_USER` in place
+of `ngapsense` if it differs.
 
-```sql
-BEGIN;
-ALTER TABLE stations
-  ADD CONSTRAINT ck_stations_uptime_ms CHECK (uptime_ms >= 0);
-ALTER TABLE water_level_readings
-  ADD CONSTRAINT ck_water_level_readings_water_level
-    CHECK (water_level >= 0 AND COALESCE(water_level - water_level, -1) = 0),
-  ADD CONSTRAINT ck_water_level_readings_uptime_ms CHECK (uptime_ms >= 0);
-ALTER TABLE rain_readings
-  ADD CONSTRAINT ck_rain_readings_rain_mm CHECK (rain_mm >= 0 AND COALESCE(rain_mm - rain_mm, -1) = 0),
-  ADD CONSTRAINT ck_rain_readings_rain_rate CHECK (rain_rate >= 0 AND COALESCE(rain_rate - rain_rate, -1) = 0),
-  ADD CONSTRAINT ck_rain_readings_uptime_ms CHECK (uptime_ms >= 0);
-ALTER TABLE alerts
-  ADD CONSTRAINT ck_alerts_water_level CHECK (water_level >= 0 AND COALESCE(water_level - water_level, -1) = 0);
-COMMIT;
+```powershell
+docker compose up -d --wait postgres
+docker compose exec postgres createdb -U ngapsense ngapsense_unified_dev
 ```
+
+Change the database name at the end of the root `.env` value for `DATABASE_URL` to
+`ngapsense_unified_dev`. Update the process variable too if it is set. Then initialize the schema,
+seed the data, and restart FastAPI against that database.
+
+```powershell
+uv run --directory backend python -m app.db.init_db
+uv run --directory backend python -m app.db.seed_db
+```
+
+`create_all()` creates missing tables. Existing tables and rows stay in place. If the old
+database contains historical data to preserve, back it up and plan a separate import into the
+new database. Keep each source reading's station, timestamp, metadata and sensor values. Import
+independent readings as partial telemetry records and verify the imported rows against the
+source before switching databases. A pre-existing table named `telemetry` also needs a schema
+check before any import.
 
 ## Testing and next steps
 
@@ -252,6 +272,6 @@ station endpoints from `/docs`. With FastAPI still running, stop the test Postgr
 check `/health` (**200**) and `/health/db` (**503**). Start PostgreSQL and check that `/health/db`
 returns **200** again.
 
-Next, split telemetry in firmware and add MQTT ingestion. Administrator login, automatic
+Next, implement nullable telemetry in firmware and add MQTT ingestion. Administrator login, automatic
 alerts and notifications, demo controls, chatbot queries, and forecast
 integration remain planned.

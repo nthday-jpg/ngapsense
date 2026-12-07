@@ -7,8 +7,11 @@ import pytest
 
 FRONTEND = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 7, 6, tzinfo=UTC)
-WATER = {"timestamp": NOW.isoformat(), "water_level": 0}
-RAIN = {"timestamp": NOW.isoformat(), "rain_mm": 0, "rain_rate": 0}
+READING = {
+    "timestamp": NOW.isoformat(), "water_level": 0, "rain_mm": 0, "rain_rate": 0,
+    "rssi": -55, "uptime_ms": 120_000,
+}
+ALERT = {"timestamp": NOW.isoformat(), "water_level": 0, "device_id": "station-1"}
 STATION = {"device_id": "station-1", "online": True, "last_heartbeat_at": NOW.isoformat()}
 
 
@@ -32,14 +35,22 @@ def api(monkeypatch):
     ("get_status", STATION | {"rssi": None, "sensors": {"water_level": "HEALTHY"}}),
     ("get_status", STATION | {"rssi": None, "sensors": {"water_level": [], "rain": None}}),
     ("get_status", STATION | {"rssi": True, "sensors": {"water_level": None, "rain": None}}),
-    ("get_latest", {"device_id": "station-1", "rain": None}),
-    ("get_latest", {"device_id": "station-1", "water": [], "rain": None}),
-    ("get_latest", {"device_id": "station-1", "water": None, "rain": RAIN | {"rain_rate": "0"}}),
-    ("get_history", {"device_id": "station-1", "water": None, "rain": []}),
-    ("get_history", {"device_id": "station-1", "water": [], "rain": [{"timestamp": NOW.isoformat()}]}),
-    ("get_history", {"device_id": "station-1", "water": [WATER | {"timestamp": "invalid"}], "rain": []}),
-    ("get_alerts", {"items": [WATER | {"device_id": "station-1"}]}),
-    ("get_alerts", {"items": [WATER | {"device_id": "station-1", "level": {}}]}),
+    ("get_latest", {"device_id": "station-1"}),
+    ("get_latest", {"device_id": "station-2", "reading": READING}),
+    ("get_latest", {"device_id": "station-1", "reading": []}),
+    ("get_latest", {"device_id": "station-1", "reading": READING | {"rain_rate": None}}),
+    ("get_history", {"device_id": "station-1", "items": None}),
+    ("get_history", {"device_id": "station-2", "items": []}),
+    ("get_history", {"device_id": "station-1", "items": [None]}),
+    ("get_history", {"device_id": "station-1", "items": [READING | {"rain_mm": None}]}),
+    ("get_history", {"device_id": "station-1", "items": [READING | {"timestamp": "2026-12-07T06:00:00"}]}),
+    ("get_history", {"device_id": "station-1", "items": [READING | {"timestamp": "invalid"}]}),
+    ("get_history", {"device_id": "station-1", "items": [READING | {"water_level": None, "rain_mm": None, "rain_rate": None}]}),
+    ("get_latest", {"device_id": "station-1", "reading": READING | {"rssi": True}}),
+    ("get_latest", {"device_id": "station-1", "reading": READING | {"uptime_ms": -1}}),
+    ("get_latest", {"device_id": "station-1", "reading": {k: v for k, v in READING.items() if k != "rain_rate"}}),
+    ("get_alerts", {"items": [ALERT]}),
+    ("get_alerts", {"items": [ALERT | {"level": {}}]}),
     ("get_alerts", {"items": [{"device_id": "station-1", "level": "watch", "water_level": 0}]}),
 ])
 def test_malformed_api_response_returns_api_error(api, monkeypatch, function, payload):
@@ -53,13 +64,27 @@ def test_malformed_api_response_returns_api_error(api, monkeypatch, function, pa
     assert exc.value.code == "response"
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), False, -1, 10**400])
-def test_invalid_measurement_values_are_rejected(api, monkeypatch, value):
-    payload = {"device_id": "station-1", "water": WATER | {"water_level": value}, "rain": RAIN}
+@pytest.mark.parametrize("field", ["water_level", "rain_mm", "rain_rate"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), False, "0", -1, 10**400])
+def test_invalid_measurement_values_are_rejected(api, monkeypatch, field, value):
+    payload = {"device_id": "station-1", "reading": READING | {field: value}}
     monkeypatch.setattr(api, "urlopen", lambda *args, **kwargs: BytesIO(json.dumps(payload).encode()))
     with pytest.raises(api.ApiError) as exc:
         api.get_latest("station-1")
     assert exc.value.code == "response"
+
+
+def test_latest_and_history_accept_unified_readings_without_changing_null_or_zero(api, monkeypatch):
+    water_only = READING | {"rain_mm": None, "rain_rate": None}
+    rain_only = READING | {"water_level": None, "rssi": None, "uptime_ms": None}
+    latest = {"device_id": "station-1", "reading": rain_only}
+    history = {"device_id": "station-1", "items": [READING, water_only, rain_only]}
+    empty = {"device_id": "station-1", "reading": None}
+    payloads = iter((latest, history, empty))
+    monkeypatch.setattr(api, "urlopen", lambda *args, **kwargs: BytesIO(json.dumps(next(payloads)).encode()))
+    assert api.get_latest("station-1") == latest
+    assert api.get_history("station-1", NOW - timedelta(hours=1), NOW) == history
+    assert api.get_latest("station-1") == empty
 
 
 def test_base_url_precedence(api, monkeypatch, tmp_path):
