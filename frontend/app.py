@@ -1,11 +1,12 @@
-from datetime import UTC, datetime, timedelta
-from time import monotonic
+from datetime import UTC, datetime
+from html import escape
 
+import pandas as pd
 import streamlit as st
 
 from components.history import render_history
-from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, RAIN_FRESHNESS, STATIONS_POLL_SECONDS, WATER_FRESHNESS
-from services.api import ApiError, get_alerts, get_latest, get_stations, get_status
+from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, RAIN_FRESHNESS, WATER_FRESHNESS
+from services.monitoring import ALERT_LIMIT_PER_STATION, update_live, update_station_list
 
 SENSOR_HEALTH = {
     "HEALTHY": ":green[Hoạt động bình thường]",
@@ -14,176 +15,313 @@ SENSOR_HEALTH = {
     None: "Chưa có thông tin",
 }
 ALERT_LEVELS = {"watch": "🟡 Theo dõi", "warning": "🟠 Cảnh báo", "danger": "🔴 Nguy hiểm"}
-
-
-def fetch(get_data, *args, after: ApiError | None = None):
-    # A transport failure blocks the rest of this cycle. An HTTP error is endpoint-specific.
-    if after is not None and after.code in {"connection", "url"}:
-        return None, after
-    try:
-        return get_data(*args), None
-    except ApiError as error:
-        return None, error
+SECTIONS = {
+    "overview": "Tổng quan",
+    "stations": "Trạm quan trắc",
+    "history": "Dữ liệu lịch sử",
+    "alerts": "Cảnh báo",
+    "notifications": "Thông báo",
+    "forecast": "Dự báo",
+    "control": "Điều khiển",
+    "accounts": "Tài khoản",
+    "query": "Truy vấn thông tin",
+}
 
 
 def local_time(timestamp: str | None) -> str:
     if timestamp is None:
-        return "Chưa có thông tin"
+        return "—"
     return datetime.fromisoformat(timestamp).astimezone(LOCAL_TIME).strftime("%d/%m/%Y %H:%M:%S")
 
 
-def measurement(value: float | int | None, unit: str) -> str:
-    if value is None:
-        return "—"
-    number = f"{value:.2f}" if isinstance(value, float) else str(value)
-    return f"{number} {unit}"
-
-
-def render_reading(sensor_name: str, reading: dict | None, now: datetime, freshness_limit: timedelta) -> None:
+def reading_time(reading, now, freshness_limit):
     if reading is None:
-        st.caption(f"{sensor_name} · Chưa có số đo")
-        return
+        return "Chưa có số đo"
     timestamp = reading["timestamp"]
     age = now - datetime.fromisoformat(timestamp)
     freshness = "Dữ liệu đã cũ" if age > freshness_limit else "Dữ liệu mới"
-    st.caption(f"{sensor_name} · {local_time(timestamp)} · {freshness}")
+    return f"{local_time(timestamp)} · {freshness}"
 
 
-def render_station(
-    summary: dict | None,
-    status: dict | None,
-    status_error: ApiError | None,
-    latest: dict | None,
-    latest_error: ApiError | None,
-) -> None:
-    station = status if status is not None else summary
+def station_row(station, latest, now):
+    water, rain = latest.get("water"), latest.get("rain")
+    return {
+        "Mã trạm": station["device_id"],
+        "Kết nối": "🟢 Online" if station["online"] else "🟠 Offline",
+        "Mực nước (cm)": water["water_level"] if water is not None else None,
+        "Mưa tích lũy (mm)": rain["rain_mm"] if rain is not None else None,
+        "Cường độ mưa (mm/h)": rain["rain_rate"] if rain is not None else None,
+        "Cập nhật mực nước": reading_time(water, now, WATER_FRESHNESS) if water is not None else None,
+        "Cập nhật lượng mưa": reading_time(rain, now, RAIN_FRESHNESS) if rain is not None else None,
+    }
 
-    connection, heartbeat = st.columns(2)
-    if station is not None:
+
+def render_overview(stations, selected, row, alerts_by_id, list_error, reading_error):
+    st.header("Tổng quan hệ thống", anchor="overview", width="stretch")
+    cards = []
+    for field, timestamp, unit, label in (
+        ("Mực nước (cm)", "Cập nhật mực nước", "cm", "Mực nước gần nhất"),
+        ("Mưa tích lũy (mm)", "Cập nhật lượng mưa", "mm", "Mưa tích lũy từ khi khởi động"),
+    ):
+        value = row.get(field)
+        missing = "Chưa tải được số đo" if reading_error else "Chưa có số đo"
+        details = f"{selected or 'Chưa chọn trạm'} · {row.get(timestamp) or missing}"
+        cards.append((label, "—" if value is None else f"{value:.2f} {unit}", details))
+
+    total = len(stations) if stations is not None else None
+    online = sum(station["online"] for station in stations.values()) if stations is not None else None
+    count = sum(map(len, alerts_by_id.values()))
+    covered = len(alerts_by_id)
+    basis = "Theo danh sách tải lần trước" if list_error and stations is not None else "Toàn hệ thống"
+    cards.extend((
+        ("Tổng số trạm", "—" if total is None else str(total), basis),
+        ("Trạm online", "—" if total is None else f"{online} / {total}", basis),
+        (
+            "Cảnh báo đã tải", str(count) if covered or (total == 0 and not list_error) else "—",
+            f"{covered}/{total if total is not None else '—'} trạm · Tối đa {ALERT_LIMIT_PER_STATION}/trạm",
+        ),
+    ))
+    # The grid keeps all labels visible and wraps cards across columns on narrow screens.
+    html = "".join(
+        f'<div class="dashboard-kpi"><dt>{escape(label)}</dt>'
+        f'<dd><strong>{escape(value)}</strong><small>{escape(note)}</small></dd></div>'
+        for label, value, note in cards
+    )
+    st.html(f'<dl class="dashboard-kpis">{html}</dl>')
+
+
+def select_table_station(visible_ids):
+    rows = st.session_state.stations_grid.selection.rows
+    if rows and 0 <= rows[0] < len(visible_ids):
+        st.session_state.selected_station = visible_ids[rows[0]]
+
+
+def render_station_table(stations, rows, selected, list_error, latest_errors):
+    st.subheader("Giám sát trạm quan trắc", anchor="stations")
+    st.caption("Số đo gần nhất của từng cảm biến · Giờ Việt Nam (UTC+7)")
+    if list_error:
+        st.warning(f"Danh sách trạm chưa cập nhật được. {list_error.user_message}")
+    if not stations:
+        if stations is not None and list_error is None:
+            st.info("Chưa có trạm quan trắc.")
+        return
+
+    search, filter_col = st.columns([2, 1])
+    query = search.text_input("Tìm theo mã trạm", placeholder="Nhập device_id", key="station_search")
+    connection = filter_col.selectbox("Trạng thái kết nối", ["Tất cả", "Online", "Offline"], key="station_filter")
+    visible_ids = [
+        device_id for device_id, station in stations.items()
+        if query.strip().casefold() in device_id.casefold()
+        and (connection == "Tất cả" or station["online"] == (connection == "Online"))
+    ]
+    st.caption(f"Hiển thị {len(visible_ids)} / {len(stations)} trạm.")
+    if visible_ids:
+        table = pd.DataFrame([rows[device_id] for device_id in visible_ids])
+        numeric_columns = ("Mực nước (cm)", "Mưa tích lũy (mm)", "Cường độ mưa (mm/h)")
+        table = table.astype(dict.fromkeys(numeric_columns, "Float64"))
+        st.caption("Đánh dấu ô bên cạnh mã trạm để xem chi tiết và lịch sử.")
+        selected_rows = [visible_ids.index(selected)] if selected in visible_ids else []
+        # Row indices only refer to this exact filtered list.
+        current = st.session_state.get("stations_grid", {})
+        if current.get("selection", {}).get("rows", []) != selected_rows:
+            st.session_state.stations_grid = {"selection": {"rows": selected_rows}}
+        st.dataframe(
+            table, hide_index=True, width="stretch", key="stations_grid",
+            on_select=lambda: select_table_station(visible_ids), selection_mode="single-row",
+            placeholder="—", column_config={
+                name: st.column_config.NumberColumn(format="%.2f") for name in numeric_columns
+            },
+        )
+    else:
+        st.info("Không tìm thấy trạm phù hợp.")
+    if latest_errors:
+        error = next(iter(latest_errors.values()))
+        st.caption(f"Số đo chưa tải được ở {len(latest_errors)}/{len(stations)} trạm. {error.user_message}")
+
+
+def render_station_details(selected, summary, status, error):
+    if selected is None:
+        return
+    with st.expander(f"Chi tiết trạm · {selected}"):
+        if error:
+            st.warning(f"Trạng thái chi tiết chưa khả dụng. {error.user_message}")
+        station = status or summary
+        connection, heartbeat, wifi = st.columns(3)
         connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
-        heartbeat.caption(f"Heartbeat gần nhất · {local_time(station['last_heartbeat_at'])}")
+        heartbeat.write("**Heartbeat gần nhất (UTC+7)**")
+        heartbeat.caption(local_time(station["last_heartbeat_at"]))
+        rssi = status["rssi"] if status is not None else None
+        wifi.write("**Tín hiệu Wi-Fi (RSSI)**")
+        wifi.caption("—" if rssi is None else f"{rssi} dBm")
         if status is None:
-            connection.caption("Theo danh sách trạm vừa tải")
-    else:
-        connection.caption("Chưa xác định được kết nối của trạm")
-    if status_error:
-        st.warning(f"Trạng thái chi tiết chưa khả dụng. {status_error.user_message}")
-
-    st.subheader("Số đo gần nhất")
-    water = latest["water"] if latest is not None else None
-    rain = latest["rain"] if latest is not None else None
-    water_col, rain_col, rate_col, wifi_col = st.columns(4)
-    water_col.metric("Mực nước", measurement(water["water_level"] if water else None, "cm"), border=True)
-    rain_col.metric("Mưa tích lũy từ khi khởi động", measurement(rain["rain_mm"] if rain else None, "mm"), border=True)
-    rate_col.metric("Cường độ mưa", measurement(rain["rain_rate"] if rain else None, "mm/h"), border=True)
-    wifi_col.metric("Tín hiệu Wi-Fi", measurement(status["rssi"] if status else None, "dBm"), border=True)
-
-    if latest_error:
-        st.warning(f"Số đo chưa khả dụng. {latest_error.user_message}")
-    else:
-        now = datetime.now(UTC)
-        water_time, rain_time = st.columns(2)
-        with water_time:
-            render_reading("Mực nước", water, now, WATER_FRESHNESS)
-        with rain_time:
-            render_reading("Lượng mưa", rain, now, RAIN_FRESHNESS)
-
-    st.markdown("**Tình trạng cảm biến**")
-    if status is not None and not status["online"]:
-        st.caption("Đây là tình trạng cảm biến được báo cáo lần cuối.")
-    sensors = status["sensors"] if status is not None else {}
-    water_health, rain_health = st.columns(2)
-    water_health.write(f"Mực nước · {SENSOR_HEALTH.get(sensors.get('water_level'), 'Không xác định')}")
-    rain_health.write(f"Lượng mưa · {SENSOR_HEALTH.get(sensors.get('rain'), 'Không xác định')}")
+            connection.caption("Theo danh sách trạm tải gần nhất")
+        elif not status["online"]:
+            connection.caption("Tình trạng cảm biến được báo cáo lần cuối.")
+        st.markdown("**Tình trạng cảm biến**")
+        sensors = status["sensors"] if status is not None else {}
+        water, rain = st.columns(2)
+        water.write(f"Mực nước · {SENSOR_HEALTH.get(sensors.get('water_level'), 'Không xác định')}")
+        rain.write(f"Lượng mưa · {SENSOR_HEALTH.get(sensors.get('rain'), 'Không xác định')}")
 
 
-def render_alerts(alerts: list[dict] | None, error: ApiError | None) -> None:
-    st.subheader("Cảnh báo gần đây")
-    if error:
-        st.warning(f"Cảnh báo chưa tải được. {error.user_message}")
-    elif not alerts:
-        st.info("Trạm chưa có cảnh báo.")
-    else:
-        rows = [
+def render_alerts(stations, alerts_by_id, errors, list_error):
+    total = len(stations) if stations is not None else None
+    if total:
+        st.caption(f"Đã tải {len(alerts_by_id)}/{total} trạm · Tối đa {ALERT_LIMIT_PER_STATION} sự kiện gần nhất mỗi trạm.")
+    if errors or list_error:
+        error = next(iter(errors.values()), list_error)
+        st.warning(f"Cảnh báo chưa tải được đầy đủ. {error.user_message}")
+    alerts = [alert for events in alerts_by_id.values() for alert in events]
+    if alerts:
+        alerts.sort(key=lambda alert: datetime.fromisoformat(alert["timestamp"]), reverse=True)
+        st.dataframe([
             {
-                "Thời điểm (UTC+7)": local_time(alert["timestamp"]),
+                "Mã trạm": alert["device_id"],
                 "Mức cảnh báo": ALERT_LEVELS.get(alert["level"], "Không xác định"),
                 "Mực nước (cm)": alert["water_level"],
+                "Thời điểm (UTC+7)": local_time(alert["timestamp"]),
             }
             for alert in alerts
-        ]
-        st.dataframe(rows, hide_index=True, width="stretch")
+        ], hide_index=True, width="stretch")
+    elif not errors and not list_error:
+        st.info("Chưa ghi nhận cảnh báo." if total else "Chưa có trạm quan trắc.")
 
 
-def render_backend_connection(connection, *errors: ApiError | None) -> None:
-    for error in errors:
-        if error is not None and error.code in {"connection", "url"}:
-            connection.warning(error.user_message)
-            return
-    if errors and all(error is not None and error.code == "timeout" for error in errors):
-        connection.warning(errors[0].user_message)
+def render_backend_connection(column, state):
+    errors = [*state.get("latest_errors", {}).values(), *state.get("alert_errors", {}).values()]
+    errors.extend(error for error in (state.get("stations_error"), state.get("status_error")) if error)
+    if state.get("live_blocked"):
+        column.warning(state.live_blocked.user_message)
+    elif any(error.code == 503 for error in errors):
+        column.warning("Backend phản hồi · Cơ sở dữ liệu tạm thời chưa khả dụng.")
+    elif errors:
+        column.warning("Backend phản hồi · Một số dữ liệu chưa tải được.")
     else:
-        connection.write(":green[● Đã kết nối backend]")
+        column.write(":green[● Đã kết nối backend]")
 
 
 @st.fragment(run_every=LIVE_POLL_INTERVAL)
-def dashboard() -> None:
-    connection, refresh = st.columns([3, 1], vertical_alignment="center")
-    refresh_now = refresh.button("Làm mới dữ liệu", width="stretch")
+def dashboard(alert_slot):
     state = st.session_state
-    by_id = state.get("stations_by_id")
-    stations_error = state.get("stations_error")
-    poll_stations = refresh_now or monotonic() >= state.get("stations_next_poll", 0)
-    if poll_stations:
-        stations, stations_error = fetch(get_stations)
-        state["stations_error"] = stations_error
-        state["stations_next_poll"] = monotonic() + STATIONS_POLL_SECONDS
-        if stations is not None:
-            by_id = {station["device_id"]: station for station in stations}
-            state["stations_by_id"] = by_id
+    with st.container(border=True, key="dashboard_header"):
+        title, connection, refresh, account = st.columns([2, 2, 1.5, 1.5], vertical_alignment="center")
+        title.subheader("NGAP Sense", anchor=False)
+        refresh_now = refresh.button("Làm mới dữ liệu", key="refresh_live", width="stretch")
+        account.markdown("**Quản trị viên**")
+        account.caption("Chưa tích hợp đăng nhập")
 
-    with st.container(border=True):
-        st.subheader("Giám sát trạm quan trắc")
-        chosen = state.get("selected_station")
-        if stations_error:
-            st.warning(f"Lần cập nhật danh sách trạm gần nhất thất bại. {stations_error.user_message}")
-        if not by_id:
-            if chosen is not None:
-                state.selected_station = None
-                st.rerun()
-            if by_id is not None and stations_error is None:
-                st.info("Chưa có trạm quan trắc.")
-            render_backend_connection(connection, stations_error)
-            return
+    list_error = update_station_list(state, refresh_now)
+    stations = state.get("stations_by_id")
+    selected = state.get("selected_station")
+    if selected not in (stations or {}):
+        selected = next(iter(stations or {}), None)
+    state.selected_station = selected
+    station_ids = tuple(stations or {})
+    selection_changed = state.get("history_station", selected) != selected
+    options_changed = state.get("history_station_ids", station_ids) != station_ids
+    if selected is not None or "history_station" in state:
+        state.history_station = selected
+    if selection_changed or options_changed:
+        state.history_station_ids = station_ids
+        st.rerun()
 
-        if state.get("station_picker") not in by_id:
-            state.station_picker = chosen if chosen in by_id else next(iter(by_id))
-        selected = st.selectbox("Mã trạm (device_id)", list(by_id), key="station_picker", width=360)
-        station_changed = "selected_station" in state and selected != chosen
-        state.selected_station = selected
-        # Refresh the separate history panel only when the selected station changes.
-        if station_changed:
-            st.rerun()
+    update_live(state, selected, refresh_now, list_error)
+    render_backend_connection(connection, state)
+    latest = state.get("latest_by_id", {})
+    latest_errors = state.get("latest_errors", {})
+    alerts = state.get("alerts_by_id", {})
+    now = datetime.now(UTC)
+    rows = {
+        device_id: station_row(station, latest.get(device_id, {}), now)
+        for device_id, station in (stations or {}).items()
+    }
+    render_overview(
+        stations, selected, rows.get(selected, {}), alerts, state.get("stations_error"), latest_errors.get(selected),
+    )
+    with st.container(border=True, key="station_panel"):
+        render_station_table(stations, rows, selected, state.get("stations_error"), latest_errors)
+        render_station_details(selected, (stations or {}).get(selected), state.station_status, state.status_error)
 
-        station_poll = (stations_error,) if poll_stations else ()
-        status, status_error = fetch(get_status, selected, after=stations_error if poll_stations else None)
-        latest, latest_error = fetch(get_latest, selected, after=status_error)
-        alerts, alerts_error = fetch(get_alerts, selected, after=latest_error)
-        render_backend_connection(connection, *station_poll, status_error, latest_error, alerts_error)
-        summary = by_id[selected] if stations_error is None else None
-        render_station(summary, status, status_error, latest, latest_error)
+    with alert_slot.container():
+        render_alerts(stations, alerts, state.get("alert_errors", {}), state.get("stations_error"))
 
-    with st.container(border=True):
-        render_alerts(alerts, alerts_error)
+
+def render_sidebar():
+    with st.sidebar:
+        st.header("NGAP Sense", anchor=False)
+        links = "".join(f'<a href="#{anchor}">{escape(label)}</a>' for anchor, label in SECTIONS.items())
+        st.html(f'<nav class="dashboard-nav" aria-label="Điều hướng chính">{links}</nav>')
+
+
+def render_extensions(station_ids, selected):
+    with st.container(key="extension_panels"):
+        forecast, control, account = st.columns(3)
+        index = station_ids.index(selected) if selected in station_ids else None
+        with forecast.container(border=True, key="forecast_panel"):
+            st.subheader("Dự báo mực nước", anchor="forecast")
+            st.selectbox("Trạm dự báo", station_ids, index=index, disabled=True)
+            st.selectbox("Khoảng dự báo", ["+1 giờ", "+3 giờ", "+6 giờ"], disabled=True)
+            with st.container(border=True):
+                st.caption("Chưa tích hợp mô hình. Biểu đồ dự báo sẽ hiển thị tại đây.")
+        with control.container(border=True, key="control_panel"):
+            st.subheader("Điều khiển thiết bị", anchor="control")
+            st.selectbox("Trạm điều khiển", station_ids, index=index, disabled=True)
+            led, buzzer = st.columns(2)
+            led.toggle("LED", disabled=True)
+            buzzer.toggle("Buzzer", disabled=True)
+            st.caption("Chưa hỗ trợ gửi lệnh. Kết quả lệnh sẽ hiển thị tại đây.")
+        with account.container(border=True, key="account_panel"):
+            st.subheader("Tài khoản", anchor="accounts")
+            st.write("Khu vực dành cho quản trị viên.")
+            st.caption("Chưa triển khai đăng nhập và đăng xuất.")
+
+    with st.container(border=True, key="query_panel"):
+        st.subheader("Truy vấn thông tin", anchor="query")
+        prompt, action = st.columns([4, 1], vertical_alignment="bottom")
+        prompt.text_input("Câu hỏi hoặc yêu cầu tra cứu", disabled=True)
+        action.button("Truy vấn", disabled=True, width="stretch")
+        st.caption("Chưa tích hợp dịch vụ truy vấn.")
 
 
 if __name__ == "__main__":
-    st.set_page_config(page_title="NgậpSense", layout="wide")
-    st.title("NgậpSense")
-    st.caption("Giám sát mực nước, lượng mưa và cảnh báo nguy cơ ngập.")
-    dashboard()
-    selected_station = st.session_state.setdefault("selected_station", None)
-    if selected_station is not None:
-        render_history(selected_station, LOCAL_TIME)
-    else:
-        st.session_state.pop("history_snapshot", None)
+    st.set_page_config(page_title="NGAP Sense", layout="wide")
+    st.html("""
+        <style>
+          .dashboard-nav { display: grid; gap: 0.25rem; }
+          .dashboard-nav a { display: block; border-radius: 0.375rem; padding: 0.55rem 0.75rem;
+                             color: inherit; text-decoration: none; }
+          .dashboard-nav a:hover, .dashboard-nav a:focus-visible { background: #e9ebed; }
+          .st-key-dashboard_header, .st-key-station_panel, .st-key-history_panel,
+          .st-key-alert_panel, .st-key-notification_panel, .st-key-query_panel,
+          .st-key-forecast_panel, .st-key-control_panel, .st-key-account_panel { background: #fff; }
+          dl.dashboard-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+                              gap: 0.75rem; margin: 0 !important; padding: 0 !important; }
+          .dashboard-kpi { background: #fff; border: 1px solid #d5d7da; border-radius: 0.375rem;
+                           padding: 0.875rem; overflow-wrap: anywhere; }
+          .dashboard-kpi dt { font-size: 0.8125rem; min-height: 2.5rem; }
+          .dashboard-kpi dd { margin: 0.25rem 0 0; }
+          .dashboard-kpi strong { display: block; font-size: 1.625rem; font-weight: 650; }
+          .dashboard-kpi small { display: block; color: #555e68; font-size: 0.75rem; }
+          @media (max-width: 1100px) { dl.dashboard-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+          @media (max-width: 640px) { dl.dashboard-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        </style>
+    """)
+    render_sidebar()
+    live_panel = st.container()
+    history_panel = st.container()
+    with st.container():
+        alerts, notifications = st.columns([3, 2])
+        with alerts.container(border=True, key="alert_panel"):
+            st.subheader("Cảnh báo gần đây", anchor="alerts")
+            alert_slot = st.empty()
+        with notifications.container(border=True, key="notification_panel"):
+            st.subheader("Trung tâm thông báo", anchor="notifications")
+            st.caption("Chưa tích hợp email và thông báo từ xa.")
+
+    with live_panel:
+        dashboard(alert_slot)
+    station_ids = list(st.session_state.get("stations_by_id", {}))
+    st.session_state.history_station_ids = tuple(station_ids)
+    with history_panel:
+        render_history(station_ids, LOCAL_TIME)
+    render_extensions(station_ids, st.session_state.get("selected_station"))

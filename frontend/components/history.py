@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 from constants import RAIN_CHART_GAP, WATER_CHART_GAP
 from services.api import ApiError, get_history
@@ -46,15 +47,16 @@ def readings_frame(readings: list[dict], zone: ZoneInfo, chart_gap: timedelta) -
     return frame
 
 
-def render_chart(
+def reading_trace(
     frame: pd.DataFrame,
     field: str,
     unit: str,
-    bounds: tuple[datetime, datetime],
     *,
+    label: str,
     color: str,
     line_shape: str = "linear",
-) -> None:
+    dash: str = "solid",
+) -> go.Scatter:
     # Send local wall-clock dates to Plotly so the display uses UTC+7 in every browser.
     local_dates = frame["timestamp"].dt.tz_localize(None)
     dates, values = [], []
@@ -66,37 +68,58 @@ def render_chart(
         dates.append(date)
         values.append(value)
 
-    figure = go.Figure(go.Scatter(
+    return go.Scatter(
         x=dates,
         y=values,
         mode="lines+markers",
-        line={"shape": line_shape, "color": color},
+        name=f"{label} ({unit})",
+        line={"shape": line_shape, "color": color, "dash": dash},
         marker={"size": 5},
         connectgaps=False,
         cliponaxis=False,
-        hovertemplate=f"%{{x|%d/%m/%Y %H:%M:%S}} (UTC+7)<br>%{{y}} {unit}<extra></extra>",
-    ))
+        hovertemplate=f"%{{x|%d/%m/%Y %H:%M:%S}} (UTC+7)<br>{label} %{{y}} {unit}<extra></extra>",
+    )
+
+
+def render_chart(figure: go.Figure, bounds: tuple[datetime, datetime], key: str, *, height: int) -> None:
     figure.update_layout(
-        height=250,
-        margin={"l": 0, "r": 12, "t": 12, "b": 0},
+        height=height,
+        margin={"l": 0, "r": 0, "t": 12, "b": 0},
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
         xaxis={
             "type": "date",
             "range": [bound.replace(tzinfo=None) for bound in bounds],
             "tickformat": "%H:%M:%S\n%d/%m",
         },
-        yaxis={"title": unit, "rangemode": "tozero", "fixedrange": True},
+        legend={"orientation": "h", "x": 0, "y": 1.02, "yanchor": "bottom"},
     )
-    st.plotly_chart(figure, key=f"history_chart_{field}", width="stretch")
+    figure.update_yaxes(rangemode="tozero", fixedrange=True)
+    st.plotly_chart(figure, key=key, width="stretch")
+
+
+def select_history_station() -> None:
+    st.session_state.selected_station = st.session_state.history_station
 
 
 @st.fragment
-def render_history(device_id: str, zone: ZoneInfo) -> None:
-    with st.container(border=True):
-        st.subheader("Lịch sử quan trắc")
-        st.caption(f"Trạm {device_id} · Giờ Việt Nam (UTC+7)")
-        filters, actions = st.columns([3, 1], vertical_alignment="bottom")
-        choice = filters.selectbox("Khoảng thời gian", [*PRESETS, CUSTOM], index=1)
-        refresh = actions.button("Làm mới lịch sử", width="stretch")
+def render_history(station_ids: list[str], zone: ZoneInfo) -> None:
+    with st.container(border=True, key="history_panel"):
+        st.subheader("Dữ liệu lịch sử", anchor="history")
+        st.caption("Giờ Việt Nam (UTC+7) · Tối đa 24 giờ mỗi lần tra cứu")
+        if not station_ids:
+            st.session_state.pop("history_snapshot", None)
+            st.info("Chưa có trạm để xem lịch sử.")
+            return
+
+        station, filters, actions = st.columns([2, 2, 1.5], vertical_alignment="bottom")
+        device_id = station.selectbox(
+            "Trạm quan trắc", station_ids, key="history_station", on_change=select_history_station,
+        )
+        if device_id != st.session_state.get("status_device"):
+            st.rerun()
+        choice = filters.selectbox("Khoảng thời gian", [*PRESETS, CUSTOM], index=1, key="history_range")
+        refresh = actions.button("Làm mới lịch sử", key="refresh_history", width="stretch")
 
         custom = custom_bounds(zone) if choice == CUSTOM else None
         request = (device_id, choice, custom)
@@ -132,25 +155,32 @@ def render_history(device_id: str, zone: ZoneInfo) -> None:
             st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")
             return
 
-        st.markdown("**Mực nước**")
+        figure = make_subplots(specs=[[{"secondary_y": True}]])
         if data["water"]:
             water = readings_frame(data["water"], zone, WATER_CHART_GAP)
-            render_chart(water, "water_level", "cm", bounds, color="#1476ab")
+            figure.add_trace(reading_trace(water, "water_level", "cm", label="Mực nước", color="#303842"))
         else:
             st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
 
         if data["rain"]:
             rain = readings_frame(data["rain"], zone, RAIN_CHART_GAP)
-            total, rate = st.columns(2)
-            with total:
-                st.markdown("**Lượng mưa tích lũy từ khi ESP32 khởi động**")
-                render_chart(rain, "rain_mm", "mm", bounds, color="#157a70", line_shape="hv")
-                st.caption(
-                    "Lượng mưa được tích lũy kể từ khi ESP32 khởi động. "
-                    "Giá trị có thể giảm khi thiết bị khởi động lại."
-                )
-            with rate:
-                st.markdown("**Cường độ mưa**")
-                render_chart(rain, "rain_rate", "mm/h", bounds, color="#6757a6")
+            figure.add_trace(reading_trace(
+                rain, "rain_mm", "mm", label="Mưa tích lũy", color="#626f7c", line_shape="hv", dash="dash",
+            ), secondary_y=True)
         else:
             st.info("Chưa có số đo mưa trong khoảng thời gian này.")
+
+        figure.update_layout(showlegend=True)
+        figure.update_yaxes(title_text="cm", secondary_y=False, visible=bool(data["water"]))
+        figure.update_yaxes(title_text="mm", secondary_y=True, visible=bool(data["rain"]), showgrid=False)
+        render_chart(figure, bounds, "history_combined_chart", height=320)
+
+        if data["rain"]:
+            st.caption(
+                "Lượng mưa được tích lũy kể từ khi ESP32 khởi động. "
+                "Giá trị có thể giảm khi thiết bị khởi động lại."
+            )
+            st.markdown("**Cường độ mưa**")
+            intensity = go.Figure(reading_trace(rain, "rain_rate", "mm/h", label="Cường độ mưa", color="#303842"))
+            intensity.update_yaxes(title_text="mm/h")
+            render_chart(intensity, bounds, "history_rain_rate_chart", height=230)

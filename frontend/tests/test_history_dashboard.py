@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -33,16 +34,18 @@ def dashboard(monkeypatch):
     monkeypatch.syspath_prepend(str(FRONTEND.parent))
     monkeypatch.syspath_prepend(str(FRONTEND))
     from components import history
-    from services import api
+    from services import api, monitoring
 
     monkeypatch.setattr(api, "API_BASE_URL", "http://127.0.0.1:18004")
     monkeypatch.setattr(history, "datetime", FixedClock)
     stations = [
-        {"device_id": device, "online": False, "last_heartbeat_at": None}
+        {"device_id": device, "online": device == "station-1", "last_heartbeat_at": None}
         for device in ("station-1", "station-2")
     ]
     state = {
         "stations": stations,
+        "clock": 100,
+        "latest_by_device": {},
         "history": {"water": WATER, "rain": RAIN},
         "latest": {"water": WATER[-1], "rain": RAIN[1]},
         "sensors": {"water_level": None, "rain": None},
@@ -50,6 +53,7 @@ def dashboard(monkeypatch):
         "http_errors": {},
         "unavailable": False,
     }
+    monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
     requests = []
 
     def open_url(request, *, timeout):
@@ -67,9 +71,9 @@ def dashboard(monkeypatch):
                 "rssi": None, "sensors": state["sensors"],
             }
         elif endpoint == "latest":
-            body = {"device_id": device} | state["latest"]
+            body = {"device_id": device} | state["latest_by_device"].get(device, state["latest"])
         elif endpoint == "alerts":
-            body = {"items": state["alerts"]}
+            body = {"items": [alert for alert in state["alerts"] if alert["device_id"] == device]}
         elif endpoint == "history":
             start, end = bounds(url)
             body = {"device_id": device} | {
@@ -90,6 +94,11 @@ def history_requests(requests):
     return [url for url in requests if url.path.endswith("/history")]
 
 
+def overview(app, element):
+    grid = next(node.proto.body for node in app.get("html") if node.proto.body.startswith('<dl class="dashboard-kpis">'))
+    return [node.text for node in ElementTree.fromstring(grid).findall(f"./div/dd/{element}")]
+
+
 def bounds(url):
     params = parse_qs(url.query)
     return datetime.fromisoformat(params["start"][0]), datetime.fromisoformat(params["end"][0])
@@ -103,63 +112,73 @@ def test_history_refresh_is_independent_of_live_dashboard(dashboard):
     assert end - start == timedelta(hours=1)
     assert app.session_state["history_snapshot"]["bounds"] == (start, end)
 
-    app.button[0].click().run()
+    app.button(key="refresh_live").click().run()
     assert len(history_requests(requests)) == 1
-    app.selectbox[0].select("station-2").run()
+    app.selectbox(key="history_station").select("station-2").run()
     assert len(history_requests(requests)) == 2
     assert history_requests(requests)[-1].path == "/stations/station-2/history"
-    app.selectbox[1].select("24 giờ gần nhất").run()
+    app.selectbox(key="history_range").select("24 giờ gần nhất").run()
     start, end = bounds(history_requests(requests)[-1])
     assert end - start == timedelta(hours=24)
-    app.button[1].click().run()
+    app.button(key="refresh_history").click().run()
     assert len(history_requests(requests)) == 4
-    assert app.selectbox[0].value == "station-2"
-    assert app.metric[0].value == "12.00 cm"
+    assert app.selectbox(key="history_station").value == "station-2"
+    assert overview(app, "strong")[0] == "12.00 cm"
     assert not app.exception
 
 
 def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
-    app, _, requests = dashboard
-    app.run().selectbox[0].select("station-2").run()
-    assert len([url for url in requests if url.path == "/stations"]) == 1
-    live_paths = [f"/stations/station-2/{endpoint}" for endpoint in ("status", "latest", "alerts")]
-
+    app, state, requests = dashboard
+    app.run()
     requests.clear()
+    app.selectbox(key="history_station").select("station-2").run()
+    assert [url.path for url in requests] == ["/stations/station-2/status", "/stations/station-2/history"]
+
+    live_paths = [
+        "/stations/station-2/status",
+        "/stations/station-2/latest", "/stations/station-1/latest",
+        "/stations/station-2/alerts", "/stations/station-1/alerts",
+    ]
+    requests.clear()
+    app.run()
+    assert not requests
+
+    state["clock"] += 5
     app.run()
     assert [url.path for url in requests] == live_paths
 
     requests.clear()
-    app.session_state["stations_next_poll"] = 0
+    state["clock"] += 25
     app.run()
     assert [url.path for url in requests] == ["/stations", *live_paths]
 
     requests.clear()
-    app.button[0].click().run()
+    app.button(key="refresh_live").click().run()
     assert [url.path for url in requests] == ["/stations", *live_paths]
-    assert app.selectbox[0].value == "station-2"
+    assert app.selectbox(key="history_station").value == "station-2"
     assert not app.exception
 
 
 def test_custom_bounds_use_vietnam_time_and_reject_invalid_ranges(dashboard):
     app, _, requests = dashboard
-    app.run().selectbox[1].select("Tùy chỉnh").run()
+    app.run().selectbox(key="history_range").select("Tùy chỉnh").run()
     for widget in app.date_input:
         widget.set_value(date(2026, 12, 7))
     app.time_input[0].set_value(time(13))
     app.time_input[1].set_value(time(14))
-    app.button[2].click().run()
+    next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     assert bounds(history_requests(requests)[-1]) == (
         datetime(2026, 12, 7, 6, tzinfo=UTC), datetime(2026, 12, 7, 7, tzinfo=UTC),
     )
 
     count = len(history_requests(requests))
     app.time_input[1].set_value(time(12))
-    app.button[2].click().run()
+    next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     assert len(history_requests(requests)) == count
     assert "bắt đầu" in app.warning[-1].value
 
     app.date_input[1].set_value(date(2026, 12, 9))
-    app.button[2].click().run()
+    next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     assert len(history_requests(requests)) == count
     assert "24 giờ" in app.warning[-1].value
     assert not app.exception
@@ -167,12 +186,12 @@ def test_custom_bounds_use_vietnam_time_and_reject_invalid_ranges(dashboard):
 
 def test_history_respects_custom_window(dashboard):
     app, _, _ = dashboard
-    app.run().selectbox[1].select("Tùy chỉnh").run()
+    app.run().selectbox(key="history_range").select("Tùy chỉnh").run()
     for widget in app.date_input:
         widget.set_value(NOW.date())
     app.time_input[0].set_value(time(13, 1))
     app.time_input[1].set_value(time(13, 2))
-    app.button[2].click().run()
+    next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     data = app.session_state["history_snapshot"]["data"]
     assert data["water"] == []
     assert data["rain"] == [RAIN[1]]
@@ -197,7 +216,10 @@ def test_partial_or_empty_history(dashboard, water, rain, chart_count, notice):
 def test_chart_uses_independent_local_dates_and_preserves_zero_and_rain_reset(dashboard):
     app, _, _ = dashboard
     charts = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
-    water, total, rate = [chart["data"][0] for chart in charts]
+    water, total = charts[0]["data"]
+    rate = charts[1]["data"][0]
+    assert water.get("yaxis", "y") == "y" and total["yaxis"] == "y2"
+    assert charts[0]["layout"]["yaxis2"]["side"] == "right"
     assert water["x"] == ["2026-12-07T13:00:06", "2026-12-07T13:00:11", None, "2026-12-07T13:00:27"]
     assert water["y"] == [10.0, 11.0, None, 12.0]
     assert water["mode"] == "lines+markers"
@@ -215,12 +237,12 @@ def test_history_connection_failure_can_be_retried(dashboard):
     app, state, _ = dashboard
     app.run()
     state["unavailable"] = True
-    app.button[-1].click().run()
+    app.button(key="refresh_history").click().run()
     assert "Không kết nối" in app.warning[-1].value
     assert not app.get("plotly_chart")
     state["unavailable"] = False
-    app.button[-1].click().run()
-    assert len(app.get("plotly_chart")) == 3
+    app.button(key="refresh_history").click().run()
+    assert len(app.get("plotly_chart")) == 2
     assert not app.exception
 
 
@@ -230,20 +252,42 @@ def test_no_stations(dashboard):
     app.run().run()
     assert [url.path for url in requests] == ["/stations"]
     assert any("Chưa có trạm quan trắc" in notice.value for notice in app.info)
-    assert not app.selectbox and not app.metric and not app.exception
+    assert overview(app, "strong") == ["—", "—", "0", "0 / 0", "0"]
+    assert not app.exception
+
+
+def test_station_list_changes_update_history_options(dashboard):
+    app, state, requests = dashboard
+    station = state["stations"][1]
+    app.run()
+    state["stations"] = []
+    app.button(key="refresh_live").click().run()
+    assert "history_snapshot" not in app.session_state
+
+    state["stations"] = [station]
+    state["clock"] += 30
+    requests.clear()
+    app.run()
+    assert app.selectbox(key="history_station").options == ["station-2"]
+    assert app.selectbox(key="history_station").value == "station-2"
+    assert [url.path for url in requests] == [
+        "/stations", "/stations/station-2/status", "/stations/station-2/latest",
+        "/stations/station-2/alerts", "/stations/station-2/history",
+    ]
+    assert not app.exception
 
 
 @pytest.mark.parametrize(("water", "rain", "expected", "missing"), [
-    (None, None, ["—", "—", "—"], 2),
-    (None, RAIN[1], ["—", "0.00 mm", "0.00 mm/h"], 1),
-    (WATER[-1] | {"water_level": 0}, None, ["0 cm", "—", "—"], 1),
+    (None, None, ["—", "—"], 2),
+    (None, RAIN[1], ["—", "0.00 mm"], 1),
+    (WATER[-1] | {"water_level": 0}, None, ["0.00 cm", "—"], 1),
 ])
 def test_latest_missing_readings_and_valid_zero(dashboard, water, rain, expected, missing):
     app, state, _ = dashboard
     state["latest"] = {"water": water, "rain": rain}
     app.run()
-    assert [metric.value for metric in app.metric[:3]] == expected
-    assert sum(caption.value.endswith("Chưa có số đo") for caption in app.caption) == missing
+    assert overview(app, "strong")[:2] == expected
+    assert sum(note.endswith("Chưa có số đo") for note in overview(app, "small")) == missing
     assert not app.exception
 
 
@@ -251,11 +295,11 @@ def test_status_503_preserves_latest_and_shows_unknown_sensor_health(dashboard):
     app, state, _ = dashboard
     state["http_errors"]["status"] = 503
     app.run()
-    assert app.metric[0].value == "12.00 cm"
-    assert app.metric[3].value == "—"
-    assert any("Đã kết nối backend" in node.value for node in app.markdown)
-    assert any("Trạm offline" in node.value for node in app.markdown)
-    assert any("Theo danh sách trạm vừa tải" in node.value for node in app.caption)
+    assert overview(app, "strong")[0] == "12.00 cm"
+    assert overview(app, "strong")[3] == "1 / 2"
+    assert any("Backend phản hồi" in node.value for node in app.warning)
+    assert any("Trạm đang kết nối" in node.value for node in app.markdown)
+    assert any("Theo danh sách trạm tải gần nhất" in node.value for node in app.caption)
     assert any("Trạng thái chi tiết chưa khả dụng. Cơ sở dữ liệu" in node.value for node in app.warning)
     assert any("Tình trạng cảm biến" in node.value for node in app.markdown)
     assert sum(node.value.endswith("Chưa có thông tin") for node in app.markdown) == 2
@@ -268,12 +312,12 @@ def test_latest_response_error_keeps_other_sections(dashboard):
     state["sensors"] = {"water_level": "ERROR", "rain": "SELF_TEST"}
     state["alerts"] = [WATER[-1] | {"level": "future_level", "device_id": "station-1"}]
     app.run()
-    assert [metric.value for metric in app.metric] == ["—"] * 4
-    assert any("Phản hồi từ backend không đúng định dạng" in node.value for node in app.warning)
+    assert overview(app, "strong") == ["—", "—", "2", "1 / 2", "1"]
+    assert any("Phản hồi từ backend không đúng định dạng" in node.value for node in app.caption)
     assert any("Lỗi cảm biến" in node.value for node in app.markdown)
     assert any("Lượng mưa · Không xác định" in node.value for node in app.markdown)
-    assert app.dataframe[0].value.iloc[0]["Mức cảnh báo"] == "Không xác định"
-    assert len(app.get("plotly_chart")) == 3
+    assert app.dataframe[1].value.iloc[0]["Mức cảnh báo"] == "Không xác định"
+    assert len(app.get("plotly_chart")) == 2
     assert not app.exception
 
 
@@ -282,45 +326,93 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     app.run()
     state["unavailable"] = True
     requests.clear()
-    app.button[0].click().run()
+    app.button(key="refresh_live").click().run()
     assert [url.path for url in requests] == ["/stations"]
     assert any("Không kết nối được với backend" in node.value for node in app.warning)
-    assert [metric.value for metric in app.metric] == ["—"] * 4
-    assert len(app.get("plotly_chart")) == 3
+    assert overview(app, "strong") == ["—", "—", "2", "1 / 2", "—"]
+    assert len(app.get("plotly_chart")) == 2
 
     requests.clear()
+    state["clock"] += 5
     app.run()
     assert [url.path for url in requests] == ["/stations/station-1/status"]
 
     state["unavailable"] = False
+    state["clock"] += 25
     requests.clear()
     app.run()
     assert [url.path for url in requests] == [
-        "/stations/station-1/status", "/stations/station-1/latest", "/stations/station-1/alerts",
+        "/stations", "/stations/station-1/status", "/stations/station-1/latest",
+        "/stations/station-2/latest", "/stations/station-1/alerts", "/stations/station-2/alerts",
     ]
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
-    assert app.metric[0].value == "12.00 cm"
+    assert overview(app, "strong")[0] == "12.00 cm"
     assert not app.exception
 
 
-@pytest.mark.parametrize(("water_age", "rain_age", "freshness"), [
-    (10, 60, "Dữ liệu mới"),
-    (15, 180, "Dữ liệu mới"),
-    (16, 181, "Dữ liệu đã cũ"),
+@pytest.mark.parametrize(("water_age", "rain_age", "water_freshness", "rain_freshness"), [
+    (10, 60, "Dữ liệu mới", "Dữ liệu mới"),
+    (15, 180, "Dữ liệu mới", "Dữ liệu mới"),
+    (16, 181, "Dữ liệu đã cũ", "Dữ liệu đã cũ"),
+    (16, 180, "Dữ liệu đã cũ", "Dữ liệu mới"),
 ])
-def test_water_and_rain_freshness(dashboard, monkeypatch, water_age, rain_age, freshness):
-    from frontend import app as live
+def test_water_and_rain_freshness(dashboard, water_age, rain_age, water_freshness, rain_freshness):
+    from frontend.app import station_row
 
-    monkeypatch.setattr(live, "datetime", FixedClock)
     water = WATER[-1] | {"timestamp": (NOW - timedelta(seconds=water_age)).isoformat()}
     rain = RAIN[0] | {"timestamp": (NOW - timedelta(seconds=rain_age)).isoformat()}
+    offline = {"device_id": "station-2", "online": False}
+    row = station_row(offline, {"water": water, "rain": rain}, NOW)
+    assert row["Cập nhật mực nước"].endswith(water_freshness)
+    assert row["Cập nhật lượng mưa"].endswith(rain_freshness)
+    assert row["Mực nước (cm)"] == water["water_level"]
+    assert row["Mưa tích lũy (mm)"] == rain["rain_mm"]
 
-    def show_latest(readings):
-        from frontend.app import render_station
 
-        render_station(None, None, None, readings, None)
+def test_overview_filters_and_table_selection(dashboard):
+    from streamlit.proto.WidgetStates_pb2 import WidgetStates
 
-    app = AppTest.from_function(show_latest, args=({"water": water, "rain": rain},)).run()
-    captions = [node.value for node in app.caption if "Dữ liệu" in node.value]
-    assert len(captions) == 2 and all(caption.endswith(freshness) for caption in captions)
+    app, state, requests = dashboard
+    state["latest_by_device"]["station-2"] = {"water": None, "rain": RAIN[1]}
+    state["alerts"] = [
+        WATER[-1] | {"level": "warning", "device_id": "station-1"},
+        WATER[0] | {"level": "watch", "device_id": "station-2"},
+    ]
+    app.run()
+    assert overview(app, "strong") == ["12.00 cm", "0.00 mm", "2", "1 / 2", "2"]
+    assert list(app.dataframe[1].value["Mã trạm"]) == ["station-1", "station-2"]
+
+    requests.clear()
+    app.text_input(key="station_search").input(" STATION-2 ").run()
+    assert list(app.dataframe[0].value["Mã trạm"]) == ["station-2"]
+    app.selectbox(key="station_filter").select("Online").run()
+    assert any("Hiển thị 0 / 2" in caption.value for caption in app.caption)
+    app.selectbox(key="station_filter").select("Offline").run()
+    table = app.dataframe[0].value.iloc[0]
+    assert table["Mưa tích lũy (mm)"] == 0
+    assert table["Cường độ mưa (mm/h)"] == 0
+    assert table["Cập nhật lượng mưa"].endswith("Dữ liệu đã cũ")
+    assert not requests
+
+    # AppTest has no dataframe row setter. Send the same row-selection state as the grid.
+    widgets = WidgetStates()
+    widgets.widgets.add(
+        id=app.dataframe[0].proto.id, string_value=json.dumps({"selection": {"rows": [0]}}),
+    )
+    app._run(widgets)
+    assert app.selectbox(key="history_station").value == "station-2"
+    assert app.expander[0].label == "Chi tiết trạm · station-2"
+    assert overview(app, "strong")[:2] == ["—", f"{table['Mưa tích lũy (mm)']:.2f} mm"]
+    assert [url.path for url in requests] == ["/stations/station-2/status", "/stations/station-2/history"]
     assert not app.exception
+
+
+def test_placeholders_do_not_offer_actions(dashboard):
+    app, _, _ = dashboard
+    app.run()
+    assert all(widget.proto.disabled for widget in app.toggle)
+    assert all(widget.proto.disabled for widget in app.selectbox if widget.label in (
+        "Trạm dự báo", "Khoảng dự báo", "Trạm điều khiển",
+    ))
+    assert next(widget for widget in app.text_input if widget.label.startswith("Câu hỏi")).proto.disabled
+    assert next(button for button in app.button if button.label == "Truy vấn").proto.disabled
