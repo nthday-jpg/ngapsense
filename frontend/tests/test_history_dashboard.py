@@ -60,11 +60,14 @@ def dashboard(monkeypatch):
         "history": READINGS,
         "latest": LATEST,
         "sensors": {"water_level": None, "rain": None},
+        "status_timestamp": None,
+        "mqtt": {"enabled": False, "connected": False},
         "alerts": [],
         "http_errors": {},
         "unavailable": False,
     }
     monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
+    monkeypatch.setattr(monitoring, "datetime", FixedClock)
     requests = []
 
     def open_url(request, *, timeout):
@@ -72,6 +75,11 @@ def dashboard(monkeypatch):
         requests.append(url)
         if state["unavailable"]:
             raise URLError("connection refused")
+        if url.path == "/health/mqtt":
+            body = BytesIO(json.dumps(state["mqtt"]).encode())
+            if state["mqtt"]["enabled"] and not state["mqtt"]["connected"]:
+                raise HTTPError(request.full_url, 503, "", {}, body)
+            return body
         device, endpoint = url.path.split("/")[-2:]
         if endpoint in state["http_errors"]:
             raise HTTPError(request.full_url, state["http_errors"][endpoint], "", {}, BytesIO())
@@ -79,7 +87,7 @@ def dashboard(monkeypatch):
             body = {"items": state["stations"]}
         elif endpoint == "status":
             body = next(station for station in state["stations"] if station["device_id"] == device) | {
-                "rssi": None, "sensors": state["sensors"],
+                "rssi": None, "sensors": state["sensors"], "timestamp": state["status_timestamp"],
             }
         elif endpoint == "latest":
             body = {"device_id": device, "reading": state["latest_by_device"].get(device, state["latest"])}
@@ -161,11 +169,11 @@ def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
     requests.clear()
     state["clock"] += 25
     app.run()
-    assert [url.path for url in requests] == ["/stations", *live_paths]
+    assert [url.path for url in requests] == ["/stations", "/health/mqtt", *live_paths]
 
     requests.clear()
     app.button(key="refresh_live").click().run()
-    assert [url.path for url in requests] == ["/stations", *live_paths]
+    assert [url.path for url in requests] == ["/stations", "/health/mqtt", *live_paths]
     assert app.selectbox(key="history_station").value == "station-2"
     assert not app.exception
 
@@ -271,7 +279,7 @@ def test_no_stations(dashboard):
     app, state, requests = dashboard
     state["stations"] = []
     app.run().run()
-    assert [url.path for url in requests] == ["/stations"]
+    assert [url.path for url in requests] == ["/stations", "/health/mqtt"]
     assert any("Chưa có trạm quan trắc" in notice.value for notice in app.info)
     assert overview(app, "strong") == ["—", "—", "0", "0 / 0", "0"]
     assert not app.exception
@@ -292,7 +300,7 @@ def test_station_list_changes_update_history_options(dashboard):
     assert app.selectbox(key="history_station").options == ["station-2"]
     assert app.selectbox(key="history_station").value == "station-2"
     assert [url.path for url in requests] == [
-        "/stations", "/stations/station-2/status", "/stations/station-2/latest",
+        "/stations", "/health/mqtt", "/stations/station-2/status", "/stations/station-2/latest",
         "/stations/station-2/alerts", "/stations/station-2/history",
     ]
     assert not app.exception
@@ -358,23 +366,67 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     assert [url.path for url in requests] == ["/stations"]
     assert any("Không kết nối được với backend" in node.value for node in app.warning)
     assert overview(app, "strong") == ["—", "—", "2", "1 / 2", "—"]
+    assert overview(app, "small")[3] == "Theo trạng thái lần cuối"
+    assert list(app.dataframe[0].value["Kết nối"]) == ["Lần cuối: Online", "Lần cuối: Offline"]
+    assert any("Trạng thái lần cuối · Online" in node.value for node in app.markdown)
+    assert all("Trạm đang kết nối" not in node.value for node in app.markdown)
+    assert any("Lần tải thông tin kết nối" in node.value and "07/12/2026 13:10:00" in node.value for node in app.caption)
+    assert any("MQTT · Chưa kiểm tra được" in node.value for node in app.caption)
     assert len(app.get("plotly_chart")) == 2
 
     requests.clear()
     state["clock"] += 5
     app.run()
-    assert [url.path for url in requests] == ["/stations/station-1/status"]
+    assert not requests
 
     state["unavailable"] = False
     state["clock"] += 25
     requests.clear()
     app.run()
     assert [url.path for url in requests] == [
-        "/stations", "/stations/station-1/status", "/stations/station-1/latest",
+        "/stations", "/health/mqtt", "/stations/station-1/status", "/stations/station-1/latest",
         "/stations/station-2/latest", "/stations/station-1/alerts", "/stations/station-2/alerts",
     ]
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
     assert overview(app, "strong")[0] == "12.00 cm"
+    assert overview(app, "small")[3] == "Toàn hệ thống"
+    assert list(app.dataframe[0].value["Kết nối"]) == ["🟢 Online", "🟠 Offline"]
+    assert not app.exception
+
+
+@pytest.mark.parametrize("timestamp", [None, "2026-12-07T06:09:00Z"])
+def test_sensor_health_uses_last_live_status_timestamp_if_present(dashboard, timestamp):
+    app, state, _ = dashboard
+    state["sensors"] = {"water_level": "HEALTHY", "rain": "HEALTHY"}
+    state["status_timestamp"] = timestamp
+    app.run()
+    assert sum("Chưa phát hiện lỗi" in node.value for node in app.markdown) == 2
+    status_time = [node.value for node in app.caption if "Backend nhận status trực tiếp" in node.value]
+    assert status_time == ([] if timestamp is None else [
+        "Backend nhận status trực tiếp gần nhất (UTC+7) · 07/12/2026 13:09:00",
+    ])
+    assert not app.exception
+
+
+def test_mqtt_health_distinguishes_disabled_disconnected_and_db_outage(dashboard):
+    app, state, requests = dashboard
+    app.run()
+    assert any("MQTT · Đã tắt" in node.value for node in app.caption)
+    assert sum(url.path == "/health/mqtt" for url in requests) == 1
+
+    state["mqtt"] = {"enabled": True, "connected": False}
+    app.button(key="refresh_live").click().run()
+    assert any("MQTT · Chưa kết nối broker" in node.value for node in app.caption)
+    assert any("Đã kết nối backend" in node.value for node in app.markdown)
+    assert all("Cơ sở dữ liệu" not in node.value for node in app.warning)
+    assert overview(app, "strong")[3] == "1 / 2"
+
+    state["mqtt"]["connected"] = True
+    state["http_errors"]["stations"] = 503
+    app.button(key="refresh_live").click().run()
+    assert any("MQTT · Đã kết nối broker" in node.value for node in app.caption)
+    assert any("Cơ sở dữ liệu" in node.value for node in app.warning)
+    assert overview(app, "small")[3] == "Theo trạng thái lần cuối"
     assert not app.exception
 
 

@@ -52,7 +52,7 @@ def station_db():
                 device_id="timed-out",
                 mqtt_online=True,
                 last_heartbeat_at=NOW - timedelta(seconds=90),
-                status_at=NOW - timedelta(seconds=1),  # A retained replay does not extend the timer.
+                status_at=NOW - timedelta(seconds=90),
             ),
             Station(
                 device_id="last-will",
@@ -67,7 +67,7 @@ def station_db():
             ),
             Station(device_id="telemetry-only"),
             Station(device_id="rain-only"),
-            Station(device_id="retained-only", status_at=NOW, fw="0.1.0", rain_sensor_status=RainSensorHealth.HEALTHY),
+            Station(device_id="retained-only", fw="0.1.0", rain_sensor_status=RainSensorHealth.HEALTHY),
         ])
         db.flush()
         db.add_all([
@@ -197,10 +197,11 @@ def test_heartbeat_expiry_and_retained_status(client):
     timed_out = client.get("/stations/timed-out/status").json()
     assert timed_out["online"] is False
     assert timed_out["last_heartbeat_at"] == "2026-12-06T00:58:30Z"
-    assert timed_out["timestamp"] == "2026-12-06T00:59:59Z"
+    assert timed_out["timestamp"] == "2026-12-06T00:58:30Z"
     retained_only = client.get("/stations/retained-only/status").json()
     assert retained_only["online"] is False
     assert retained_only["last_heartbeat_at"] is None
+    assert retained_only["timestamp"] is None
     assert retained_only["sensors"] == {"water_level": None, "rain": "HEALTHY"}
 
 
