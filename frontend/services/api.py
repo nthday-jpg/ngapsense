@@ -111,11 +111,22 @@ def get_stations() -> list[dict]:
     return items
 
 
+def get_mqtt_health() -> dict:
+    data = get_json("/health/mqtt", accepted_error=503)
+    if any(type(data.get(field)) is not bool for field in ("enabled", "connected")):
+        raise ApiError("response")
+    if data["connected"] and not data["enabled"]:
+        raise ApiError("response")
+    return data
+
+
 def get_status(device_id: str) -> dict:
     data = get_json(station_path(device_id, "status"))
     if not valid_station(data) or data["device_id"] != device_id:
         raise ApiError("response")
     if "rssi" not in data or (data["rssi"] is not None and type(data["rssi"]) is not int):
+        raise ApiError("response")
+    if data.get("timestamp") is not None and not valid_timestamp(data["timestamp"]):
         raise ApiError("response")
     sensors = data.get("sensors")
     if not isinstance(sensors, dict) or any(
@@ -162,19 +173,23 @@ def get_alerts(device_id: str) -> list[dict]:
     return items
 
 
-def get_json(path: str) -> dict:
+def get_json(path: str, *, accepted_error: int | None = None) -> dict:
     try:
         request = Request(API_BASE_URL + path, headers={"Accept": "application/json"})
         if request.type not in {"http", "https"}:
             raise ApiError("url")
-        with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        try:
+            response = urlopen(request, timeout=TIMEOUT_SECONDS)
+        except HTTPError as error:
+            if error.code != accepted_error:
+                error.close()
+                raise ApiError(error.code) from None
+            response = error
+        with response:
             try:
                 data = json.load(response)
             except (ValueError, RecursionError):
                 raise ApiError("response") from None
-    except HTTPError as error:
-        error.close()
-        raise ApiError(error.code) from None
     except URLError as error:
         code = "timeout" if isinstance(error.reason, TimeoutError) else "connection"
         raise ApiError(code) from None

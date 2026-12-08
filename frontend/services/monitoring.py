@@ -1,7 +1,8 @@
+from datetime import UTC, datetime
 from time import monotonic
 
 from constants import LIVE_POLL_INTERVAL, STATIONS_POLL_SECONDS
-from services.api import ApiError, get_alerts, get_latest, get_stations, get_status
+from services.api import ApiError, get_alerts, get_latest, get_mqtt_health, get_stations, get_status
 
 UNREACHABLE = {"connection", "timeout", "url"}
 ALERT_LIMIT_PER_STATION = 100
@@ -18,13 +19,16 @@ def update_station_list(state, refresh: bool) -> ApiError | None:
     if not refresh and monotonic() < state.get("stations_next_poll", 0):
         return None
     stations, error = fetch(get_stations)
+    previous_error = state.get("stations_error")
     state.stations_next_poll = monotonic() + STATIONS_POLL_SECONDS
     state.stations_error = error
     if stations is not None:
         state.stations_by_id = {station["device_id"]: station for station in stations}
+        state.stations_loaded_at = datetime.now(UTC).isoformat()
         # The live batch must match the current station list.
-        if state.get("live_station_ids") != tuple(state.stations_by_id):
+        if previous_error or state.get("live_station_ids") != tuple(state.stations_by_id):
             state.live_next_poll = 0
+    state.mqtt_health = None if error and error.code in UNREACHABLE else fetch(get_mqtt_health)[0]
     return error
 
 
@@ -34,7 +38,10 @@ def update_live(state, selected: str | None, refresh: bool, list_error: ApiError
     if not poll_all and selected == state.get("status_device"):
         return
 
-    blocked = list_error if list_error and (list_error.code in UNREACHABLE or list_error.code == 503) else None
+    stations_error = state.get("stations_error")
+    blocked = (
+        stations_error if stations_error and (stations_error.code in UNREACHABLE or stations_error.code == 503) else None
+    )
     if not poll_all:
         blocked = state.get("live_blocked")
     status, status_error = (None, blocked)

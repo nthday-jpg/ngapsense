@@ -6,10 +6,10 @@ import streamlit as st
 
 from components.history import render_history
 from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, TELEMETRY_FRESHNESS
-from services.monitoring import ALERT_LIMIT_PER_STATION, update_live, update_station_list
+from services.monitoring import ALERT_LIMIT_PER_STATION, UNREACHABLE, update_live, update_station_list
 
 SENSOR_HEALTH = {
-    "HEALTHY": ":green[Hoạt động bình thường]",
+    "HEALTHY": ":green[Chưa phát hiện lỗi]",
     "DEGRADED": ":orange[Hoạt động không ổn định]",
     "ERROR": ":red[Lỗi cảm biến]",
     None: "Chưa có thông tin",
@@ -43,11 +43,12 @@ def telemetry_time(reading, now, reading_error=None):
     return f"{local_time(timestamp)} · {freshness}"
 
 
-def station_row(station, reading, now, reading_error=None):
+def station_row(station, reading, now, reading_error=None, *, cached=False):
     values = reading or {}
+    connection = "🟢 Online" if station["online"] else "🟠 Offline"
     return {
         "Mã trạm": station["device_id"],
-        "Kết nối": "🟢 Online" if station["online"] else "🟠 Offline",
+        "Kết nối": f"Lần cuối: {'Online' if station['online'] else 'Offline'}" if cached else connection,
         "Mực nước (cm)": values.get("water_level"),
         "Mưa tích lũy (mm)": values.get("rain_mm"),
         "Cường độ mưa (mm/h)": values.get("rain_rate"),
@@ -55,7 +56,7 @@ def station_row(station, reading, now, reading_error=None):
     }
 
 
-def render_overview(stations, selected, reading, now, alerts_by_id, list_error, reading_error):
+def render_overview(stations, selected, reading, now, alerts_by_id, list_error, reading_error, cached):
     st.header("Tổng quan hệ thống", anchor="overview", width="stretch")
     cards = []
     updated = telemetry_time(reading, now, reading_error)
@@ -73,7 +74,7 @@ def render_overview(stations, selected, reading, now, alerts_by_id, list_error, 
     online = sum(station["online"] for station in stations.values()) if stations is not None else None
     count = sum(map(len, alerts_by_id.values()))
     covered = len(alerts_by_id)
-    basis = "Theo danh sách tải lần trước" if list_error and stations is not None else "Toàn hệ thống"
+    basis = "Theo trạng thái lần cuối" if cached else "Toàn hệ thống"
     cards.extend((
         ("Tổng số trạm", "—" if total is None else str(total), basis),
         ("Trạm online", "—" if total is None else f"{online} / {total}", basis),
@@ -97,11 +98,13 @@ def select_table_station(visible_ids):
         st.session_state.selected_station = visible_ids[rows[0]]
 
 
-def render_station_table(stations, rows, selected, list_error, latest_errors):
+def render_station_table(stations, rows, selected, list_error, latest_errors, cached, loaded_at):
     st.subheader("Giám sát trạm quan trắc", anchor="stations")
     st.caption("Bản ghi telemetry gần nhất của mỗi trạm · Giờ Việt Nam (UTC+7). Dấu — biểu thị số đo không khả dụng.")
     if list_error:
         st.warning(f"Danh sách trạm chưa cập nhật được. {list_error.user_message}")
+    if loaded_at:
+        st.caption(f"Lần tải thông tin kết nối toàn bộ trạm gần nhất (UTC+7) · {local_time(loaded_at)}")
     if not stations:
         if stations is not None and list_error is None:
             st.info("Chưa có trạm quan trắc.")
@@ -109,7 +112,8 @@ def render_station_table(stations, rows, selected, list_error, latest_errors):
 
     search, filter_col = st.columns([2, 1])
     query = search.text_input("Tìm theo mã trạm", placeholder="Nhập device_id", key="station_search")
-    connection = filter_col.selectbox("Trạng thái kết nối", ["Tất cả", "Online", "Offline"], key="station_filter")
+    filter_label = "Trạng thái kết nối lần cuối" if cached else "Trạng thái kết nối"
+    connection = filter_col.selectbox(filter_label, ["Tất cả", "Online", "Offline"], key="station_filter")
     visible_ids = [
         device_id for device_id, station in stations.items()
         if query.strip().casefold() in device_id.casefold()
@@ -140,7 +144,7 @@ def render_station_table(stations, rows, selected, list_error, latest_errors):
         st.caption(f"Số đo chưa tải được ở {len(latest_errors)}/{len(stations)} trạm. {error.user_message}")
 
 
-def render_station_details(selected, summary, status, error):
+def render_station_details(selected, summary, status, error, cached):
     if selected is None:
         return
     with st.expander(f"Chi tiết trạm · {selected}"):
@@ -148,7 +152,10 @@ def render_station_details(selected, summary, status, error):
             st.warning(f"Trạng thái chi tiết chưa khả dụng. {error.user_message}")
         station = status or summary
         connection, heartbeat, wifi = st.columns(3)
-        connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
+        if cached:
+            connection.write(f"Trạng thái lần cuối · {'Online' if station['online'] else 'Offline'}")
+        else:
+            connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
         heartbeat.write("**Heartbeat gần nhất (UTC+7)**")
         heartbeat.caption(local_time(station["last_heartbeat_at"]))
         rssi = status["rssi"] if status is not None else None
@@ -159,6 +166,8 @@ def render_station_details(selected, summary, status, error):
         elif not status["online"]:
             connection.caption("Tình trạng cảm biến được báo cáo lần cuối.")
         st.markdown("**Tình trạng cảm biến**")
+        if status is not None and status.get("timestamp") is not None:
+            st.caption(f"Backend nhận status trực tiếp gần nhất (UTC+7) · {local_time(status['timestamp'])}")
         sensors = status["sensors"] if status is not None else {}
         water, rain = st.columns(2)
         water.write(f"Mực nước · {SENSOR_HEALTH.get(sensors.get('water_level'), 'Không xác định')}")
@@ -191,14 +200,23 @@ def render_alerts(stations, alerts_by_id, errors, list_error):
 def render_backend_connection(column, state):
     errors = [*state.get("latest_errors", {}).values(), *state.get("alert_errors", {}).values()]
     errors.extend(error for error in (state.get("stations_error"), state.get("status_error")) if error)
-    if state.get("live_blocked"):
-        column.warning(state.live_blocked.user_message)
+    blocked = state.get("live_blocked")
+    if blocked and blocked.code in UNREACHABLE:
+        column.warning(blocked.user_message)
     elif any(error.code == 503 for error in errors):
         column.warning("Backend phản hồi · Cơ sở dữ liệu tạm thời chưa khả dụng.")
     elif errors:
         column.warning("Backend phản hồi · Một số dữ liệu chưa tải được.")
     else:
         column.write(":green[● Đã kết nối backend]")
+    mqtt_health = state.get("mqtt_health")
+    if mqtt_health is None or (blocked and blocked.code in UNREACHABLE):
+        mqtt_label = "Chưa kiểm tra được"
+    elif not mqtt_health["enabled"]:
+        mqtt_label = "Đã tắt"
+    else:
+        mqtt_label = "Đã kết nối broker" if mqtt_health["connected"] else "Chưa kết nối broker"
+    column.caption(f"MQTT · {mqtt_label}")
 
 
 @st.fragment(run_every=LIVE_POLL_INTERVAL)
@@ -231,17 +249,24 @@ def dashboard(alert_slot):
     latest = state.get("latest_by_id", {})
     latest_errors = state.get("latest_errors", {})
     alerts = state.get("alerts_by_id", {})
+    stations_error = state.get("stations_error")
+    blocked = state.get("live_blocked")
+    backend_unreachable = blocked is not None and blocked.code in UNREACHABLE
+    cached = stations is not None and (stations_error is not None or backend_unreachable)
     now = datetime.now(UTC)
     rows = {
-        device_id: station_row(station, latest.get(device_id), now, latest_errors.get(device_id))
+        device_id: station_row(station, latest.get(device_id), now, latest_errors.get(device_id), cached=cached)
         for device_id, station in (stations or {}).items()
     }
     render_overview(
-        stations, selected, latest.get(selected), now, alerts, state.get("stations_error"), latest_errors.get(selected),
+        stations, selected, latest.get(selected), now, alerts, stations_error, latest_errors.get(selected), cached,
     )
     with st.container(border=True, key="station_panel"):
-        render_station_table(stations, rows, selected, state.get("stations_error"), latest_errors)
-        render_station_details(selected, (stations or {}).get(selected), state.station_status, state.status_error)
+        render_station_table(stations, rows, selected, stations_error, latest_errors, cached, state.get("stations_loaded_at"))
+        render_station_details(
+            selected, (stations or {}).get(selected), state.station_status, state.status_error,
+            backend_unreachable or (cached and state.station_status is None),
+        )
 
     with alert_slot.container():
         render_alerts(stations, alerts, state.get("alert_errors", {}), state.get("stations_error"))
