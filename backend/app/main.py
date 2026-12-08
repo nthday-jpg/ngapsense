@@ -11,7 +11,9 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
+from app.core.config import get_mqtt_config
 from app.db.session import get_db, get_engine
+from app.mqtt import MqttIngestion
 from app.services.stations import StationDataNotFound
 
 logger = logging.getLogger(__name__)
@@ -19,12 +21,24 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Validate configuration at startup, without requiring PostgreSQL to be online.
+    config = get_mqtt_config()
+    # Construct clients at startup without waiting for PostgreSQL or the MQTT broker.
     engine = get_engine()
+    ingestion = None
+    app.state.mqtt = None
     try:
+        if config.enabled:
+            ingestion = MqttIngestion(config, engine)
+            ingestion.start()
+            app.state.mqtt = ingestion
         yield
     finally:
-        engine.dispose()
+        try:
+            if ingestion is not None:
+                ingestion.stop()
+        finally:
+            app.state.mqtt = None
+            engine.dispose()
 
 
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
@@ -65,6 +79,17 @@ async def station_data_not_found(_request: Request, error: StationDataNotFound) 
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/health/mqtt", responses={503: {"description": "MQTT broker disconnected"}})
+async def mqtt_health(request: Request) -> JSONResponse:
+    ingestion = request.app.state.mqtt
+    enabled = ingestion is not None
+    connected = enabled and ingestion.connected
+    return JSONResponse(
+        status_code=503 if enabled and not connected else 200,
+        content={"enabled": enabled, "connected": connected},
+    )
 
 
 @app.get(
