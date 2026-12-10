@@ -26,10 +26,10 @@ def reading(timestamp, water_level=None, rain_mm=None, rain_rate=None):
 READINGS = [
     reading("06:01:08", rain_mm=0.0, rain_rate=0.0),
     reading("06:00:06", 10.0, 0.28, 16.8),
-    reading("06:00:11", rain_mm=0.28, rain_rate=16.8),
+    reading("06:00:11", rain_mm=0.56, rain_rate=16.8),
     reading("06:00:16", 11.0),
-    reading("06:00:31", 12.0, 0.28, 16.8),
-    reading("06:00:47", 12.0, 0.28, 16.8),
+    reading("06:00:31", 12.0, 0.56, 16.8),
+    reading("06:00:47", 12.0, 0.56, 16.8),
 ]
 LATEST = reading("06:05:09", 12.0, 0.0, 0.0)
 
@@ -213,13 +213,15 @@ def test_history_respects_custom_window(dashboard):
     next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     data = app.session_state["history_snapshot"]["data"]
     assert data["items"] == [READINGS[0]]
-    assert len(app.get("plotly_chart")) == 2
+    assert not app.get("plotly_chart")
+    assert any("Chưa đủ số đo liên tiếp" in info.value for info in app.info)
     assert not app.exception
 
 
 @pytest.mark.parametrize(("items", "chart_count", "notice"), [
     ([reading("06:00:06", 10.0)], 1, "Chưa có số đo mưa"),
-    ([READINGS[0]], 2, "Chưa có số đo mực nước"),
+    ([READINGS[0]], 0, "Chưa có số đo mực nước"),
+    ([READINGS[0], reading("06:01:13", rain_mm=0.0, rain_rate=0.0)], 1, "Chưa có số đo mực nước"),
     ([], 0, "Trạm chưa có số đo"),
 ])
 def test_partial_or_empty_history(dashboard, items, chart_count, notice):
@@ -231,25 +233,51 @@ def test_partial_or_empty_history(dashboard, items, chart_count, notice):
     assert not app.exception
 
 
-def test_charts_keep_sensor_nulls_and_break_all_lines_after_a_telemetry_gap(dashboard):
+def test_history_plots_water_and_rain_in_separate_panels_on_a_shared_time_axis(dashboard):
     app, _, _ = dashboard
-    charts = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
-    water, total = charts[0]["data"]
-    rate = charts[1]["data"][0]
-    assert water.get("yaxis", "y") == "y" and total["yaxis"] == "y2"
-    assert charts[0]["layout"]["yaxis2"]["side"] == "right"
-    assert water["x"] == total["x"] == rate["x"] == [
+    chart, = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
+    water, rain = chart["data"]
+    layout = chart["layout"]
+    assert water["type"] == "scatter" and rain["type"] == "bar"
+    assert layout["yaxis"]["title"]["text"] == "cm"
+    assert layout["yaxis2"]["title"]["text"] == "mm"
+    for axis in (layout["yaxis"], layout["yaxis2"]):
+        assert axis["autorange"] is True and axis["fixedrange"] is False
+        assert "range" not in axis
+    assert "autorangeoptions" not in layout["yaxis"]
+    assert layout["yaxis2"]["autorangeoptions"]["minallowed"] == 0
+    assert layout["yaxis"]["domain"][0] > layout["yaxis2"]["domain"][1]
+    assert layout["xaxis"]["matches"] == "x2"
+    assert layout["xaxis"]["range"] == layout["xaxis2"]["range"]
+    assert water["x"] == [
         "2026-12-07T13:00:06", "2026-12-07T13:00:11", "2026-12-07T13:00:16",
         "2026-12-07T13:00:31", None, "2026-12-07T13:00:47", None, "2026-12-07T13:01:08",
     ]
     assert water["y"] == [10.0, None, 11.0, 12.0, None, 12.0, None, None]
-    assert total["y"] == [0.28, 0.28, None, 0.28, None, 0.28, None, 0.0]
-    assert rate["y"] == [16.8, 16.8, None, 16.8, None, 16.8, None, 0.0]
-    assert all(trace["connectgaps"] is False for trace in (water, total, rate))
+    assert water["connectgaps"] is False
     assert water["mode"] == "lines+markers"
-    assert total["line"]["shape"] == "hv"
-    assert len({tuple(chart["layout"]["xaxis"]["range"]) for chart in charts}) == 1
-    assert any("Giá trị có thể giảm khi thiết bị khởi động lại." in caption.value for caption in app.caption)
+    assert rain["y"] == pytest.approx([0.28])
+    assert rain["x"] == ["2026-12-07T13:00:30"]
+    assert any("Tổng mưa ghi nhận trong khoảng đang xem: 0.28 mm" in node.value for node in app.markdown)
+
+
+def test_rain_buckets_exclude_unobserved_deltas_and_keep_known_zero(dashboard):
+    app, state, _ = dashboard
+    state["history"] = [
+        reading("06:00:50", rain_mm=10.0, rain_rate=0.0),
+        reading("06:01:00", rain_mm=10.5, rain_rate=3.0),
+        reading("06:01:05", rain_mm=11.0, rain_rate=3.0) | {"uptime_ms": 5000},  # Restart.
+        reading("06:01:10", rain_mm=11.0, rain_rate=0.0) | {"uptime_ms": 10000},
+        reading("06:01:40", rain_mm=14.0, rain_rate=3.0),  # Telemetry gap.
+        reading("06:01:45", 10.0),  # Rain sensor unavailable.
+        reading("06:01:50", rain_mm=15.0, rain_rate=3.0),
+        reading("06:01:55", rain_mm=0.0, rain_rate=0.0),  # Counter reset.
+    ]
+    chart, = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
+    rain = chart["data"][1]
+    assert rain["x"] == ["2026-12-07T13:00:30", "2026-12-07T13:01:30"]
+    assert rain["y"] == [0.5, 0.0]
+    assert any("Tổng mưa ghi nhận trong khoảng đang xem: 0.50 mm" in node.value for node in app.markdown)
 
 
 def test_malformed_history_is_reported_without_breaking_live_dashboard(dashboard):
@@ -271,7 +299,7 @@ def test_history_connection_failure_can_be_retried(dashboard):
     assert not app.get("plotly_chart")
     state["unavailable"] = False
     app.button(key="refresh_history").click().run()
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 1
     assert not app.exception
 
 
@@ -353,7 +381,7 @@ def test_latest_response_error_keeps_other_sections(dashboard):
     assert any("Lỗi cảm biến" in node.value for node in app.markdown)
     assert any("Lượng mưa · Không xác định" in node.value for node in app.markdown)
     assert app.dataframe[1].value.iloc[0]["Mức cảnh báo"] == "Không xác định"
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 1
     assert not app.exception
 
 
@@ -372,7 +400,7 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     assert all("Trạm đang kết nối" not in node.value for node in app.markdown)
     assert any("Lần tải thông tin kết nối" in node.value and "07/12/2026 13:10:00" in node.value for node in app.caption)
     assert any("MQTT · Chưa kiểm tra được" in node.value for node in app.caption)
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 1
 
     requests.clear()
     state["clock"] += 5
