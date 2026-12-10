@@ -62,8 +62,7 @@ class MqttIngestion:
             logger.warning("MQTT broker refused the connection (%s)", reason_code)
             return
         topics = [
-            (f"{self.config.topic_root}/{device_id}/{kind}", qos)
-            for device_id in sorted(self.config.allowed_device_ids)
+            (f"{self.config.topic_root}/+/{kind}", qos)
             for kind, qos in (("telemetry", 0), ("status", 1))
         ]
         result, _ = client.subscribe(topics)

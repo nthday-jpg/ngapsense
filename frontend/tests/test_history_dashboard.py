@@ -61,7 +61,7 @@ def dashboard(monkeypatch):
         "latest": LATEST,
         "sensors": {"water_level": None, "rain": None},
         "status_timestamp": None,
-        "mqtt": {"enabled": False, "connected": False},
+        "mqtt": {"connected": False},
         "alerts": [],
         "water_alerts": {},
         "http_errors": {},
@@ -78,7 +78,7 @@ def dashboard(monkeypatch):
             raise URLError("connection refused")
         if url.path == "/health/mqtt":
             body = BytesIO(json.dumps(state["mqtt"]).encode())
-            if state["mqtt"]["enabled"] and not state["mqtt"]["connected"]:
+            if not state["mqtt"]["connected"]:
                 raise HTTPError(request.full_url, 503, "", {}, body)
             return body
         device, endpoint = url.path.split("/")[-2:]
@@ -98,7 +98,7 @@ def dashboard(monkeypatch):
             if request.get_method() == "PUT":
                 assert request.get_header("Content-type") == "application/json"
                 state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
-            body = {"threshold_cm": state["water_alerts"].get(device), "email_enabled": True}
+            body = {"threshold_cm": state["water_alerts"].get(device), "email_configured": True}
         elif endpoint == "history":
             start, end = bounds(url)
             body = {
@@ -462,14 +462,10 @@ def test_sensor_health_uses_last_live_status_timestamp_if_present(dashboard, tim
     assert not app.exception
 
 
-def test_mqtt_health_distinguishes_disabled_disconnected_and_db_outage(dashboard):
+def test_mqtt_health_distinguishes_disconnected_and_db_outage(dashboard):
     app, state, requests = dashboard
     app.run()
-    assert any("MQTT · Đã tắt" in node.value for node in app.caption)
     assert sum(url.path == "/health/mqtt" for url in requests) == 1
-
-    state["mqtt"] = {"enabled": True, "connected": False}
-    app.button(key="refresh_live").click().run()
     assert any("MQTT · Chưa kết nối broker" in node.value for node in app.caption)
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
     assert all("Cơ sở dữ liệu" not in node.value for node in app.warning)

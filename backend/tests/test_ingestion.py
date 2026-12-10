@@ -14,7 +14,7 @@ from app.services.ingestion import ingest_message
 
 DEVICE = "esp32-test"
 RECEIVED = datetime(2026, 12, 8, tzinfo=UTC)
-SETTINGS = MqttConfig(enabled=True, topic_root="lab/ngapsense", allowed_device_ids=frozenset({DEVICE}))
+SETTINGS = MqttConfig(topic_root="lab/ngapsense")
 PREFIX = f"lab/ngapsense/{DEVICE}"
 READING = dict(device_id=DEVICE, water_level=25.4, rain_mm=12.57, rain_rate=16.76, rssi=-55, uptime_ms=120000)
 HEARTBEAT = dict(
@@ -85,13 +85,28 @@ def test_invalid_json_and_missing_measurements_do_not_create_station(engine, pay
 
 
 @pytest.mark.parametrize("topic", [
-    "ngapsense/esp32-test/telemetry", "lab/ngapsense/other/status", "lab/ngapsense/other/telemetry",
+    "ngapsense/esp32-test/telemetry", "lab/ngapsense/../status", "lab/ngapsense/bad id/status",
+    f"lab/ngapsense/{'x' * 129}/status", "lab/ngapsense/nested/station/status",
     f"{PREFIX}/telemetry/extra", f"{PREFIX}/alert", f"{PREFIX}/cmd/ack", "lab/ngapsense//status",
 ])
 def test_unsubscribed_or_malformed_topics_are_ignored(engine, topic):
     send(engine, {"online": True} if topic.endswith("/status") else READING, topic=topic)
     with Session(engine) as db:
         assert db.scalar(select(Station)) is None
+
+
+def test_multiple_unknown_devices_are_discovered_and_kept_separate(engine):
+    other = "station-02"
+    send(engine, {"online": True}, topic=f"lab/ngapsense/{other}/status")
+    send(engine, READING | {"device_id": other, "water_level": 40}, topic=f"lab/ngapsense/{other}/telemetry")
+    send(engine, READING)
+    with Session(engine) as db:
+        assert {station.device_id: station.mqtt_online for station in db.scalars(select(Station))} == {
+            DEVICE: False, other: True,
+        }
+        assert dict(db.execute(select(Telemetry.device_id, Telemetry.water_level)).all()) == {
+            DEVICE: 25.4, other: 40,
+        }
 
 
 def test_retained_telemetry_is_ignored_but_identical_live_messages_are_saved(engine):

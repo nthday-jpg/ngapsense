@@ -213,8 +213,6 @@ def render_backend_connection(column, state):
     mqtt_health = state.get("mqtt_health")
     if mqtt_health is None or (blocked and blocked.code in UNREACHABLE):
         mqtt_label = "Chưa kiểm tra được"
-    elif not mqtt_health["enabled"]:
-        mqtt_label = "Đã tắt"
     else:
         mqtt_label = "Đã kết nối broker" if mqtt_health["connected"] else "Chưa kết nối broker"
     column.caption(f"MQTT · {mqtt_label}")

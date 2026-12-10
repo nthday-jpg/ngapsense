@@ -114,9 +114,7 @@ def get_stations() -> list[dict]:
 
 def get_mqtt_health() -> dict:
     data = get_json("/health/mqtt", accepted_error=503)
-    if any(type(data.get(field)) is not bool for field in ("enabled", "connected")):
-        raise ApiError("response")
-    if data["connected"] and not data["enabled"]:
+    if type(data.get("connected")) is not bool:
         raise ApiError("response")
     return data
 
@@ -176,7 +174,7 @@ def get_alerts(device_id: str) -> list[dict]:
 
 def _validate_water_alert(data: dict) -> dict:
     if (
-        type(data.get("email_enabled")) is not bool
+        type(data.get("email_configured")) is not bool
         or "threshold_cm" not in data
         or (data["threshold_cm"] is not None and not valid_measurement(data["threshold_cm"]))
     ):

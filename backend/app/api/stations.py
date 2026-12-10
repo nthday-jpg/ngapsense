@@ -54,7 +54,7 @@ def alerts(device_id: str, db: DbSession) -> AlertList:
 def get_water_alert(device_id: str, db: DbSession, request: Request) -> WaterAlertConfiguration:
     return WaterAlertConfiguration(
         threshold_cm=water_alerts.get_threshold(db, device_id),
-        email_enabled=request.app.state.alert_email_enabled,
+        email_configured=request.app.state.alert_email_configured,
     )
 
 
@@ -63,4 +63,6 @@ def put_water_alert(
     device_id: str, settings: WaterAlertSettings, db: DbSession, request: Request,
 ) -> WaterAlertConfiguration:
     water_alerts.set_threshold(db, device_id, settings.threshold_cm)
-    return WaterAlertConfiguration(threshold_cm=settings.threshold_cm, email_enabled=request.app.state.alert_email_enabled)
+    return WaterAlertConfiguration(
+        threshold_cm=settings.threshold_cm, email_configured=request.app.state.alert_email_configured,
+    )

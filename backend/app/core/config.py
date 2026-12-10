@@ -14,18 +14,17 @@ from sqlalchemy.exc import ArgumentError
 
 ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 MQTT_TOPIC_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+")
+MQTT_DEVICE_ID_MAX_LENGTH = 128
 
 
 @dataclass(frozen=True)
 class MqttConfig:
-    enabled: bool = False
-    host: str = ""
+    host: str = "broker.emqx.io"
     port: int = 1883
     username: str | None = field(default=None, repr=False)
     password: str | None = field(default=None, repr=False)
     tls: bool = False
     topic_root: str = "ngapsense"
-    allowed_device_ids: frozenset[str] = frozenset()
 
 
 def _mqtt_bool(name: str, value: str) -> bool:
@@ -42,10 +41,8 @@ def get_mqtt_config() -> MqttConfig:
         value = os.environ.get(name, defaults.get(name))
         return default if value is None else value
 
-    if not _mqtt_bool("MQTT_ENABLED", setting("MQTT_ENABLED", "false")):
-        return MqttConfig()
-
-    host = setting("MQTT_HOST").strip()
+    default = MqttConfig()
+    host = setting("MQTT_HOST", default.host).strip()
     try:
         if ":" in host:
             IPv6Address(host)
@@ -55,7 +52,7 @@ def get_mqtt_config() -> MqttConfig:
         raise RuntimeError("MQTT_HOST must be a hostname or IP address without a scheme or port.") from None
 
     try:
-        port = int(setting("MQTT_PORT", "1883"))
+        port = int(setting("MQTT_PORT", str(default.port)))
         if not 1 <= port <= 65535:
             raise ValueError
     except ValueError:
@@ -74,19 +71,16 @@ def get_mqtt_config() -> MqttConfig:
                 raise RuntimeError(f"{name} must be valid MQTT UTF-8 of at most 65535 bytes.") from None
 
     tls = _mqtt_bool("MQTT_TLS", setting("MQTT_TLS", "false"))
-    root = setting("MQTT_TOPIC_ROOT", "ngapsense").strip()
+    root = setting("MQTT_TOPIC_ROOT", default.topic_root).strip()
     if not all(MQTT_TOPIC_SEGMENT.fullmatch(part) for part in root.split("/")):
         raise RuntimeError("MQTT_TOPIC_ROOT must contain valid slash-separated MQTT topic segments.")
 
-    allowed_ids = frozenset(part.strip() for part in setting("MQTT_ALLOWED_DEVICE_IDS").split(","))
-    if not all(MQTT_TOPIC_SEGMENT.fullmatch(part) and part not in {".", ".."} for part in allowed_ids):
-        raise RuntimeError("MQTT_ALLOWED_DEVICE_IDS must list one or more comma-separated device IDs.")
-    if any(len(f"{root}/{device_id}/telemetry") > 65535 for device_id in allowed_ids):
-        raise RuntimeError("MQTT_TOPIC_ROOT and MQTT_ALLOWED_DEVICE_IDS produce a topic over 65535 bytes.")
+    if len(root) + MQTT_DEVICE_ID_MAX_LENGTH + len("//telemetry") > 65535:
+        raise RuntimeError("MQTT_TOPIC_ROOT is too long for MQTT device topics.")
 
     return MqttConfig(
-        enabled=True, host=host, port=port, username=username, password=password,
-        tls=tls, topic_root=root, allowed_device_ids=allowed_ids,
+        host=host, port=port, username=username, password=password,
+        tls=tls, topic_root=root,
     )
 
 
@@ -108,13 +102,16 @@ def get_smtp_config() -> SmtpConfig | None:
         value = os.environ.get(name, defaults.get(name))
         return default if value is None else value
 
-    enabled = setting("SMTP_ENABLED", "false").strip().lower()
-    if enabled not in {"true", "false"}:
-        raise RuntimeError("SMTP_ENABLED must be true or false.")
-    if enabled == "false":
+    username = setting("SMTP_USERNAME").strip() or None
+    password = setting("SMTP_PASSWORD") or None
+    sender = setting("SMTP_FROM").strip() or username or ""
+    recipient = setting("SMTP_TO").strip()
+    if not any((sender, recipient, password)):
         return None
+    if (username is None) != (password is None):
+        raise RuntimeError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither.")
 
-    host = setting("SMTP_HOST").strip()
+    host = setting("SMTP_HOST", "smtp.gmail.com").strip()
     if not host or any(char.isspace() or char in "/:" for char in host):
         raise RuntimeError("SMTP_HOST must be a hostname without a scheme or port.")
     security = setting("SMTP_SECURITY", "starttls").strip().lower()
@@ -127,8 +124,7 @@ def get_smtp_config() -> SmtpConfig | None:
     except ValueError:
         raise RuntimeError("SMTP_PORT must be an integer between 1 and 65535.") from None
 
-    def mailbox(name: str) -> str:
-        value = setting(name).strip()
+    def mailbox(name: str, value: str) -> str:
         try:
             address = Address(addr_spec=value)
             if not value.isascii() or not address.username or not address.domain:
@@ -137,11 +133,7 @@ def get_smtp_config() -> SmtpConfig | None:
             raise RuntimeError(f"{name} must be a single email address.") from None
         return address.addr_spec
 
-    username = setting("SMTP_USERNAME").strip() or None
-    password = setting("SMTP_PASSWORD") or None
-    if (username is None) != (password is None):
-        raise RuntimeError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither.")
-    return SmtpConfig(host, port, security, mailbox("SMTP_FROM"), mailbox("SMTP_TO"), username, password)
+    return SmtpConfig(host, port, security, mailbox("SMTP_FROM", sender), mailbox("SMTP_TO", recipient), username, password)
 
 
 def get_database_url() -> URL:

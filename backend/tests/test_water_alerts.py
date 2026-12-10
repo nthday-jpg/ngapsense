@@ -22,8 +22,8 @@ PATH = "/stations/device-1/water-alert"
 @pytest.fixture
 def live_api(monkeypatch):
     for name, value in {
-        "MQTT_ENABLED": "true", "MQTT_HOST": "127.0.0.1", "MQTT_ALLOWED_DEVICE_IDS": "device-1,device-2",
-        "SMTP_ENABLED": "true", "SMTP_HOST": "smtp.example.com", "SMTP_USERNAME": "test-user",
+        "MQTT_HOST": "127.0.0.1",
+        "SMTP_HOST": "smtp.example.com", "SMTP_USERNAME": "test-user",
         "SMTP_PASSWORD": "test-secret", "SMTP_FROM": "sender@example.com", "SMTP_TO": "recipient@example.com",
     }.items():
         monkeypatch.setenv(name, value)
@@ -64,8 +64,8 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, secur
     with TestClient(main.app) as api:
         assert api.get(PATH).status_code == 404
         publish(10)
-        assert api.get(PATH).json() == {"threshold_cm": None, "email_enabled": True}
-        assert api.put(PATH, json={"threshold_cm": 30}).json() == {"threshold_cm": 30, "email_enabled": True}
+        assert api.get(PATH).json() == {"threshold_cm": None, "email_configured": True}
+        assert api.put(PATH, json={"threshold_cm": 30}).json() == {"threshold_cm": 30, "email_configured": True}
         publish(35, retained=True)
         publish(30)
         publish(35, device="device-2")

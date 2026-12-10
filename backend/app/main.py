@@ -31,16 +31,17 @@ async def lifespan(app: FastAPI):
     ingestion = None
     email_alerts = None
     app.state.mqtt = None
-    app.state.alert_email_enabled = config.enabled and smtp_config is not None
+    app.state.alert_email_configured = smtp_config is not None
     try:
-        if config.enabled:
-            if smtp_config is not None:
-                worker = EmailAlerts(smtp_config)
-                worker.start()
-                email_alerts = worker
-            ingestion = MqttIngestion(config, engine, on_water_alert=email_alerts.enqueue if email_alerts else None)
-            ingestion.start()
-            app.state.mqtt = ingestion
+        if smtp_config is not None:
+            worker = EmailAlerts(smtp_config)
+            worker.start()
+            email_alerts = worker
+        else:
+            logger.warning("Email alerts need SMTP_USERNAME, SMTP_PASSWORD and SMTP_TO in .env")
+        ingestion = MqttIngestion(config, engine, on_water_alert=email_alerts.enqueue if email_alerts else None)
+        ingestion.start()
+        app.state.mqtt = ingestion
         yield
     finally:
         try:
@@ -106,11 +107,10 @@ async def health() -> dict[str, str]:
 @app.get("/health/mqtt", responses={503: {"description": "MQTT broker disconnected"}})
 async def mqtt_health(request: Request) -> JSONResponse:
     ingestion = request.app.state.mqtt
-    enabled = ingestion is not None
-    connected = enabled and ingestion.connected
+    connected = ingestion is not None and ingestion.connected
     return JSONResponse(
-        status_code=503 if enabled and not connected else 200,
-        content={"enabled": enabled, "connected": connected},
+        status_code=200 if connected else 503,
+        content={"connected": connected},
     )
 
 

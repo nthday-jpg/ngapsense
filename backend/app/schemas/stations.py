@@ -94,4 +94,4 @@ class WaterAlertSettings(BaseModel):
 
 
 class WaterAlertConfiguration(WaterAlertSettings):
-    email_enabled: bool
+    email_configured: bool

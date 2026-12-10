@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import MqttConfig
+from app.core.config import MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, MqttConfig
 from app.models.tables import Station, Telemetry
 from app.schemas.mqtt import StatusPayload, TelemetryPayload, decode_payload
 from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
@@ -42,7 +42,13 @@ def ingest_message(
 ) -> WaterThresholdCrossing | None:
     prefix = f"{config.topic_root}/"
     device_id, _, kind = topic.removeprefix(prefix).partition("/")
-    if not topic.startswith(prefix) or device_id not in config.allowed_device_ids or kind not in {"telemetry", "status"}:
+    if (
+        not topic.startswith(prefix)
+        or kind not in {"telemetry", "status"}
+        or len(device_id) > MQTT_DEVICE_ID_MAX_LENGTH
+        or device_id in {".", ".."}
+        or not MQTT_TOPIC_SEGMENT.fullmatch(device_id)
+    ):
         logger.debug("Ignored MQTT message outside the configured ingestion topics")
         return None
 
