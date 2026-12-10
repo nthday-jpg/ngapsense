@@ -56,8 +56,6 @@ def reading_trace(
     *,
     label: str,
     color: str,
-    line_shape: str = "linear",
-    dash: str = "solid",
 ) -> go.Scatter:
     dates, values = [], []
     for date, value, gap_before in zip(frame["timestamp"], frame[field], frame["gap_before"], strict=True):
@@ -73,7 +71,7 @@ def reading_trace(
         y=values,
         mode="lines+markers",
         name=f"{label} ({unit})",
-        line={"shape": line_shape, "color": color, "dash": dash},
+        line={"color": color},
         marker={"size": 5},
         connectgaps=False,
         cliponaxis=False,
@@ -81,21 +79,63 @@ def reading_trace(
     )
 
 
-def render_chart(figure: go.Figure, bounds: tuple[datetime, datetime], key: str, *, height: int) -> None:
+def rain_intervals(
+    frame: pd.DataFrame, bounds: tuple[datetime, datetime],
+) -> tuple[int, list[tuple[datetime, datetime, float]]]:
+    start, end = (bound.replace(tzinfo=None) for bound in bounds)
+    duration = end - start
+    minutes = 1 if duration <= timedelta(hours=1) else 5 if duration <= timedelta(hours=6) else 15
+    step = timedelta(minutes=minutes)
+
+    # Only compare adjacent valid readings within the same uninterrupted run.
+    # The first counter value includes rain from before the selected window.
+    increments = pd.to_numeric(frame["rain_mm"]).diff()
+    elapsed = frame["timestamp"].diff()
+    uptime = pd.to_numeric(frame["uptime_ms"])
+    rebooted = uptime.lt(uptime.shift())
+    valid = increments.ge(0) & elapsed.gt(timedelta(0)) & ~frame["gap_before"] & ~rebooted
+    totals = {}
+    for date, increment in zip(frame.loc[valid, "timestamp"], increments[valid], strict=True):
+        # Buckets are right-closed: the reading at the boundary measures the preceding interval.
+        bucket, remainder = divmod(date - start, step)
+        if not remainder:
+            bucket -= 1
+        totals[bucket] = totals.get(bucket, 0.0) + increment
+
+    intervals = []
+    for bucket, total in totals.items():
+        left = start + bucket * step
+        intervals.append((left, min(left + step, end), total))
+    return minutes, intervals
+
+
+def rain_trace(intervals: list[tuple[datetime, datetime, float]]) -> go.Bar:
+    return go.Bar(
+        x=[left + (right - left) / 2 for left, right, _ in intervals],
+        y=[total for _, _, total in intervals],
+        width=[(right - left) / timedelta(milliseconds=1) * 0.9 for left, right, _ in intervals],
+        customdata=[[f"{left:%d/%m %H:%M:%S}", f"{right:%d/%m %H:%M:%S}"] for left, right, _ in intervals],
+        name="Lượng mưa (mm)",
+        marker_color="#2676a5",
+        hovertemplate="%{customdata[0]} – %{customdata[1]} (UTC+7)<br>Lượng mưa ghi nhận: %{y:.2f} mm<extra></extra>",
+    )
+
+
+def render_chart(figure: go.Figure, bounds: tuple[datetime, datetime], *, height: int) -> None:
     figure.update_layout(
         height=height,
-        margin={"l": 0, "r": 0, "t": 12, "b": 0},
+        margin={"l": 0, "r": 0, "t": 36, "b": 0},
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
-        xaxis={
-            "type": "date",
-            "range": [bound.replace(tzinfo=None) for bound in bounds],
-            "tickformat": "%H:%M:%S\n%d/%m",
-        },
-        legend={"orientation": "h", "x": 0, "y": 1.02, "yanchor": "bottom"},
+        showlegend=False,
     )
-    figure.update_yaxes(rangemode="tozero", fixedrange=True)
-    st.plotly_chart(figure, key=key, width="stretch")
+    figure.update_xaxes(
+        type="date",
+        range=[bound.replace(tzinfo=None) for bound in bounds],
+        tickformat="%H:%M:%S\n%d/%m",
+    )
+    figure.update_yaxes(autorange=True, fixedrange=False)
+    st.plotly_chart(figure, key="history_chart", width="stretch")
 
 
 def select_history_station() -> None:
@@ -157,31 +197,38 @@ def render_history(station_ids: list[str], zone: ZoneInfo) -> None:
 
         frame = readings_frame(data["items"], zone)
         has_water = bool(frame["water_level"].notna().any())
-        has_rain = bool(frame["rain_mm"].notna().any())
-        figure = make_subplots(specs=[[{"secondary_y": True}]])
-        if has_water:
-            figure.add_trace(reading_trace(frame, "water_level", "cm", label="Mực nước", color="#303842"))
-        else:
+        minutes, intervals = rain_intervals(frame, bounds)
+        if not has_water:
             st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
-
-        if has_rain:
-            figure.add_trace(reading_trace(
-                frame, "rain_mm", "mm", label="Mưa tích lũy", color="#626f7c", line_shape="hv", dash="dash",
-            ), secondary_y=True)
-        else:
+        if not frame["rain_mm"].notna().any():
             st.info("Chưa có số đo mưa trong khoảng thời gian này.")
+        elif not intervals:
+            st.info("Chưa đủ số đo liên tiếp để tính lượng mưa trong khoảng thời gian này.")
 
-        figure.update_layout(showlegend=True)
-        figure.update_yaxes(title_text="cm", secondary_y=False, visible=has_water)
-        figure.update_yaxes(title_text="mm", secondary_y=True, visible=has_rain, showgrid=False)
-        render_chart(figure, bounds, "history_combined_chart", height=320)
+        panels = []
+        if has_water:
+            panels.append(("Mực nước", "cm", reading_trace(frame, "water_level", "cm", label="Mực nước", color="#303842")))
+        if intervals:
+            panels.append((f"Lượng mưa theo khoảng {minutes} phút", "mm", rain_trace(intervals)))
+        if not panels:
+            return
 
-        if has_rain:
+        if intervals:
+            total = sum(value for _, _, value in intervals)
+            st.markdown(f"**Tổng mưa ghi nhận trong khoảng đang xem: {total:.2f} mm**")
             st.caption(
-                "Lượng mưa được tích lũy kể từ khi ESP32 khởi động. "
-                "Giá trị có thể giảm khi thiết bị khởi động lại."
+                "Chỉ tính chênh lệch giữa các số đo liên tiếp hợp lệ. "
+                "Khoảng mất dữ liệu hoặc qua lần khởi động lại không được tính vào tổng."
             )
-            st.markdown("**Cường độ mưa**")
-            intensity = go.Figure(reading_trace(frame, "rain_rate", "mm/h", label="Cường độ mưa", color="#303842"))
-            intensity.update_yaxes(title_text="mm/h")
-            render_chart(intensity, bounds, "history_rain_rate_chart", height=230)
+
+        figure = make_subplots(
+            rows=len(panels), cols=1, shared_xaxes=True,
+            subplot_titles=[title for title, _, _ in panels], vertical_spacing=0.14,
+        )
+        for row, (_, unit, trace) in enumerate(panels, start=1):
+            figure.add_trace(trace, row=row, col=1)
+            figure.update_yaxes(title_text=unit, row=row, col=1)
+            if trace.type == "bar":
+                # Bar heights stay proportional to rainfall even as the upper limit adapts.
+                figure.update_yaxes(autorangeoptions={"minallowed": 0}, row=row, col=1)
+        render_chart(figure, bounds, height=500 if len(panels) == 2 else 275)
