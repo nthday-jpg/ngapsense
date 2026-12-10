@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import MqttConfig
 from app.models.tables import Station, Telemetry
 from app.schemas.mqtt import StatusPayload, TelemetryPayload, decode_payload
+from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +39,12 @@ def _apply_status(station: Station, payload: StatusPayload, received_at: datetim
 
 def ingest_message(
     engine: Engine, config: MqttConfig, topic: str, raw_payload: bytes, *, retained: bool, received_at: datetime,
-) -> None:
+) -> WaterThresholdCrossing | None:
     prefix = f"{config.topic_root}/"
     device_id, _, kind = topic.removeprefix(prefix).partition("/")
     if not topic.startswith(prefix) or device_id not in config.allowed_device_ids or kind not in {"telemetry", "status"}:
         logger.debug("Ignored MQTT message outside the configured ingestion topics")
-        return
+        return None
 
     try:
         data = decode_payload(raw_payload)
@@ -52,11 +53,12 @@ def ingest_message(
             raise ValueError("Payload device_id differs from topic")
     except (ValueError, RecursionError):
         logger.warning("Rejected invalid MQTT %s payload for %s", kind, device_id)
-        return
+        return None
 
     if retained and isinstance(payload, TelemetryPayload):
-        return
+        return None
 
+    crossing = None
     try:
         with Session(engine) as db, db.begin():
             is_status = isinstance(payload, StatusPayload)
@@ -67,6 +69,9 @@ def ingest_message(
                 db.execute(insert(Station).values(device_id=device_id).on_conflict_do_nothing(index_elements=["device_id"]))
             if isinstance(payload, TelemetryPayload):
                 db.add(Telemetry(timestamp=received_at, **payload.model_dump()))
+                # Acquire the telemetry foreign key's station lock before the rule lock.
+                db.flush()
+                crossing = evaluate_reading(db, device_id, payload.water_level, received_at)
             else:
                 if station is None:
                     station = db.get_one(Station, device_id, with_for_update=True)
@@ -74,3 +79,5 @@ def ingest_message(
     except SQLAlchemyError as error:
         # SQL and driver errors can include connection details or parameters.
         logger.warning("Could not store MQTT %s for %s (%s)", kind, device_id, type(error).__name__)
+        return None
+    return crossing

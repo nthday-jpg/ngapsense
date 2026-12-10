@@ -3,6 +3,8 @@
 import os
 import re
 from dataclasses import dataclass, field
+from email.errors import MessageError
+from email.headerregistry import Address
 from ipaddress import IPv6Address
 from pathlib import Path
 
@@ -86,6 +88,60 @@ def get_mqtt_config() -> MqttConfig:
         enabled=True, host=host, port=port, username=username, password=password,
         tls=tls, topic_root=root, allowed_device_ids=allowed_ids,
     )
+
+
+@dataclass(frozen=True)
+class SmtpConfig:
+    host: str
+    port: int
+    security: str
+    sender: str
+    recipient: str
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+
+
+def get_smtp_config() -> SmtpConfig | None:
+    defaults = dotenv_values(ENV_FILE)
+
+    def setting(name: str, default: str = "") -> str:
+        value = os.environ.get(name, defaults.get(name))
+        return default if value is None else value
+
+    enabled = setting("SMTP_ENABLED", "false").strip().lower()
+    if enabled not in {"true", "false"}:
+        raise RuntimeError("SMTP_ENABLED must be true or false.")
+    if enabled == "false":
+        return None
+
+    host = setting("SMTP_HOST").strip()
+    if not host or any(char.isspace() or char in "/:" for char in host):
+        raise RuntimeError("SMTP_HOST must be a hostname without a scheme or port.")
+    security = setting("SMTP_SECURITY", "starttls").strip().lower()
+    if security not in {"starttls", "ssl"}:
+        raise RuntimeError("SMTP_SECURITY must be starttls or ssl.")
+    try:
+        port = int(setting("SMTP_PORT", "465" if security == "ssl" else "587"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise RuntimeError("SMTP_PORT must be an integer between 1 and 65535.") from None
+
+    def mailbox(name: str) -> str:
+        value = setting(name).strip()
+        try:
+            address = Address(addr_spec=value)
+            if not value.isascii() or not address.username or not address.domain:
+                raise ValueError
+        except (ValueError, MessageError):
+            raise RuntimeError(f"{name} must be a single email address.") from None
+        return address.addr_spec
+
+    username = setting("SMTP_USERNAME").strip() or None
+    password = setting("SMTP_PASSWORD") or None
+    if (username is None) != (password is None):
+        raise RuntimeError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither.")
+    return SmtpConfig(host, port, security, mailbox("SMTP_FROM"), mailbox("SMTP_TO"), username, password)
 
 
 def get_database_url() -> URL:

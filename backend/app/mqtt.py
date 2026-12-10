@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from threading import Event
 from uuid import uuid4
@@ -8,14 +9,19 @@ from sqlalchemy import Engine
 
 from app.core.config import MqttConfig
 from app.services.ingestion import ingest_message
+from app.services.water_alerts import WaterThresholdCrossing
 
 logger = logging.getLogger(__name__)
 
 
 class MqttIngestion:
-    def __init__(self, config: MqttConfig, engine: Engine) -> None:
+    def __init__(
+        self, config: MqttConfig, engine: Engine,
+        on_water_alert: Callable[[WaterThresholdCrossing], None] | None = None,
+    ) -> None:
         self.config = config
         self.engine = engine
+        self.on_water_alert = on_water_alert
         self._connected = Event()
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
@@ -76,6 +82,8 @@ class MqttIngestion:
 
     def _on_message(self, _client, _userdata, message) -> None:
         received_at = datetime.now(UTC)
-        ingest_message(
+        alert = ingest_message(
             self.engine, self.config, message.topic, message.payload, retained=message.retain, received_at=received_at,
         )
+        if alert is not None and self.on_water_alert is not None:
+            self.on_water_alert(alert)

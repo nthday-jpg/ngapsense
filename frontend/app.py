@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from components.history import render_history
+from components.notifications import render_water_alert
 from constants import LIVE_POLL_INTERVAL, LOCAL_TIME, TELEMETRY_FRESHNESS
 from services.monitoring import ALERT_LIMIT_PER_STATION, UNREACHABLE, update_live, update_station_list
 
@@ -342,7 +343,7 @@ if __name__ == "__main__":
             alert_slot = st.empty()
         with notifications.container(border=True, key="notification_panel"):
             st.subheader("Trung tâm thông báo", anchor="notifications")
-            st.caption("Chưa tích hợp email và thông báo từ xa.")
+            notification_slot = st.empty()
 
     with live_panel:
         dashboard(alert_slot)
@@ -350,4 +351,6 @@ if __name__ == "__main__":
     st.session_state.history_station_ids = tuple(station_ids)
     with history_panel:
         render_history(station_ids, LOCAL_TIME)
+    with notification_slot.container():
+        render_water_alert(station_ids)
     render_extensions(station_ids, st.session_state.get("selected_station"))

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -11,8 +11,11 @@ from app.schemas.stations import (
     StationList,
     StationStatus,
     TelemetryHistory,
+    WaterAlertConfiguration,
+    WaterAlertSettings,
 )
 from app.services import stations as station_service
+from app.services import water_alerts
 
 router = APIRouter(
     prefix="/stations",
@@ -45,3 +48,19 @@ def history(device_id: str, bounds: Annotated[HistoryRange, Query()], db: DbSess
 @router.get("/{device_id}/alerts", responses={404: {"description": "Station not found"}})
 def alerts(device_id: str, db: DbSession) -> AlertList:
     return station_service.alerts(db, device_id)
+
+
+@router.get("/{device_id}/water-alert", responses={404: {"description": "Station not found"}})
+def get_water_alert(device_id: str, db: DbSession, request: Request) -> WaterAlertConfiguration:
+    return WaterAlertConfiguration(
+        threshold_cm=water_alerts.get_threshold(db, device_id),
+        email_enabled=request.app.state.alert_email_enabled,
+    )
+
+
+@router.put("/{device_id}/water-alert", responses={404: {"description": "Station not found"}})
+def put_water_alert(
+    device_id: str, settings: WaterAlertSettings, db: DbSession, request: Request,
+) -> WaterAlertConfiguration:
+    water_alerts.set_threshold(db, device_id, settings.threshold_cm)
+    return WaterAlertConfiguration(threshold_cm=settings.threshold_cm, email_enabled=request.app.state.alert_email_enabled)

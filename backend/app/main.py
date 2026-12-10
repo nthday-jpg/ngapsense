@@ -4,6 +4,8 @@ from typing import Annotated
 
 import psycopg
 from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError, SQLAlchemyError
@@ -11,9 +13,10 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
-from app.core.config import get_mqtt_config
+from app.core.config import get_mqtt_config, get_smtp_config
 from app.db.session import get_db, get_engine
 from app.mqtt import MqttIngestion
+from app.services.email_alerts import EmailAlerts
 from app.services.stations import StationDataNotFound
 
 logger = logging.getLogger(__name__)
@@ -22,13 +25,20 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config = get_mqtt_config()
+    smtp_config = get_smtp_config()
     # Construct clients at startup without waiting for PostgreSQL or the MQTT broker.
     engine = get_engine()
     ingestion = None
+    email_alerts = None
     app.state.mqtt = None
+    app.state.alert_email_enabled = config.enabled and smtp_config is not None
     try:
         if config.enabled:
-            ingestion = MqttIngestion(config, engine)
+            if smtp_config is not None:
+                worker = EmailAlerts(smtp_config)
+                worker.start()
+                email_alerts = worker
+            ingestion = MqttIngestion(config, engine, on_water_alert=email_alerts.enqueue if email_alerts else None)
             ingestion.start()
             app.state.mqtt = ingestion
         yield
@@ -38,11 +48,23 @@ async def lifespan(app: FastAPI):
                 ingestion.stop()
         finally:
             app.state.mqtt = None
-            engine.dispose()
+            try:
+                if email_alerts is not None:
+                    email_alerts.stop()
+            finally:
+                engine.dispose()
 
 
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
 app.include_router(stations_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+    if getattr(request.scope.get("route"), "name", None) == "put_water_alert":
+        # Don't echo the invalid input: it may contain a non-JSON float such as infinity.
+        return JSONResponse(status_code=422, content={"detail": "Invalid water alert settings"})
+    return await request_validation_exception_handler(request, error)
 
 
 @app.exception_handler(SQLAlchemyError)

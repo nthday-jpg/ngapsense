@@ -99,6 +99,15 @@ class Alert(Base):
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class WaterAlertRule(Base):
+    __tablename__ = "water_alert_rules"
+    __table_args__ = (_measurement_check("threshold_cm", "ck_water_alert_rules_threshold"),)
+
+    device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id", ondelete="CASCADE"), primary_key=True)
+    threshold_cm: Mapped[float] = mapped_column(Double)
+    above_threshold: Mapped[bool] = mapped_column(Boolean, server_default=false())
+
+
 class User(Base):
     __tablename__ = "users"
 

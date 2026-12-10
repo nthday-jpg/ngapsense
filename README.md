@@ -20,7 +20,7 @@ flowchart LR
 | --- | --- |
 | ESP32 and MQTT | An HC-SR04 measures water level and a pushbutton simulates a tipping-bucket rain gauge. Firmware publishes measurements and device health. The paho-mqtt listener prints messages. |
 | Backend and storage | FastAPI subscribes to allowed ESP32 devices, validates incoming messages, and stores unified telemetry and station status in PostgreSQL. The station read APIs serve the same measurement fields to Streamlit for latest and history. Demo data supports frontend development. |
-| Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The standalone scikit-learn prototype in `AI/` awaits integration. |
+| Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The dashboard also configures per-station water thresholds for SMTP alerts. The standalone scikit-learn prototype in `AI/` awaits integration. |
 
 ## MQTT contract
 
@@ -33,13 +33,12 @@ Topics below are relative to `ngapsense/{device_id}/`.
 | --- | --- |
 | `telemetry` | Unified water and rain payload, QoS 0, non-retained. Sent every 5 s while connected when at least one sensor has valid data. |
 | `status` | Retained online announcement and 30 s health heartbeat at QoS 0. The broker publishes a retained QoS 1 Last Will. |
-| `alert` | Reserved. The listener subscribes, and the firmware sends no alerts. |
 | `cmd` | The ESP32 subscribes at QoS 0 and logs the payload. |
 | `cmd/ack` | Non-retained QoS 0 ACK with `{"result":"received"}`. |
 
 The combined telemetry has `device_id`, `water_level`, `rain_mm`, `rain_rate`, `rssi`, and
-`uptime_ms`. It carries no wall-clock timestamp. The listener subscribes to `telemetry`, `status`,
-`alert`, and `cmd/ack`. It runs independently of FastAPI.
+`uptime_ms`. It carries no wall-clock timestamp. Water-level warnings are evaluated by FastAPI
+from incoming `telemetry`; they are not sent over MQTT or routed back to the ESP32.
 
 The online announcement is `{"online":true,"fw":"0.1.0"}`. The Last Will is `{"online":false}`.
 The heartbeat runs on each MQTT connect and every 30 s while connected, even if both sensors fail.
@@ -158,6 +157,8 @@ Local development endpoints are available without authentication. Inspect their 
 | `GET /stations/{device_id}/status` | The list entry fields plus `fw`, `rssi`, `uptime_ms`, `sensors` with nullable `water_level` and `rain` states, and `timestamp` for the last live status receipt. Unknown metadata is `null`. |
 | `GET /stations/{device_id}/history` | `device_id` and `items`, one list of telemetry records in ascending timestamp and ID order. An empty range returns `items: []`. |
 | `GET /stations/{device_id}/alerts` | `{"items":[...]}` containing up to the **100** most recent alerts in descending timestamp and ID order. Each item has `device_id`, `level`, `water_level` in cm, and `timestamp`. |
+| `GET /stations/{device_id}/water-alert` | Returns `threshold_cm` (`null` if disabled) and `email_enabled` (SMTP and MQTT enabled in backend configuration, not a delivery check). |
+| `PUT /stations/{device_id}/water-alert` | Saves `{"threshold_cm":30}` (cm) or `{"threshold_cm":null}` to disable the rule. Returns the same fields as GET. |
 
 Both endpoints use the same reading object. It contains the stored UTC timestamp, all three
 nullable measurements, and nullable `rssi` and `uptime_ms`. They return the recorded nulls
@@ -273,6 +274,41 @@ count show the last loaded connection states and the time of the last successful
 The dashboard reports the MQTT connection once per list refresh. The broker connection, station
 online state, sensor diagnostics and telemetry freshness are separate indicators.
 
+### Enable SMTP water-level alerts
+
+1. On an existing database, run `uv run --directory backend python -m app.db.init_db`
+   before starting the updated backend. This adds `water_alert_rules` without deleting data.
+2. In the root `.env`, set `MQTT_ENABLED=true` with the correct broker and device allowlist.
+   Configure SMTP there as well, for example for Gmail with 2-Step Verification and an app password:
+
+   ```dotenv
+   SMTP_ENABLED=true
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=587
+   SMTP_SECURITY=starttls
+   SMTP_USERNAME=sender@gmail.com
+   SMTP_PASSWORD=your_app_password
+   SMTP_FROM=sender@gmail.com
+   SMTP_TO=recipient@example.com
+   ```
+
+   For implicit TLS, use `SMTP_SECURITY=ssl` (typically port 465). Keep `.env` private.
+   Restart FastAPI after changing these settings. The threshold-setting API does not have
+   authentication yet; keep the app local or behind access controls, and use a trusted MQTT broker.
+3. In Streamlit, open **Thông báo**, select a station, enable **Bật ngưỡng cảnh báo**, enter the
+   threshold in cm, and click **Lưu ngưỡng**. Only new live MQTT measurements are evaluated.
+
+The first valid measurement strictly above the threshold records a warning and queues an email.
+Later measurements above the same threshold do not repeat it until a valid reading is at or below
+the threshold. A missing water reading does not reset this state. Changing the threshold starts a
+new evaluation on the next measurement. The browser can be closed; FastAPI must stay running.
+Warnings remain in the database if SMTP is disabled or fails. SMTP uses an in-memory queue and does
+not retry failed messages; check the backend log when email is missing.
+
+For a smoke test, save a 30 cm threshold for the Wokwi station and change its HC-SR04 distance
+from 80 cm (20 cm water) to 60 cm (40 cm water) with the default 100 cm tank height.
+Verify one warning on the dashboard and one email.
+
 In **Dữ liệu lịch sử** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
 24 hours, or enter a custom start and end in Vietnam time. The dashboard requests one time
 series for the selected station and window. **Làm mới lịch sử** reloads that window independently
@@ -378,5 +414,5 @@ start PostgreSQL and check that `/health/db` returns **200** and a new publish i
 control the test broker, restart it and check that `/health/mqtt` returns **200** again and both
 subscriptions receive new messages.
 
-Administrator login, automatic alerts and notifications, demo controls, chatbot queries, and
+Administrator login, demo controls, chatbot queries, and
 forecast integration remain planned.

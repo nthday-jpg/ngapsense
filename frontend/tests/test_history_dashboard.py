@@ -63,6 +63,7 @@ def dashboard(monkeypatch):
         "status_timestamp": None,
         "mqtt": {"enabled": False, "connected": False},
         "alerts": [],
+        "water_alerts": {},
         "http_errors": {},
         "unavailable": False,
     }
@@ -93,6 +94,11 @@ def dashboard(monkeypatch):
             body = {"device_id": device, "reading": state["latest_by_device"].get(device, state["latest"])}
         elif endpoint == "alerts":
             body = {"items": [alert for alert in state["alerts"] if alert["device_id"] == device]}
+        elif endpoint == "water-alert":
+            if request.get_method() == "PUT":
+                assert request.get_header("Content-type") == "application/json"
+                state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
+            body = {"threshold_cm": state["water_alerts"].get(device), "email_enabled": True}
         elif endpoint == "history":
             start, end = bounds(url)
             body = {
@@ -111,6 +117,25 @@ def dashboard(monkeypatch):
 
 def history_requests(requests):
     return [url for url in requests if url.path.endswith("/history")]
+
+
+def test_water_alert_form_saves_per_station_and_can_disable(dashboard):
+    app, state, _ = dashboard
+    app.run()
+    app.checkbox[0].check()
+    next(widget for widget in app.number_input if widget.label == "Ngưỡng mực nước (cm)").set_value(42.5)
+    next(button for button in app.button if button.label == "Lưu ngưỡng").click().run()
+    assert state["water_alerts"] == {"station-1": 42.5}
+    assert any("42.5 cm" in node.value for node in app.caption)
+
+    app.selectbox(key="water_alert_station").select("station-2").run()
+    assert not app.checkbox[0].value
+    app.selectbox(key="water_alert_station").select("station-1").run()
+    assert app.checkbox[0].value
+    app.checkbox[0].uncheck()
+    next(button for button in app.button if button.label == "Lưu ngưỡng").click().run()
+    assert state["water_alerts"] == {"station-1": None}
+    assert not app.exception
 
 
 def overview(app, element):
@@ -330,6 +355,7 @@ def test_station_list_changes_update_history_options(dashboard):
     assert [url.path for url in requests] == [
         "/stations", "/health/mqtt", "/stations/station-2/status", "/stations/station-2/latest",
         "/stations/station-2/alerts", "/stations/station-2/history",
+        "/stations/station-2/water-alert",
     ]
     assert not app.exception
 

@@ -32,6 +32,7 @@ API_ERRORS = {
     "url": "Địa chỉ API chưa hợp lệ.",
     "response": "Phản hồi từ backend không đúng định dạng.",
     404: "Backend không tìm thấy dữ liệu được yêu cầu.",
+    422: "Cấu hình ngưỡng không hợp lệ.",
     503: "Cơ sở dữ liệu tạm thời chưa khả dụng.",
 }
 
@@ -173,9 +174,34 @@ def get_alerts(device_id: str) -> list[dict]:
     return items
 
 
-def get_json(path: str, *, accepted_error: int | None = None) -> dict:
+def _validate_water_alert(data: dict) -> dict:
+    if (
+        type(data.get("email_enabled")) is not bool
+        or "threshold_cm" not in data
+        or (data["threshold_cm"] is not None and not valid_measurement(data["threshold_cm"]))
+    ):
+        raise ApiError("response")
+    return data
+
+
+def get_water_alert(device_id: str) -> dict:
+    return _validate_water_alert(get_json(station_path(device_id, "water-alert")))
+
+
+def save_water_alert(device_id: str, threshold_cm: float | None) -> dict:
+    return _validate_water_alert(get_json(
+        station_path(device_id, "water-alert"), put_data={"threshold_cm": threshold_cm},
+    ))
+
+
+def get_json(path: str, *, accepted_error: int | None = None, put_data: dict | None = None) -> dict:
     try:
-        request = Request(API_BASE_URL + path, headers={"Accept": "application/json"})
+        headers = {"Accept": "application/json"}
+        if put_data is None:
+            request = Request(API_BASE_URL + path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            request = Request(API_BASE_URL + path, json.dumps(put_data).encode(), headers, method="PUT")
         if request.type not in {"http", "https"}:
             raise ApiError("url")
         try:
