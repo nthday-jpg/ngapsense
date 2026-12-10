@@ -7,6 +7,7 @@
 #include "sensor_health.h"
 #include "water_sensor.h"
 #include "rain_sensor.h"
+#include "servo_control.h"
 
 WiFiClient netClient;
 PubSubClient mqttClient(netClient);
@@ -42,6 +43,7 @@ void setup() {
 
   setupWaterSensor();
   setupRainSensor();
+  setupServoControl();
   setupWiFi();
   netClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
   setupMqtt(mqttClient, onMqttMessage);

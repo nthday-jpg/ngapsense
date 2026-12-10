@@ -347,6 +347,19 @@ Start the simulation and watch `ngapsense/{device_id}/telemetry` and
   and select the same station in Streamlit. Stopping the simulator lets the broker send Last Will
   on an unexpected disconnect. A station also appears offline after 90 s without a live heartbeat.
 
+### Local servo control
+
+In Wokwi, click the green **Servo** button or press `S`. The servo starts at 0°;
+the first press moves it to 90°, and the next returns it to 0°. Holding the button
+does not repeat the action. The servo responds even when Wi-Fi or MQTT is unavailable:
+neither the button nor the servo sends state to the server or accepts remote commands.
+Water and rainfall telemetry are unchanged.
+
+The button connects GPIO 26 to GND (internal pull-up). The servo signal connects to
+GPIO 25. Wokwi powers the servo from the 5 V rail; for real hardware use a regulated
+5 V supply rated for the servo's current and connect its ground to ESP32 ground.
+Pins and angles are configured in `firmware/config.h`.
+
 ### Application checks
 
 ```powershell

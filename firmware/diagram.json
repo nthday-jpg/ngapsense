@@ -23,6 +23,20 @@
         "key": "r",
         "bounce": "0"
       }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "servoButton",
+      "top": 85,
+      "left": 430,
+      "attrs": { "color": "green", "label": "Servo", "key": "s" }
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "servo1",
+      "top": 165,
+      "left": 410,
+      "attrs": {}
     }
   ],
   "connections": [
@@ -42,7 +56,12 @@
     [ "esp:18", "ultrasonic1:ECHO", "green", [ "h28.8", "v76.8" ] ],
 
     [ "rain1:1.l", "esp:23", "green", [] ],
-    [ "rain1:2.l", "bb1:tn.25", "black", [] ]
+    [ "rain1:2.l", "bb1:tn.25", "black", [] ],
+    [ "servoButton:1.l", "esp:26", "green", [] ],
+    [ "servoButton:2.l", "bb1:tn.24", "black", [] ],
+    [ "servo1:PWM", "esp:25", "orange", [] ],
+    [ "servo1:V+", "bb1:tp.24", "red", [] ],
+    [ "servo1:GND", "bb1:tn.23", "black", [] ]
   ],
   "dependencies": {}
 }
