@@ -114,7 +114,7 @@ async def mqtt_health(request: Request) -> JSONResponse:
     connected = ingestion is not None and ingestion.connected
     return JSONResponse(
         status_code=200 if connected else 503,
-        content={"connected": connected},
+        content={"connected": connected, "subscribed": connected and ingestion.subscribed},
     )
 
 

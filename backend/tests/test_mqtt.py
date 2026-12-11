@@ -29,7 +29,7 @@ def test_mqtt_starts_with_default_broker():
         mqtt.mqtt.Client.return_value.connect_async.assert_called_once_with("broker.emqx.io", 1883, keepalive=60)
         response = client.get("/health/mqtt")
         assert response.status_code == 503
-        assert response.json() == {"connected": False}
+        assert response.json() == {"connected": False, "subscribed": False}
 
 
 def test_invalid_mqtt_config_fails_startup_before_starting_any_client(monkeypatch, local_mqtt):
@@ -69,7 +69,7 @@ def test_one_client_subscribes_on_each_connect_and_stops_before_disposing_db(mon
         assert api.get("/health").status_code == 200
         disconnected = api.get("/health/mqtt")
         assert disconnected.status_code == 503
-        assert disconnected.json() == {"connected": False}
+        assert disconnected.json() == {"connected": False, "subscribed": False}
         client.on_connect(client, None, None, 5, None)
         client.subscribe.assert_not_called()
         assert api.get("/health/mqtt").status_code == 503
@@ -79,12 +79,20 @@ def test_one_client_subscribes_on_each_connect_and_stops_before_disposing_db(mon
         client.subscribe.assert_called_once_with(topics)
         connected = api.get("/health/mqtt")
         assert connected.status_code == 200
-        assert connected.json() == {"connected": True}
+        assert connected.json() == {"connected": True, "subscribed": False}
+        client.on_subscribe(client, None, 1, suback(0, 128), None)
+        assert api.get("/health/mqtt").json() == {"connected": True, "subscribed": False}
+        client.subscribe.assert_called_once_with(topics)
         client.on_disconnect(client, None, None, 128, None)
-        assert api.get("/health/mqtt").status_code == 503
+        disconnected = api.get("/health/mqtt")
+        assert (disconnected.status_code, disconnected.json()) == (503, {"connected": False, "subscribed": False})
+        client.subscribe.return_value = (mqtt.mqtt.MQTT_ERR_SUCCESS, 2)
         client.on_connect(client, None, None, 0, None)
         assert client.subscribe.call_count == 2
         client.subscribe.assert_called_with(topics)
+        assert api.get("/health/mqtt").json() == {"connected": True, "subscribed": False}
+        client.on_subscribe(client, None, 2, suback(0, 1), None)
+        assert api.get("/health/mqtt").json() == {"connected": True, "subscribed": True}
 
         ingest = Mock(return_value=None)
         monkeypatch.setattr(mqtt, "ingest_message", ingest)
@@ -128,7 +136,7 @@ def test_failed_subscribe_send_leaves_broker_connected(monkeypatch, local_mqtt, 
         ingestion._on_connect(client, None, None, 0, None)
         ingestion._on_subscribe(client, None, 42, suback(0, 1), None)
         assert not ingestion.subscribed
-        assert api.get("/health/mqtt").json() == {"connected": True}
+        assert api.get("/health/mqtt").json() == {"connected": True, "subscribed": False}
         client.subscribe.assert_called_once()
         assert "Could not send MQTT subscriptions" in caplog.text
 

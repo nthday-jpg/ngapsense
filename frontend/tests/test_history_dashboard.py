@@ -60,9 +60,11 @@ def dashboard(monkeypatch):
         "history": READINGS,
         "latest": LATEST,
         "sensors": {"water_level": None, "rain": None},
+        "status_online": {},
         "status_timestamp": None,
-        "mqtt": {"connected": False},
+        "mqtt": {"connected": False, "subscribed": False},
         "database": "connected",
+        "missing_tables": ["water_alert_rules"],
         "alerts": [],
         "water_alerts": {},
         "http_errors": {},
@@ -71,10 +73,19 @@ def dashboard(monkeypatch):
         "unavailable": False,
     }
     monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
-    monkeypatch.setattr(monitoring, "datetime", FixedClock)
     requests = []
+    response_index = 0
+
+    class ResponseClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (NOW + timedelta(seconds=state["clock"] - 100, microseconds=response_index)).astimezone(tz)
+
+    monkeypatch.setattr(monitoring, "datetime", ResponseClock)
 
     def open_url(request, *, timeout):
+        nonlocal response_index
+        response_index += 1
         url = urlsplit(request.full_url)
         requests.append(url)
         if state["unavailable"] or url.path in state["transport_errors"]:
@@ -89,8 +100,16 @@ def dashboard(monkeypatch):
                 raise HTTPError(request.full_url, 503, "", {}, body)
             return body
         if url.path == "/health/db":
+            if "database" in state["http_errors"]:
+                raise HTTPError(request.full_url, state["http_errors"]["database"], "", {}, BytesIO())
             health = state["database"]
-            body = BytesIO(json.dumps({"database": health}).encode())
+            payload = {"database": health}
+            if health == "schema_incomplete":
+                payload.update(
+                    missing_tables=state["missing_tables"],
+                    detail="Run uv run --directory backend python -m app.db.init_db",
+                )
+            body = BytesIO(json.dumps(payload).encode())
             if health != "connected":
                 raise HTTPError(request.full_url, 503, "", {}, body)
             return body
@@ -100,7 +119,9 @@ def dashboard(monkeypatch):
         if url.path == "/stations":
             body = {"items": state["stations"]}
         elif endpoint == "status":
-            body = next(station for station in state["stations"] if station["device_id"] == device) | {
+            station = next(station for station in state["stations"] if station["device_id"] == device)
+            body = station | {
+                "online": state["status_online"].get(device, station["online"]),
                 "rssi": None, "sensors": state["sensors"], "timestamp": state["status_timestamp"],
             }
         elif endpoint == "latest":
@@ -194,6 +215,8 @@ def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
     live_paths = [
         "/stations/station-2/status",
         "/stations/station-2/latest", "/stations/station-1/latest",
+    ]
+    alert_paths = [
         "/stations/station-2/alerts", "/stations/station-1/alerts",
     ]
     requests.clear()
@@ -207,11 +230,11 @@ def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
     requests.clear()
     state["clock"] += 25
     app.run()
-    assert [url.path for url in requests] == ["/stations", "/health/mqtt", *live_paths]
+    assert [url.path for url in requests] == ["/stations", "/health/db", "/health/mqtt", *live_paths, *alert_paths]
 
     requests.clear()
     app.button(key="refresh_live").click().run()
-    assert [url.path for url in requests] == ["/stations", "/health/mqtt", *live_paths]
+    assert [url.path for url in requests] == ["/stations", "/health/db", "/health/mqtt", *live_paths, *alert_paths]
     assert app.selectbox(key="history_station").value == "station-2"
     assert not app.exception
 
@@ -274,7 +297,7 @@ def test_partial_or_empty_history(dashboard, items, chart_count, notice):
 def test_history_plots_water_and_rain_in_separate_panels_on_a_shared_time_axis(dashboard):
     app, _, _ = dashboard
     chart, = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
-    water, rain = chart["data"]
+    water, rain, rain_markers = chart["data"]
     layout = chart["layout"]
     assert water["type"] == "scatter" and rain["type"] == "bar"
     assert layout["yaxis"]["title"]["text"] == "cm"
@@ -294,8 +317,10 @@ def test_history_plots_water_and_rain_in_separate_panels_on_a_shared_time_axis(d
     assert water["y"] == [10.0, None, 11.0, 12.0, None, 12.0, None, None]
     assert water["connectgaps"] is False
     assert water["mode"] == "lines+markers"
-    assert rain["y"] == pytest.approx([0.28])
-    assert rain["x"] == ["2026-12-07T13:00:30"]
+    assert rain["y"][50] == pytest.approx(0.28)
+    assert sum(value is not None for value in rain["y"]) == 1
+    assert rain["x"][50] == "2026-12-07T13:00:30"
+    assert set(rain_markers["marker"]["symbol"]) == {"x"}
     assert any("Tổng mưa ghi nhận trong khoảng đang xem: 0.28 mm" in node.value for node in app.markdown)
 
 
@@ -313,9 +338,80 @@ def test_rain_buckets_exclude_unobserved_deltas_and_keep_known_zero(dashboard):
     ]
     chart, = [json.loads(chart.proto.spec) for chart in app.run().get("plotly_chart")]
     rain = chart["data"][1]
-    assert rain["x"] == ["2026-12-07T13:00:30", "2026-12-07T13:01:30"]
-    assert rain["y"] == [0.5, 0.0]
+    assert rain["x"][50:52] == ["2026-12-07T13:00:30", "2026-12-07T13:01:30"]
+    assert rain["y"][50:52] == [0.5, 0.0]
+    assert sum(value is not None for value in rain["y"]) == 2
     assert any("Tổng mưa ghi nhận trong khoảng đang xem: 0.50 mm" in node.value for node in app.markdown)
+    assert any("0.42%" in node.value and "chỉ phản ánh" in node.value for node in app.caption)
+
+
+def test_rain_bucket_coverages_and_plotly_distinguish_zero_partial_and_missing(dashboard):
+    from components.history import rain_intervals, rain_trace, readings_frame
+    from constants import LOCAL_TIME
+
+    start = datetime(2026, 12, 7, 13, tzinfo=LOCAL_TIME)
+    frame = readings_frame([
+        reading(f"06:{second // 60:02}:{second % 60:02}", rain_mm=total, rain_rate=0)
+        for second, total in (
+            (0, 10), (15, 10), (30, 10), (45, 10), (60, 10),  # Complete, dry.
+            (120, 10), (125, 10),  # Partial, no increase.
+            (180, 20), (185, 22),  # Partial, positive.
+        )
+    ], LOCAL_TIME)
+    minutes, buckets = rain_intervals(frame, (start, start + timedelta(seconds=270)))
+    assert minutes == 1
+    assert [bucket.recorded_mm for bucket in buckets] == [0, None, 0, 2, None]
+    assert [bucket.coverage for bucket in buckets] == pytest.approx([1, 0, 1 / 12, 1 / 12, 0])
+    assert [bucket.status for bucket in buckets] == ["Đầy đủ", "Thiếu dữ liệu", "Một phần", "Một phần", "Thiếu dữ liệu"]
+    bars, markers = rain_trace(buckets)
+    assert list(bars.y) == [0, None, 0, 2, None]
+    assert list(bars.marker.pattern.shape) == ["", "", "/", "/", ""]
+    assert list(markers.marker.symbol) == ["circle", "x", "circle-open", "x"]
+    assert "13:02:00 – 07/12 13:03:00" in bars.customdata[2]
+    assert "0.00 mm ghi nhận trong phần thời gian được quan sát" in bars.customdata[2]
+    assert "8.33%" in bars.customdata[2] and "Một phần" in bars.customdata[2]
+    assert "2.00 mm" in bars.customdata[3]
+    assert "Không có dữ liệu" in markers.customdata[1]
+    assert "%{customdata}" in markers.hovertemplate
+
+
+def test_rain_buckets_split_coverage_at_boundary_and_clip_final_bucket(dashboard):
+    from components.history import rain_intervals, readings_frame
+    from constants import LOCAL_TIME
+
+    start = datetime(2026, 12, 7, 13, tzinfo=LOCAL_TIME)
+    frame = readings_frame([
+        reading("06:00:55", rain_mm=10, rain_rate=0),
+        reading("06:01:05", rain_mm=15, rain_rate=0),
+        reading("06:01:10", rain_mm=16, rain_rate=0),
+    ], LOCAL_TIME)
+    _, (first, last) = rain_intervals(frame, (start, start + timedelta(seconds=70)))
+    assert first.recorded_mm == 0 and last.recorded_mm == 6
+    assert first.covered == timedelta(seconds=5) and last.covered == timedelta(seconds=10)
+    assert first.coverage == pytest.approx(1 / 12) and last.coverage == 1
+    assert sum(bucket.recorded_mm for bucket in (first, last)) == 6
+    assert (first.covered + last.covered) / (last.end - first.start) == pytest.approx(15 / 70)
+
+
+@pytest.mark.parametrize(("seconds", "last"), [
+    (16, {"rain_mm": 11}),
+    (5, {"rain_mm": None, "rain_rate": None}),
+    (5, {"rain_mm": 9}),
+    (5, {"rain_mm": 11, "uptime_ms": 0}),
+    (0, {"rain_mm": 11}),
+    (-1, {"rain_mm": 11}),
+])
+def test_invalid_rain_pairs_contribute_neither_coverage_nor_increment(dashboard, seconds, last):
+    from components.history import rain_intervals, readings_frame
+    from constants import LOCAL_TIME
+
+    start = datetime(2026, 12, 7, 13, tzinfo=LOCAL_TIME)
+    frame = readings_frame([
+        reading("06:00:10", 1, 10, 0),
+        reading(f"06:00:{10 + seconds:02}", 1, 10, 0) | last,
+    ], LOCAL_TIME)
+    _, (bucket,) = rain_intervals(frame, (start, start + timedelta(minutes=1)))
+    assert bucket.coverage == 0 and bucket.recorded_mm is None
 
 
 def test_malformed_history_is_reported_without_breaking_live_dashboard(dashboard):
@@ -345,9 +441,28 @@ def test_no_stations(dashboard):
     app, state, requests = dashboard
     state["stations"] = []
     app.run().run()
-    assert [url.path for url in requests] == ["/stations", "/health/mqtt"]
+    assert [url.path for url in requests] == ["/stations", "/health/db", "/health/mqtt"]
     assert any("Chưa có trạm quan trắc" in notice.value for notice in app.info)
     assert overview(app, "strong") == ["—", "—", "0", "0 / 0", "0"]
+    assert not app.exception
+
+
+def test_backend_recovery_with_empty_station_list_clears_outage(dashboard):
+    app, state, requests = dashboard
+    state["stations"] = []
+    state["unavailable"] = True
+    app.run()
+    assert [url.path for url in requests] == ["/stations"]
+    assert any("Không kết nối được với backend" in node.value for node in app.warning)
+    assert any("PostgreSQL · Chưa kiểm tra được" in node.value for node in app.caption)
+
+    state["unavailable"] = False
+    state["clock"] += 30
+    requests.clear()
+    app.run()
+    assert [url.path for url in requests] == ["/stations", "/health/db", "/health/mqtt"]
+    assert any("Đã kết nối backend" in node.value for node in app.markdown)
+    assert any("đủ bảng yêu cầu" in node.value for node in app.caption)
     assert not app.exception
 
 
@@ -358,6 +473,7 @@ def test_station_list_changes_update_history_options(dashboard):
     state["stations"] = []
     app.button(key="refresh_live").click().run()
     assert "history_snapshot" not in app.session_state
+    assert app.session_state["status_summaries"] == {}
 
     state["stations"] = [station]
     state["clock"] += 30
@@ -366,7 +482,7 @@ def test_station_list_changes_update_history_options(dashboard):
     assert app.selectbox(key="history_station").options == ["station-2"]
     assert app.selectbox(key="history_station").value == "station-2"
     assert [url.path for url in requests] == [
-        "/stations", "/health/mqtt", "/stations/station-2/status", "/stations/station-2/latest",
+        "/stations", "/health/db", "/health/mqtt", "/stations/station-2/status", "/stations/station-2/latest",
         "/stations/station-2/alerts", "/stations/station-2/history",
         "/stations/station-2/water-alert",
     ]
@@ -437,7 +553,7 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     assert [url.path for url in requests] == ["/stations"]
     assert any("Không kết nối được với backend" in node.value for node in app.warning)
     assert overview(app, "strong") == ["—", "—", "2", "1 / 2", "—"]
-    assert overview(app, "small")[3] == "Theo trạng thái lần cuối"
+    assert overview(app, "small")[3] == "Có trạng thái từ cache"
     assert list(app.dataframe[0].value["Kết nối"]) == ["Lần cuối: Online", "Lần cuối: Offline"]
     assert any("Trạng thái lần cuối · Online" in node.value for node in app.markdown)
     assert all("Trạm đang kết nối" not in node.value for node in app.markdown)
@@ -455,12 +571,12 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     requests.clear()
     app.run()
     assert [url.path for url in requests] == [
-        "/stations", "/health/mqtt", "/stations/station-1/status", "/stations/station-1/latest",
+        "/stations", "/health/db", "/health/mqtt", "/stations/station-1/status", "/stations/station-1/latest",
         "/stations/station-2/latest", "/stations/station-1/alerts", "/stations/station-2/alerts",
     ]
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
     assert overview(app, "strong")[0] == "12.00 cm"
-    assert overview(app, "small")[3] == "Theo danh sách trạm"
+    assert overview(app, "small")[3] == "Theo trạng thái mới nhất của từng trạm"
     assert list(app.dataframe[0].value["Kết nối"]) == ["🟢 Online", "🟠 Offline"]
     assert not app.exception
 
@@ -489,11 +605,17 @@ def test_mqtt_health_distinguishes_disconnected_and_db_outage(dashboard):
     assert overview(app, "strong")[3] == "1 / 2"
 
     state["mqtt"]["connected"] = True
-    state["http_errors"]["stations"] = 503
+    state["database"] = "unavailable"
     app.button(key="refresh_live").click().run()
-    assert any("MQTT · Đã kết nối broker" in node.value for node in app.caption)
+    assert any("MQTT · Đã kết nối broker" in node.value and
+               "Subscription đang chờ xác nhận hoặc chưa thành công" in node.value for node in app.caption)
     assert any("Cơ sở dữ liệu" in node.value for node in app.warning)
-    assert overview(app, "small")[3] == "Theo trạng thái lần cuối"
+    assert overview(app, "small")[3] == "Có trạng thái từ cache"
+    state["database"] = "connected"
+    state["mqtt"]["subscribed"] = True
+    app.button(key="refresh_live").click().run()
+    assert any("Broker đã chấp nhận hai subscription" in node.value for node in app.caption)
+    assert not any("Cơ sở dữ liệu" in node.value for node in app.warning)
     assert not app.exception
 
 
@@ -509,7 +631,7 @@ def test_confirmed_database_outage_avoids_station_batch_and_recovers(dashboard):
     assert {url.path for url in requests} == {"/stations", "/health/db", "/health/mqtt"}
     assert list(app.dataframe[0].value["Kết nối"]) == ["Lần cuối: Online", "Lần cuối: Offline"]
     assert any("Cơ sở dữ liệu" in node.value for node in app.warning)
-    assert any("MQTT · Đã kết nối broker · Kiểm tra lúc" in node.value for node in app.caption)
+    assert any("MQTT · Đã kết nối broker" in node.value and "Kiểm tra lúc" in node.value for node in app.caption)
     assert len(app.get("plotly_chart")) == 1
 
     state["database"] = "connected"
@@ -523,11 +645,11 @@ def test_confirmed_database_outage_avoids_station_batch_and_recovers(dashboard):
 
 def test_mqtt_health_failure_is_independent_and_recovers_on_list_poll(dashboard):
     app, state, requests = dashboard
-    state["mqtt"] = {"connected": True}
+    state["mqtt"] = {"connected": True, "subscribed": True}
     app.run()
     state["http_errors"]["mqtt"] = 503
     app.button(key="refresh_live").click().run()
-    assert any("MQTT · Đã kết nối broker · Kết quả lần kiểm tra gần nhất" in node.value for node in app.caption)
+    assert any("MQTT · Đã kết nối broker" in node.value and "Kết quả lần kiểm tra gần nhất" in node.value for node in app.caption)
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
     assert overview(app, "strong")[0] == "12.00 cm"
     assert not any("Cơ sở dữ liệu" in node.value for node in app.warning)
@@ -537,7 +659,7 @@ def test_mqtt_health_failure_is_independent_and_recovers_on_list_poll(dashboard)
     app.run()
     assert all(url.path != "/health/mqtt" for url in requests)
     del state["http_errors"]["mqtt"]
-    state["mqtt"]["connected"] = False
+    state["mqtt"] = {"connected": False, "subscribed": False}
     state["clock"] += 25
     app.run()
     assert any("MQTT · Chưa kết nối broker · Kiểm tra lúc" in node.value for node in app.caption)
@@ -564,7 +686,115 @@ def test_interrupted_station_list_preserves_other_endpoint_responses(dashboard):
     assert any(url.path == "/health/mqtt" for url in requests)
     assert any("Xác nhận qua API trạng thái" in node.value for node in app.caption)
     assert overview(app, "strong")[0] == "12.00 cm"
-    assert overview(app, "small")[3] == "Theo trạng thái lần cuối"
+    assert overview(app, "small")[3] == "Có trạng thái từ cache"
+    assert not app.exception
+
+
+@pytest.mark.parametrize("table", ["water_alert_rules", "telemetry"])
+def test_schema_incomplete_with_successful_station_list_preserves_available_data(dashboard, table):
+    app, state, requests = dashboard
+    state["database"] = "schema_incomplete"
+    state["missing_tables"] = [table]
+    if table == "telemetry":
+        state["http_errors"]["latest"] = 500
+    app.run()
+
+    assert app.session_state["database_health"]["missing_tables"] == [table]
+    assert any("Đã kết nối PostgreSQL, thiếu bảng ứng dụng" in node.value for node in app.warning)
+    assert any(table in node.value for node in app.caption)
+    assert any("uv run --directory backend python -m app.db.init_db" in node.value for node in app.caption)
+    assert not any("tạm thời chưa khả dụng" in node.value for node in app.warning)
+    assert overview(app, "strong")[3] == "1 / 2"
+    assert overview(app, "strong")[0] == ("—" if table == "telemetry" else "12.00 cm")
+    assert any(url.path.endswith("/alerts") for url in requests)
+    assert not app.exception
+
+
+def test_database_health_failed_check_shows_unchecked_then_cache_then_recovery(dashboard):
+    app, state, requests = dashboard
+    state["http_errors"]["database"] = 500
+    app.run()
+    assert any("PostgreSQL · Chưa kiểm tra được" in node.value for node in app.caption)
+    assert overview(app, "strong")[0] == "12.00 cm"
+
+    del state["http_errors"]["database"]
+    state["clock"] += 5
+    requests.clear()
+    app.button(key="refresh_live").click().run()
+    assert sum(url.path == "/health/db" for url in requests) == 1
+    assert any("đủ bảng yêu cầu · Kiểm tra lúc 07/12/2026 13:10:05" in node.value for node in app.caption)
+
+    state["http_errors"]["database"] = 500
+    state["clock"] += 5
+    app.button(key="refresh_live").click().run()
+    assert any("Cache từ lần kiểm tra lúc 07/12/2026 13:10:05" in node.value and
+               "Lần thử gần nhất 07/12/2026 13:10:10" in node.value for node in app.caption)
+    assert overview(app, "strong")[0] == "12.00 cm"
+    assert not app.exception
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_status_updates_all_connectivity_surfaces_in_one_live_render(dashboard, online):
+    app, state, requests = dashboard
+    state["stations"][0]["online"] = not online
+    app.run()
+    state["status_online"]["station-1"] = online
+    state["clock"] += 5
+    requests.clear()
+    app.run()
+    assert overview(app, "strong")[3] == ("1 / 2" if online else "0 / 2")
+    row = app.dataframe[0].value.iloc[0]
+    assert row["Kết nối"] == ("🟢 Online" if online else "🟠 Offline")
+    assert "Xác nhận qua API trạng thái" in row["Nguồn kết nối (UTC+7)"]
+    assert any(("Trạm đang kết nối" if online else "Trạm offline") in node.value for node in app.markdown)
+    app.selectbox(key="station_filter").select("Online").run()
+    assert any(f"Hiển thị {int(online)} / 2" in node.value for node in app.caption)
+    assert [url.path for url in requests] == [
+        "/stations/station-1/status", "/stations/station-1/latest", "/stations/station-2/latest",
+    ]
+
+
+def test_failed_status_uses_cached_summary_until_newer_station_list(dashboard):
+    app, state, _ = dashboard
+    state["status_online"]["station-1"] = False
+    app.run()
+    state["http_errors"]["status"] = 500
+    state["clock"] += 5
+    app.run()
+    assert overview(app, "strong")[3] == "0 / 2"
+    row = app.dataframe[0].value.iloc[0]
+    assert row["Kết nối"] == "Lần cuối: Offline"
+    assert "Cache từ API trạng thái" in row["Nguồn kết nối (UTC+7)"]
+    assert any("Trạng thái lần cuối · Offline" in node.value for node in app.markdown)
+
+    state["clock"] += 25
+    app.run()
+    assert overview(app, "strong")[3] == "1 / 2"
+    assert "station-1" not in app.session_state["status_summaries"]
+    assert "Theo danh sách trạm tải gần nhất" in app.dataframe[0].value.iloc[0]["Nguồn kết nối (UTC+7)"]
+    assert any("Theo danh sách trạm · Online" in node.value for node in app.markdown)
+
+
+def test_alert_cadence_and_partial_batch_failure_keep_successful_data(dashboard):
+    app, state, requests = dashboard
+    alert = LATEST | {"level": "warning", "device_id": "station-1"}
+    state["alerts"] = [alert]
+    app.run()
+    state["transport_errors"].update(("/stations/station-1/latest", "/stations/station-1/alerts"))
+    state["latest_by_device"]["station-2"] = LATEST | {"water_level": 99}
+    state["clock"] += 5
+    requests.clear()
+    app.run()
+    assert not any(url.path.endswith("/alerts") or url.path.startswith("/health/") for url in requests)
+    assert list(app.dataframe[0].value["Mực nước (cm)"]) == [12, 99]
+    assert app.dataframe[0].value.iloc[0]["Cập nhật telemetry"].endswith("Cache")
+    assert list(app.dataframe[1].value["Mã trạm"]) == ["station-1"]
+
+    state["alerts"] = [alert | {"device_id": "station-2"}]
+    state["clock"] += 25
+    app.run()
+    assert set(app.dataframe[1].value["Mã trạm"]) == {"station-1", "station-2"}
+    assert any("cảnh báo từ lần tải gần nhất" in node.value for node in app.caption)
     assert not app.exception
 
 

@@ -31,6 +31,12 @@ def api(monkeypatch):
     ("get_stations", {"items": [STATION | {"device_id": "\ud800"}]}),
     ("get_stations", {"items": [STATION | {"online": 1}]}),
     ("get_stations", {"items": [STATION | {"last_heartbeat_at": "2026-12-07T06:00:00"}]}),
+    ("get_mqtt_health", {"connected": True}),
+    ("get_mqtt_health", {"connected": True, "subscribed": 1}),
+    ("get_mqtt_health", {"connected": False, "subscribed": True}),
+    ("get_database_health", {"database": "unknown"}),
+    ("get_database_health", {"database": "schema_incomplete", "missing_tables": "telemetry", "detail": "init_db"}),
+    ("get_database_health", {"database": "schema_incomplete", "missing_tables": ["telemetry"]}),
     ("get_status", STATION | {"rssi": None, "sensors": []}),
     ("get_status", STATION | {"rssi": None, "sensors": {"water_level": "HEALTHY"}}),
     ("get_status", STATION | {"rssi": None, "sensors": {"water_level": [], "rain": None}}),
@@ -55,7 +61,7 @@ def api(monkeypatch):
 ])
 def test_malformed_api_response_returns_api_error(api, monkeypatch, function, payload):
     monkeypatch.setattr(api, "urlopen", lambda *args, **kwargs: BytesIO(json.dumps(payload).encode()))
-    args = () if function == "get_stations" else ("station-1",)
+    args = () if function in {"get_stations", "get_mqtt_health", "get_database_health"} else ("station-1",)
     if function == "get_history":
         args += (NOW - timedelta(hours=1), NOW)
 

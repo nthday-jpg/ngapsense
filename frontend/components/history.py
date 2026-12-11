@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,24 @@ PRESETS = {
     "24 giờ gần nhất": MAX_RANGE,
 }
 CUSTOM = "Tùy chỉnh"
+
+
+@dataclass(frozen=True)
+class RainBucket:
+    start: datetime
+    end: datetime
+    covered: timedelta
+    recorded_mm: float | None
+
+    @property
+    def coverage(self) -> float:
+        return self.covered / (self.end - self.start)
+
+    @property
+    def status(self) -> str:
+        if not self.covered:
+            return "Thiếu dữ liệu"
+        return "Đầy đủ" if self.covered == self.end - self.start else "Một phần"
 
 
 def custom_bounds(zone: ZoneInfo) -> tuple[datetime, datetime]:
@@ -42,8 +61,6 @@ def readings_frame(readings: list[dict], zone: ZoneInfo) -> pd.DataFrame:
     frame = pd.DataFrame.from_records(readings)
     timestamps = [datetime.fromisoformat(reading["timestamp"]) for reading in readings]
     frame["timestamp"] = pd.to_datetime(timestamps, utc=True).tz_convert(zone)
-    frame = frame.sort_values("timestamp", kind="stable")
-    frame["gap_before"] = frame["timestamp"].diff().gt(TELEMETRY_CHART_GAP)
     # Plotly receives Vietnam wall-clock dates regardless of the browser timezone.
     frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
     return frame
@@ -57,8 +74,10 @@ def reading_trace(
     label: str,
     color: str,
 ) -> go.Scatter:
+    frame = frame.sort_values("timestamp", kind="stable")
+    gaps = frame["timestamp"].diff().gt(TELEMETRY_CHART_GAP)
     dates, values = [], []
-    for date, value, gap_before in zip(frame["timestamp"], frame[field], frame["gap_before"], strict=True):
+    for date, value, gap_before in zip(frame["timestamp"], frame[field], gaps, strict=True):
         if gap_before:
             # A null separator breaks the line without introducing a timestamp or a reading.
             dates.append(None)
@@ -81,7 +100,7 @@ def reading_trace(
 
 def rain_intervals(
     frame: pd.DataFrame, bounds: tuple[datetime, datetime],
-) -> tuple[int, list[tuple[datetime, datetime, float]]]:
+) -> tuple[int, list[RainBucket]]:
     start, end = (bound.replace(tzinfo=None) for bound in bounds)
     duration = end - start
     minutes = 1 if duration <= timedelta(hours=1) else 5 if duration <= timedelta(hours=6) else 15
@@ -90,35 +109,85 @@ def rain_intervals(
     # Only compare adjacent valid readings within the same uninterrupted run.
     # The first counter value includes rain from before the selected window.
     increments = pd.to_numeric(frame["rain_mm"]).diff()
-    elapsed = frame["timestamp"].diff()
+    dates = frame["timestamp"]
+    previous = dates.shift()
+    elapsed = dates - previous
     uptime = pd.to_numeric(frame["uptime_ms"])
     rebooted = uptime.lt(uptime.shift())
-    valid = increments.ge(0) & elapsed.gt(timedelta(0)) & ~frame["gap_before"] & ~rebooted
-    totals = {}
-    for date, increment in zip(frame.loc[valid, "timestamp"], increments[valid], strict=True):
+    valid = (
+        increments.ge(0) & elapsed.gt(timedelta(0)) & elapsed.le(TELEMETRY_CHART_GAP)
+        & ~rebooted & previous.ge(start) & dates.le(end)
+    )
+    totals: dict[int, float] = {}
+    covered: dict[int, timedelta] = {}
+    covered_until = start
+    pairs = sorted(zip(previous[valid], dates[valid], increments[valid], strict=True))
+    for left, right, increment in pairs:
         # Buckets are right-closed: the reading at the boundary measures the preceding interval.
-        bucket, remainder = divmod(date - start, step)
+        last_bucket, remainder = divmod(right - start, step)
         if not remainder:
-            bucket -= 1
-        totals[bucket] = totals.get(bucket, 0.0) + increment
+            last_bucket -= 1
+        totals[last_bucket] = totals.get(last_bucket, 0.0) + increment
+        # Merge overlap for coverage, then credit each bucket with its actual intersection.
+        left = max(left, covered_until)
+        while left < right:
+            bucket = (left - start) // step
+            edge = min(right, start + (bucket + 1) * step)
+            covered[bucket] = covered.get(bucket, timedelta(0)) + (edge - left)
+            left = edge
+        covered_until = max(covered_until, right)
 
     intervals = []
-    for bucket, total in totals.items():
-        left = start + bucket * step
-        intervals.append((left, min(left + step, end), total))
+    left = start
+    while left < end:
+        bucket = len(intervals)
+        right = min(left + step, end)
+        observed = covered.get(bucket, timedelta(0))
+        intervals.append(RainBucket(left, right, observed, totals.get(bucket, 0.0) if observed else None))
+        left = right
     return minutes, intervals
 
 
-def rain_trace(intervals: list[tuple[datetime, datetime, float]]) -> go.Bar:
-    return go.Bar(
-        x=[left + (right - left) / 2 for left, right, _ in intervals],
-        y=[total for _, _, total in intervals],
-        width=[(right - left) / timedelta(milliseconds=1) * 0.9 for left, right, _ in intervals],
-        customdata=[[f"{left:%d/%m %H:%M:%S}", f"{right:%d/%m %H:%M:%S}"] for left, right, _ in intervals],
+def rain_trace(intervals: list[RainBucket]) -> tuple[go.Bar, go.Scatter]:
+    midpoints = [bucket.start + (bucket.end - bucket.start) / 2 for bucket in intervals]
+    labels = []
+    for bucket in intervals:
+        if bucket.recorded_mm is None:
+            amount = "Lượng mưa ghi nhận: Không có dữ liệu"
+        elif bucket.recorded_mm == 0 and bucket.coverage < 1:
+            amount = "0.00 mm ghi nhận trong phần thời gian được quan sát (theo mốc số đo cuối)"
+        else:
+            amount = f"Lượng mưa ghi nhận: {bucket.recorded_mm:.2f} mm"
+        labels.append(
+            f"{bucket.start:%d/%m %H:%M:%S} – {bucket.end:%d/%m %H:%M:%S} (UTC+7)"
+            f"<br>{amount}<br>Độ bao phủ: {bucket.coverage:.2%} · {bucket.status}"
+        )
+    bars = go.Bar(
+        x=midpoints,
+        y=[bucket.recorded_mm for bucket in intervals],
+        width=[(bucket.end - bucket.start) / timedelta(milliseconds=1) * 0.9 for bucket in intervals],
+        customdata=labels,
         name="Lượng mưa (mm)",
         marker_color="#2676a5",
-        hovertemplate="%{customdata[0]} – %{customdata[1]} (UTC+7)<br>Lượng mưa ghi nhận: %{y:.2f} mm<extra></extra>",
+        marker_pattern_shape=["/" if 0 < bucket.coverage < 1 else "" for bucket in intervals],
+        hovertemplate="%{customdata}<extra></extra>",
     )
+    baseline = [(i, bucket) for i, bucket in enumerate(intervals) if not bucket.recorded_mm]
+    markers = go.Scatter(
+        x=[midpoints[i] for i, _ in baseline], y=[0] * len(baseline),
+        customdata=[labels[i] for i, _ in baseline],
+        mode="markers", name="Mưa tại đường cơ sở", cliponaxis=False,
+        marker={
+            "symbol": [
+                "x" if bucket.recorded_mm is None else "circle" if bucket.coverage == 1 else "circle-open"
+                for _, bucket in baseline
+            ],
+            "color": ["#78828c" if bucket.recorded_mm is None else "#2676a5" for _, bucket in baseline],
+            "size": 8,
+        },
+        hovertemplate="%{customdata}<extra></extra>",
+    )
+    return bars, markers
 
 
 def render_chart(figure: go.Figure, bounds: tuple[datetime, datetime], *, height: int) -> None:
@@ -193,42 +262,55 @@ def render_history(station_ids: list[str], zone: ZoneInfo) -> None:
         st.caption(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S}")
         if not data["items"]:
             st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")
+            if end > start:
+                st.caption("Độ bao phủ mưa toàn khoảng: 0.00% · Thiếu dữ liệu")
             return
 
         frame = readings_frame(data["items"], zone)
         has_water = bool(frame["water_level"].notna().any())
         minutes, intervals = rain_intervals(frame, bounds)
+        covered = sum((bucket.covered for bucket in intervals), timedelta(0))
         if not has_water:
             st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
         if not frame["rain_mm"].notna().any():
             st.info("Chưa có số đo mưa trong khoảng thời gian này.")
-        elif not intervals:
+        elif not covered:
             st.info("Chưa đủ số đo liên tiếp để tính lượng mưa trong khoảng thời gian này.")
 
         panels = []
         if has_water:
-            panels.append(("Mực nước", "cm", reading_trace(frame, "water_level", "cm", label="Mực nước", color="#303842")))
-        if intervals:
+            water = reading_trace(frame, "water_level", "cm", label="Mực nước", color="#303842")
+            panels.append(("Mực nước", "cm", (water,)))
+        if covered:
             panels.append((f"Lượng mưa theo khoảng {minutes} phút", "mm", rain_trace(intervals)))
-        if not panels:
-            return
-
-        if intervals:
-            total = sum(value for _, _, value in intervals)
+            total = sum(bucket.recorded_mm for bucket in intervals if bucket.recorded_mm is not None)
             st.markdown(f"**Tổng mưa ghi nhận trong khoảng đang xem: {total:.2f} mm**")
             st.caption(
-                "Chỉ tính chênh lệch giữa các số đo liên tiếp hợp lệ. "
-                "Khoảng mất dữ liệu hoặc qua lần khởi động lại không được tính vào tổng."
+                "Mỗi mức tăng được gán theo giờ ghi nhận số đo cuối. "
+                "Số đo đúng ranh giới được gán vào khoảng trước. "
+                "Quy ước này không xác định thời điểm mưa thực tế. "
+                "Cột gạch chéo hoặc vòng tròn rỗng: quan sát một phần. "
+                "Chấm tròn đặc: ghi nhận 0 mm với độ bao phủ đầy đủ. Dấu ×: thiếu dữ liệu."
             )
+        if end > start:
+            coverage = f"Độ bao phủ mưa toàn khoảng: {covered / (end - start):.2%}."
+            if not covered:
+                coverage += " Thiếu dữ liệu để tính tổng."
+            elif covered < end - start:
+                coverage += " Tổng ghi nhận chỉ phản ánh các khoảng đã quan sát."
+            st.caption(coverage)
+        if not panels:
+            return
 
         figure = make_subplots(
             rows=len(panels), cols=1, shared_xaxes=True,
             subplot_titles=[title for title, _, _ in panels], vertical_spacing=0.14,
         )
-        for row, (_, unit, trace) in enumerate(panels, start=1):
-            figure.add_trace(trace, row=row, col=1)
+        for row, (_, unit, traces) in enumerate(panels, start=1):
+            for trace in traces:
+                figure.add_trace(trace, row=row, col=1)
             figure.update_yaxes(title_text=unit, row=row, col=1)
-            if trace.type == "bar":
+            if unit == "mm":
                 # Bar heights stay proportional to rainfall even as the upper limit adapts.
                 figure.update_yaxes(autorangeoptions={"minallowed": 0}, row=row, col=1)
         render_chart(figure, bounds, height=500 if len(panels) == 2 else 275)

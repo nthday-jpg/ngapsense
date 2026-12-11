@@ -26,7 +26,7 @@ def on_message(_client, _userdata, message):
 
 
 def main():
-    load_dotenv(Path(__file__).with_name(".env"))
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     root = os.getenv("MQTT_TOPIC_ROOT", "ngapsense")
     device_id = os.getenv("MQTT_DEVICE_ID", "esp32-01-7f3a9c")
     if not root or not device_id or any(char in f"{root}/{device_id}" for char in "+#\0") or "/" in device_id:

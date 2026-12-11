@@ -152,6 +152,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
     with TestClient(app) as api:
         assert api.get("/health").status_code == 200
+        assert api.get("/stations").json()["items"][0]["device_id"] == "existing"
         unavailable = api.get("/health/db")
         assert unavailable.status_code == 503
         assert unavailable.json()["missing_tables"] == ["water_alert_rules"]
@@ -166,6 +167,22 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
         assert api.get("/stations/existing/latest").json()["reading"]["water_level"] == 11
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert api.get("/stations/after-upgrade/latest").json()["reading"]["water_level"] == 12
+
+
+def test_missing_telemetry_does_not_prevent_station_list_or_status(empty_postgres_engine):
+    engine = empty_postgres_engine
+    Base.metadata.create_all(engine, tables=[table for table in Base.metadata.sorted_tables if table is not Telemetry.__table__])
+    with Session(engine) as db, db.begin():
+        db.add(Station(device_id="existing"))
+
+    with TestClient(app) as api:
+        health = api.get("/health/db")
+        assert health.status_code == 503
+        assert health.json()["database"] == "schema_incomplete"
+        assert health.json()["missing_tables"] == ["telemetry"]
+        assert api.get("/stations").status_code == 200
+        assert api.get("/stations/existing/status").status_code == 200
+        assert api.get("/stations/existing/latest").status_code == 500
 
 
 def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine):

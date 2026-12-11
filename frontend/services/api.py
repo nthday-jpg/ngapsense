@@ -115,16 +115,29 @@ def get_stations() -> list[dict]:
 
 def get_mqtt_health() -> dict:
     data = get_json("/health/mqtt", accepted_error=503)
-    if type(data.get("connected")) is not bool:
+    if (
+        type(data.get("connected")) is not bool
+        or type(data.get("subscribed")) is not bool
+        or (data["subscribed"] and not data["connected"])
+    ):
         raise ApiError("response")
     return data
 
 
-def get_database_health() -> str:
-    database = get_json("/health/db", accepted_error=503).get("database")
+def get_database_health() -> dict:
+    data = get_json("/health/db", accepted_error=503)
+    database = data.get("database")
     if database not in ("connected", "unavailable", "schema_incomplete"):
         raise ApiError("response")
-    return database
+    if database == "schema_incomplete":
+        missing = data.get("missing_tables")
+        if (
+            not isinstance(missing, list) or not missing
+            or not all(isinstance(table, str) and table.strip() for table in missing)
+            or not isinstance(data.get("detail"), str) or not data["detail"].strip()
+        ):
+            raise ApiError("response")
+    return data
 
 
 def get_status(device_id: str) -> dict:

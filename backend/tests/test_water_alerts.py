@@ -5,15 +5,16 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import DateTime, create_engine, event
+from sqlalchemy import DateTime, create_engine, event, select
 from sqlalchemy.dialects.sqlite import DATETIME
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app import main, mqtt
 from app.core.config import get_smtp_config
 from app.db import session
-from app.models.tables import Base
+from app.models.tables import Alert, Base
 from app.services import email_alerts
 
 PATH = "/stations/device-1/water-alert"
@@ -53,12 +54,19 @@ def live_api(monkeypatch):
 
 @pytest.mark.parametrize("security", ["starttls", "ssl"])
 def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, security):
-    _, publish = live_api
+    engine, publish = live_api
     monkeypatch.setenv("SMTP_SECURITY", security)
     mailer = MagicMock()
     smtp = mailer.return_value.__enter__.return_value
     sent = Event()
-    smtp.send_message.side_effect = lambda _message: sent.set()
+    committed = []
+
+    def observe_committed(_message):
+        with Session(engine) as db:
+            committed.append(list(db.scalars(select(Alert.water_level).order_by(Alert.id))))
+        sent.set()
+
+    smtp.send_message.side_effect = observe_committed
     monkeypatch.setattr(email_alerts.smtplib, "SMTP" if security == "starttls" else "SMTP_SSL", mailer)
 
     with TestClient(main.app) as api:
@@ -92,6 +100,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, secur
         publish(40)
         assert sent.wait(3)
         assert smtp.send_message.call_count == 2
+        assert committed == [[35], [35, 40]]
         alerts = api.get("/stations/device-1/alerts").json()["items"]
         assert [(item["level"], item["water_level"]) for item in alerts] == [("warning", 40), ("warning", 35)]
         assert api.put(PATH, json={"threshold_cm": None}).json()["threshold_cm"] is None
@@ -139,6 +148,17 @@ def test_crossings_are_stored_without_smtp_and_threshold_changes_reset_latch(liv
         publish(41)
         assert [item["water_level"] for item in api.get("/stations/device-1/alerts").json()["items"]] == [40, 40]
     worker.assert_not_called()
+
+
+def test_water_oscillating_around_threshold_creates_one_event_per_crossing(live_api):
+    _, publish = live_api
+    with TestClient(main.app) as api:
+        publish(29.99)
+        api.put(PATH, json={"threshold_cm": 30})
+        for level in (30.01, 30.02, 30.0, 30.01, 29.99, 30.02, 30.03):
+            publish(level)
+        alerts = api.get("/stations/device-1/alerts").json()["items"]
+        assert [item["water_level"] for item in alerts] == [30.02, 30.01, 30.01]
 
 
 def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog):
