@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from threading import Event
 from uuid import uuid4
@@ -10,6 +11,7 @@ from sqlalchemy import Engine
 
 from app.core.config import MqttConfig
 from app.services.ingestion import ingest_message
+from app.services.water_alerts import WaterThresholdCrossing
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +19,13 @@ logger = logging.getLogger(__name__)
 class MqttIngestion:
     """Receive telemetry and track broker connection and subscription separately."""
 
-    def __init__(self, config: MqttConfig, engine: Engine) -> None:
+    def __init__(
+        self, config: MqttConfig, engine: Engine,
+        on_water_alert: Callable[[WaterThresholdCrossing], None] | None = None,
+    ) -> None:
         self.config: MqttConfig = config
         self.engine: Engine = engine
+        self.on_water_alert = on_water_alert
         self._connected: Event = Event()
         self._subscribed: Event = Event()
         self._pending_message_id: int | None = None
@@ -86,6 +92,11 @@ class MqttIngestion:
         if reason_code != 0:
             logger.warning("MQTT broker refused the connection (%s)", reason_code)
             return
+        topics = [
+            (f"{self.config.topic_root}/+/{kind}", qos)
+            for kind, qos in (("telemetry", 0), ("status", 1))
+        ]
+        result, _ = client.subscribe(topics)
         self._connected.set()
         logger.info("Connected to MQTT broker")
         result: mqtt.MQTTErrorCode
@@ -151,7 +162,7 @@ class MqttIngestion:
     def _on_message(self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         received_at: datetime = datetime.now(UTC)
         try:
-            ingest_message(
+            alert = ingest_message(
                 self.engine,
                 self.config,
                 message.topic,
@@ -162,3 +173,5 @@ class MqttIngestion:
         except Exception as error:
             # A callback failure must not terminate Paho's network thread. Avoid logging payloads or driver text.
             logger.error("Unexpected MQTT ingestion failure (%s)", type(error).__name__)
+        if alert is not None and self.on_water_alert is not None:
+            self.on_water_alert(alert)

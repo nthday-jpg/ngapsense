@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Self
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 
@@ -85,3 +85,13 @@ class AlertEvent(BaseModel):
 
 class AlertList(BaseModel):
     items: list[AlertEvent]
+
+
+class WaterAlertSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    threshold_cm: Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)] | None
+
+
+class WaterAlertConfiguration(WaterAlertSettings):
+    email_configured: bool

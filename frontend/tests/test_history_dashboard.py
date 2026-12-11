@@ -61,8 +61,9 @@ def dashboard(monkeypatch):
         "latest": LATEST,
         "sensors": {"water_level": None, "rain": None},
         "status_timestamp": None,
-        "mqtt": {"enabled": False, "connected": False},
+        "mqtt": {"connected": False},
         "alerts": [],
+        "water_alerts": {},
         "http_errors": {},
         "transport_errors": set(),
         "interrupted": set(),
@@ -83,7 +84,7 @@ def dashboard(monkeypatch):
             if "mqtt" in state["http_errors"]:
                 raise HTTPError(request.full_url, state["http_errors"]["mqtt"], "", {}, BytesIO(b'{"detail":"failed"}'))
             body = BytesIO(json.dumps(state["mqtt"]).encode())
-            if state["mqtt"]["enabled"] and not state["mqtt"]["connected"]:
+            if not state["mqtt"]["connected"]:
                 raise HTTPError(request.full_url, 503, "", {}, body)
             return body
         device, endpoint = url.path.split("/")[-2:]
@@ -99,6 +100,11 @@ def dashboard(monkeypatch):
             body = {"device_id": device, "reading": state["latest_by_device"].get(device, state["latest"])}
         elif endpoint == "alerts":
             body = {"items": [alert for alert in state["alerts"] if alert["device_id"] == device]}
+        elif endpoint == "water-alert":
+            if request.get_method() == "PUT":
+                assert request.get_header("Content-type") == "application/json"
+                state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
+            body = {"threshold_cm": state["water_alerts"].get(device), "email_configured": True}
         elif endpoint == "history":
             start, end = bounds(url)
             body = {
@@ -117,6 +123,25 @@ def dashboard(monkeypatch):
 
 def history_requests(requests):
     return [url for url in requests if url.path.endswith("/history")]
+
+
+def test_water_alert_form_saves_per_station_and_can_disable(dashboard):
+    app, state, _ = dashboard
+    app.run()
+    app.checkbox[0].check()
+    next(widget for widget in app.number_input if widget.label == "Ngưỡng mực nước (cm)").set_value(42.5)
+    next(button for button in app.button if button.label == "Lưu ngưỡng").click().run()
+    assert state["water_alerts"] == {"station-1": 42.5}
+    assert any("42.5 cm" in node.value for node in app.caption)
+
+    app.selectbox(key="water_alert_station").select("station-2").run()
+    assert not app.checkbox[0].value
+    app.selectbox(key="water_alert_station").select("station-1").run()
+    assert app.checkbox[0].value
+    app.checkbox[0].uncheck()
+    next(button for button in app.button if button.label == "Lưu ngưỡng").click().run()
+    assert state["water_alerts"] == {"station-1": None}
+    assert not app.exception
 
 
 def overview(app, element):
@@ -336,6 +361,7 @@ def test_station_list_changes_update_history_options(dashboard):
     assert [url.path for url in requests] == [
         "/stations", "/health/mqtt", "/stations/station-2/status", "/stations/station-2/latest",
         "/stations/station-2/alerts", "/stations/station-2/history",
+        "/stations/station-2/water-alert",
     ]
     assert not app.exception
 
@@ -446,14 +472,10 @@ def test_sensor_health_uses_last_live_status_timestamp_if_present(dashboard, tim
     assert not app.exception
 
 
-def test_mqtt_health_distinguishes_disabled_disconnected_and_db_outage(dashboard):
+def test_mqtt_health_distinguishes_disconnected_and_db_outage(dashboard):
     app, state, requests = dashboard
     app.run()
-    assert any("MQTT · Đã tắt" in node.value for node in app.caption)
     assert sum(url.path == "/health/mqtt" for url in requests) == 1
-
-    state["mqtt"] = {"enabled": True, "connected": False}
-    app.button(key="refresh_live").click().run()
     assert any("MQTT · Chưa kết nối broker" in node.value for node in app.caption)
     assert any("Đã kết nối backend" in node.value for node in app.markdown)
     assert all("Cơ sở dữ liệu" not in node.value for node in app.warning)

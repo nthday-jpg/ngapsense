@@ -60,44 +60,46 @@ def test_empty_environment_does_not_fall_back_to_file(monkeypatch):
         config.get_database_url()
 
 
-def test_mqtt_disabled_ignores_unused_broker_settings(monkeypatch):
-    monkeypatch.setenv("MQTT_PORT", "bad")
+def test_mqtt_defaults_match_wokwi_without_env():
     assert config.get_mqtt_config() == config.MqttConfig()
 
 
-def test_mqtt_configuration_precedence_and_multiple_devices(monkeypatch):
+def test_smtp_defaults_to_gmail_and_uses_username_as_sender(monkeypatch):
+    assert config.get_smtp_config() is None
+    monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
+    monkeypatch.setenv("SMTP_TO", "recipient@example.com")
+    settings = config.get_smtp_config()
+    assert (settings.host, settings.port, settings.security) == ("smtp.gmail.com", 587, "starttls")
+    assert settings.sender == settings.username == "sender@gmail.com"
+    assert settings.recipient == "recipient@example.com"
+    assert "test-secret" not in repr(settings)
+
+
+def test_mqtt_configuration_precedence(monkeypatch):
     config.ENV_FILE.write_text(
-        "MQTT_ENABLED=true\nMQTT_HOST=file-broker\nMQTT_PORT=8883\nMQTT_TLS=true\n"
-        "MQTT_USERNAME=user\nMQTT_PASSWORD=private-password\nMQTT_TOPIC_ROOT=lab/ngapsense\n"
-        "MQTT_ALLOWED_DEVICE_IDS=esp32-01, esp32-02, esp32-01\n",
+        "MQTT_HOST=file-broker\nMQTT_PORT=8883\nMQTT_TLS=true\n"
+        "MQTT_USERNAME=user\nMQTT_PASSWORD=private-password\nMQTT_TOPIC_ROOT=lab/ngapsense\n",
         encoding="utf-8",
     )
-    monkeypatch.delenv("MQTT_ENABLED")
     monkeypatch.setenv("MQTT_HOST", "env-broker")
     settings = config.get_mqtt_config()
-    assert settings.enabled and settings.tls
+    assert settings.tls
     assert (settings.host, settings.port, settings.topic_root) == ("env-broker", 8883, "lab/ngapsense")
-    assert settings.allowed_device_ids == {"esp32-01", "esp32-02"}
     assert (settings.username, settings.password) == ("user", "private-password")
     assert "private-password" not in repr(settings)
 
 
 @pytest.mark.parametrize(("name", "value", "field"), [
-    ("MQTT_ENABLED", "maybe", "MQTT_ENABLED"),
     ("MQTT_HOST", "", "MQTT_HOST"),
     ("MQTT_HOST", "mqtt://private-password@broker:1883", "MQTT_HOST"),
     ("MQTT_PORT", "65536", "MQTT_PORT"),
     ("MQTT_TLS", "maybe", "MQTT_TLS"),
     ("MQTT_TOPIC_ROOT", "ngapsense/#", "MQTT_TOPIC_ROOT"),
-    ("MQTT_ALLOWED_DEVICE_IDS", "", "MQTT_ALLOWED_DEVICE_IDS"),
-    ("MQTT_ALLOWED_DEVICE_IDS", "esp32-01,+", "MQTT_ALLOWED_DEVICE_IDS"),
-    ("MQTT_ALLOWED_DEVICE_IDS", "esp32-01,", "MQTT_ALLOWED_DEVICE_IDS"),
     ("MQTT_PASSWORD", "private-password", "MQTT_USERNAME"),
 ])
 def test_mqtt_invalid_configuration_has_safe_errors(monkeypatch, name, value, field):
-    monkeypatch.setenv("MQTT_ENABLED", "true")
     monkeypatch.setenv("MQTT_HOST", "broker")
-    monkeypatch.setenv("MQTT_ALLOWED_DEVICE_IDS", "esp32-01")
     monkeypatch.setenv(name, value)
     with pytest.raises(RuntimeError, match=field) as error:
         config.get_mqtt_config()

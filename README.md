@@ -19,8 +19,8 @@ flowchart LR
 | Component | Current status |
 | --- | --- |
 | ESP32 and MQTT | An HC-SR04 measures water level and a pushbutton simulates a tipping-bucket rain gauge. Firmware publishes measurements and device health. The paho-mqtt listener prints messages. |
-| Backend and storage | FastAPI subscribes to allowed ESP32 devices, validates incoming messages, and stores unified telemetry and station status in PostgreSQL. The station read APIs serve the same measurement fields to Streamlit for latest and history. Demo data supports frontend development. |
-| Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The standalone scikit-learn prototype in `AI/` awaits integration. |
+| Backend and storage | FastAPI discovers stations from incoming MQTT messages and stores validated telemetry and status in PostgreSQL. The station read APIs serve the same measurement fields to Streamlit for latest and history. Demo data supports frontend development. |
+| Dashboard and analytics | Streamlit displays the latest measurements, station connectivity, sensor health, recent alerts, and historical charts over REST. The dashboard also configures per-station water thresholds for SMTP alerts. The standalone scikit-learn prototype in `AI/` awaits integration. |
 
 ## MQTT contract
 
@@ -40,6 +40,8 @@ Topics below are relative to `ngapsense/{device_id}/`.
 The combined telemetry has `device_id`, `water_level`, `rain_mm`, `rain_rate`, `rssi`, and
 `uptime_ms`. It carries no wall-clock timestamp. The standalone listener subscribes to
 `telemetry` and `status` for one configured device.
+`uptime_ms`. It carries no wall-clock timestamp. Water-level warnings are evaluated by FastAPI
+from incoming `telemetry`; they are not sent over MQTT or routed back to the ESP32.
 
 Firmware version `0.2.0` identifies the unified telemetry and sensor-health contract.
 The online announcement is `{"online":true,"fw":"0.2.0"}`. The Last Will is `{"online":false}`.
@@ -122,9 +124,15 @@ Python logging configuration. Failures are logged at WARNING.
 Shutdown disconnects MQTT and joins its network thread before disposing the database engine.
 Run **one FastAPI worker and one ingestion instance**
 per allowlist and database. Additional instances with overlapping subscriptions can store the same
+unavailable. On every successful connection, Paho subscribes to `{root}/+/telemetry` and
+`{root}/+/status`, where `+` matches one device ID. Shutdown disconnects MQTT and joins its network
+thread before disposing the database engine. Run **one FastAPI worker and one ingestion instance**
+per topic root and database. Additional instances with overlapping subscriptions can store the same
 live publish multiple times.
 
-- FastAPI checks the topic and allowlist before validating a UTF-8 JSON object of up to 4 KiB.
+- FastAPI checks the topic and device ID before validating a UTF-8 JSON object of up to 4 KiB.
+  Each station needs a distinct ID of 1–128 ASCII letters, digits, `_`, `-`, or `.` (not `.` or `..`).
+  A new ID is added automatically on its first accepted `status` or `telemetry`; no registration command is needed.
   Duplicate JSON keys cause rejection at any nesting depth, including in extra metadata.
   Unknown fields are ignored in telemetry, status and `sensors`. Known fields still follow
   the validation rules below.
@@ -172,12 +180,14 @@ Local development endpoints are available without authentication. Inspect their 
 | --- | --- |
 | `GET /health` | **200** with `{"status":"ok"}`, independent of PostgreSQL and MQTT. |
 | `GET /health/db` | **200** with `{"database":"connected"}`, or **503** with `{"database":"unavailable"}`. |
-| `GET /health/mqtt` | **200** with `{"enabled":true,"connected":true}` when connected or `{"enabled":false,"connected":false}` when disabled. **503** with `{"enabled":true,"connected":false}` when enabled and disconnected. This reflects the broker connection only. |
+| `GET /health/mqtt` | **200** with `{"connected":true}` when connected; **503** with `{"connected":false}` otherwise. This reflects the broker connection only. |
 | `GET /stations` | `{"items":[...]}` containing `device_id`, `online`, and nullable `last_heartbeat_at` per station. |
 | `GET /stations/{device_id}/latest` | `device_id` and `reading`, the complete latest telemetry record by timestamp and ID descending. A known station returns **200** even when offline. `reading` is `null` until the station has a record. |
 | `GET /stations/{device_id}/status` | The list entry fields plus `fw`, `rssi`, `uptime_ms`, `sensors` with nullable `water_level` and `rain` states, and `timestamp` for the last live status receipt. Unknown metadata is `null`. |
 | `GET /stations/{device_id}/history` | `device_id` and `items`, one list of telemetry records in ascending timestamp and ID order. An empty range returns `items: []`. |
 | `GET /stations/{device_id}/alerts` | `{"items":[...]}` containing up to the **100** most recent alerts in descending timestamp and ID order. Each item has `device_id`, `level`, `water_level` in cm, and `timestamp`. |
+| `GET /stations/{device_id}/water-alert` | Returns `threshold_cm` (`null` if disabled) and `email_configured` (SMTP settings are present, not a delivery check). |
+| `PUT /stations/{device_id}/water-alert` | Saves `{"threshold_cm":30}` (cm) or `{"threshold_cm":null}` to disable the rule. Returns the same fields as GET. |
 
 Both endpoints use the same reading object. It contains the stored UTC timestamp, all three
 nullable measurements, and nullable `rssi` and `uptime_ms`. They return the recorded nulls
@@ -291,24 +301,23 @@ of database health.
 
 ### Configure FastAPI MQTT
 
-Set the following values in the root `.env` or in the FastAPI process environment. Process
-values take precedence. FastAPI validates enabled MQTT configuration at startup. The debug
-listener reads its own `backend/.env` and can run independently.
+FastAPI always starts MQTT ingestion. The built-in defaults match the Wokwi firmware; no
+MQTT entries are needed in `.env` for the demo. Set a different `DEVICE_ID` in `firmware/config.h`
+for each station; there is no backend device list to edit. If you change the broker or topic root,
+match the firmware in the root `.env` or in the FastAPI process environment (which takes precedence).
 
 | Setting | Local use |
 | --- | --- |
-| `MQTT_ENABLED` | Defaults to `false`. Set `true` for live ingestion. |
-| `MQTT_HOST` | Required when enabled. Use the hostname or IP without a scheme or port, such as `broker.emqx.io` for the Wokwi demo. |
+| `MQTT_HOST` | Defaults to `broker.emqx.io`. Use the hostname or IP without a scheme or port. |
 | `MQTT_PORT` | Defaults to `1883`. Set the broker's TLS port explicitly when using TLS. |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | Optional broker credentials. A password requires a username. |
 | `MQTT_TLS` | Defaults to `false`. Set `true` to use TLS with standard certificate and hostname verification. |
 | `MQTT_TOPIC_ROOT` | Defaults to `ngapsense`. Match the firmware root. Use letters, digits, `_`, `-`, or `.` in each slash-delimited segment. |
-| `MQTT_ALLOWED_DEVICE_IDS` | Required when enabled. List one or more device IDs separated by commas, for example `esp32-01-7f3a9c,esp32-02-test`. Each ID is a single topic segment. |
 
-The allowlist restricts which topics FastAPI processes. On a public broker, another publisher
-can impersonate an allowed device by publishing to its topic. Use the unauthenticated EMQX
-public broker only for simulation. For a shared or sensitive deployment, use a private broker
-with authentication, TLS, and access control for device topics.
+On a public broker, another publisher can create a station or impersonate one by publishing under
+the same topic root. Use a project-specific `MQTT_TOPIC_ROOT` matched by `TOPIC_ROOT` in the firmware
+to avoid accidental collisions during simulation. The root is not authentication. For real deployments,
+use a private broker with authentication, TLS, and per-device topic permissions.
 
 ### Initialize a new database once
 
@@ -357,6 +366,38 @@ comes from the station REST API responses. The detail panel labels `status_at` a
 live status received by the backend. It can be newer than some of the sensor fields carried
 forward from earlier messages. When both sensors fail, the most recent telemetry record still
 has its original timestamp and values, while later heartbeats report sensor diagnostics.
+
+### Enable SMTP water-level alerts
+
+1. On an existing database, run `uv run --directory backend python -m app.db.init_db`
+   before starting the updated backend. This adds `water_alert_rules` without deleting data.
+2. For Gmail, enable 2-Step Verification and create an app password. Set these three values
+   in the root `.env` or pass them in the FastAPI process environment:
+
+   ```dotenv
+   SMTP_USERNAME=sender@gmail.com
+   SMTP_PASSWORD=your_app_password
+   SMTP_TO=recipient@example.com
+   ```
+
+   The backend defaults to `smtp.gmail.com:587` (STARTTLS) and uses `SMTP_USERNAME` as the sender.
+   For another provider, override `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY` (use `ssl` for implicit TLS),
+   and `SMTP_FROM` as needed. SMTP settings are held in backend memory, not written to PostgreSQL.
+   Keep `.env` private if you use it. Restart FastAPI after changing settings. The threshold-setting API does not have
+   authentication yet; keep the app local or behind access controls, and use a trusted MQTT broker.
+3. In Streamlit, open **Thông báo**, select a station, enable **Bật ngưỡng cảnh báo**, enter the
+   threshold in cm, and click **Lưu ngưỡng**. Only new live MQTT measurements are evaluated.
+
+The first valid measurement strictly above the threshold records a warning and queues an email.
+Later measurements above the same threshold do not repeat it until a valid reading is at or below
+the threshold. A missing water reading does not reset this state. Changing the threshold starts a
+new evaluation on the next measurement. The browser can be closed; FastAPI must stay running.
+Thresholds and warnings remain in PostgreSQL if SMTP is unconfigured or fails. SMTP uses an in-memory queue and does
+not retry failed messages; check the backend log when email is missing.
+
+For a smoke test, save a 30 cm threshold for the Wokwi station and change its HC-SR04 distance
+from 80 cm (20 cm water) to 60 cm (40 cm water) with the default 100 cm tank height.
+Verify one warning on the dashboard and one email.
 
 In **Dữ liệu lịch sử** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
 24 hours, or enter a custom start and end in Vietnam time. The dashboard requests one time
@@ -416,6 +457,8 @@ database again, start `app.db.live_demo` or resume MQTT ingestion.
 
 From the repository root, run `uv run python firmware/bundle.py`. Use
 `firmware/dist/wokwi_sketch.ino` as the sketch in an ESP32 Wokwi project, along with
+`firmware/diagram.json` and `firmware/libraries.txt`. Choose a distinct `DEVICE_ID` for each
+station before bundling. Keep the broker and topic root the same for all stations and FastAPI.
 `firmware/diagram.json` and `firmware/libraries.txt`. Choose a unique `DEVICE_ID` for your run
 on the public broker before bundling. Add that ID to the FastAPI
 allowlist and enable MQTT in the root `.env` before starting the API.
@@ -438,10 +481,21 @@ Start the simulation and watch `ngapsense/{device_id}/telemetry` and
   and verify that rain measurements resume. [Wokwi pushbutton reference](https://docs.wokwi.com/parts/wokwi-pushbutton#stickiness)
 - The listener prints messages from the broker without writing to PostgreSQL. To verify persisted
   data, check `/health/mqtt`, then query the station's `status`, `latest`, and `history` in `/docs`
-  and select the same station in Streamlit. In PostgreSQL, check the new rows in `telemetry` for
-  that device ID, including their timestamps and null measurements. Stopping the simulator lets
-  the broker send Last Will on an unexpected disconnect. A station also appears offline after
-  90 s without a live heartbeat.
+  and select the same station in Streamlit. Stopping the simulator lets the broker send Last Will
+  on an unexpected disconnect. A station also appears offline after 90 s without a live heartbeat.
+
+### Local servo control
+
+In Wokwi, click the green **Servo** button or press `S`. The servo starts at 0°;
+the first press moves it to 90°, and the next returns it to 0°. Holding the button
+does not repeat the action. The servo responds even when Wi-Fi or MQTT is unavailable:
+neither the button nor the servo sends state to the server or accepts remote commands.
+Water and rainfall telemetry are unchanged.
+
+The button connects GPIO 26 to GND (internal pull-up). The servo signal connects to
+GPIO 25. Wokwi powers the servo from the 5 V rail; for real hardware use a regulated
+5 V supply rated for the servo's current and connect its ground to ESP32 ground.
+Pins and angles are configured in `firmware/config.h`.
 
 ### Application checks
 
@@ -451,6 +505,15 @@ uv run pytest -q
 git diff --check
 ```
 
+The suite uses SQLite, fake MQTT callbacks, and isolated loopback connection checks. For a smoke
+test with real services, initialize a dedicated test PostgreSQL database, configure a unique MQTT
+topic root, and publish a live online status, full telemetry, telemetry with `water_level: null`,
+and an offline status to that device's topics. Check the stored rows, REST latest and history, rain
+values in Streamlit, and the offline status. With FastAPI still running, stop the test PostgreSQL
+instance and check `/health` (**200**) and `/health/db` (**503**). Publish during the outage, then
+start PostgreSQL and check that `/health/db` returns **200** and a new publish is stored. If you
+control the test broker, restart it and check that `/health/mqtt` returns **200** again and both
+subscriptions receive new messages.
 The default suite includes SQLite, fake MQTT callbacks, loopback connection checks and Streamlit
 AppTest. For PostgreSQL timeout, rollback and REST recovery checks, point to the directory with
 the server executables. The tests initialize and stop a disposable cluster on loopback.
@@ -484,5 +547,5 @@ publisher connection without sending MQTT DISCONNECT.
 - Firmware `0.2.0` compiled for ESP32. Wokwi and physical sensors still need an end-to-end run.
   Supabase connection settings follow its documentation and still need a live project check.
 
-Administrator login, automatic alerts and notifications, demo controls, chatbot queries, and
+Administrator login, demo controls, chatbot queries, and
 forecast integration remain planned.
