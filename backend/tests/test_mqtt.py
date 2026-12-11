@@ -5,10 +5,15 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 
 from app import mqtt
 from app.db.session import get_engine
 from app.main import app
+from app.models.tables import Base, Telemetry
 
 
 @pytest.fixture
@@ -104,3 +109,76 @@ def test_real_client_with_unavailable_local_broker_starts_rest(monkeypatch, enab
         with TestClient(app) as client:
             assert client.get("/health").status_code == 200
             assert client.get("/health/mqtt").status_code == 503
+
+
+def suback(*codes):
+    return [ReasonCode(PacketTypes.SUBACK, identifier=code) for code in codes]
+
+
+@pytest.mark.parametrize("failed_result", [mqtt.mqtt.MQTT_ERR_NO_CONN, ValueError("bad request")])
+def test_failed_subscribe_send_leaves_broker_connected(monkeypatch, enabled_mqtt, caplog, failed_result):
+    client = Mock()
+    client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
+    client.socket.return_value = None
+    monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
+    with TestClient(app) as api:
+        ingestion = app.state.mqtt
+        if isinstance(failed_result, ValueError):
+            client.subscribe.side_effect = failed_result
+        else:
+            client.subscribe.return_value = (failed_result, None)
+        ingestion._on_connect(client, None, None, 0, None)
+        ingestion._on_subscribe(client, None, 42, suback(0, 1, 0, 1), None)
+        assert not ingestion.subscribed
+        assert api.get("/health/mqtt").json() == {"enabled": True, "connected": True}
+        assert "Could not send MQTT subscriptions" in caplog.text
+
+
+@pytest.mark.parametrize("codes", [(0, 1, 0, 1), (0, 128, 0, 128), (0, 1, 0), (128, 128, 128, 128)])
+def test_suback_tracks_the_full_topic_batch(caplog, codes):
+    config = mqtt.MqttConfig(enabled=True, allowed_device_ids=frozenset({"device-1", "device-2"}))
+    ingestion = mqtt.MqttIngestion(config, get_engine())
+    client = Mock()
+    client.subscribe.side_effect = [(mqtt.mqtt.MQTT_ERR_SUCCESS, 12), (mqtt.mqtt.MQTT_ERR_SUCCESS, 13)]
+    ingestion._on_connect(client, None, None, 0, None)
+    assert ingestion.connected and not ingestion.subscribed
+    ingestion._on_subscribe(client, None, 11, suback(0, 1, 0, 1), None)
+    assert not ingestion.subscribed
+    ingestion._on_subscribe(client, None, 12, suback(*codes), None)
+    assert ingestion.subscribed is (codes == (0, 1, 0, 1))
+    if 128 in codes:
+        assert "MQTT SUBACK rejected ngapsense/device-1/status" in caplog.text
+        assert "MQTT SUBACK rejected ngapsense/device-2/status" in caplog.text
+    if len(codes) != 4:
+        assert "returned 3 codes for 4 topics" in caplog.text
+    assert ingestion.connected
+    ingestion._on_disconnect(client, None, None, 128, None)
+    assert not ingestion.connected and not ingestion.subscribed
+    ingestion._on_connect(client, None, None, 0, None)
+    assert ingestion.connected and not ingestion.subscribed
+    ingestion._on_subscribe(client, None, 12, suback(0, 1, 0, 1), None)
+    assert not ingestion.subscribed
+    ingestion._on_subscribe(client, None, 13, suback(0, 0, 0, 0), None)
+    assert ingestion.subscribed and client.subscribe.call_count == 2
+
+
+def test_message_callback_recovers_from_invalid_payload_and_unexpected_failure(monkeypatch, caplog):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    config = mqtt.MqttConfig(enabled=True, allowed_device_ids=frozenset({"device-1"}))
+    ingestion = mqtt.MqttIngestion(config, engine)
+    message = SimpleNamespace(topic="ngapsense/device-1/telemetry", retain=False, payload=b'{"private":\xff}')
+    try:
+        ingestion.client.on_message(ingestion.client, None, message)
+        assert "Rejected invalid MQTT" in caplog.text
+        message.payload = b'{"device_id":"device-1","water_level":0,"rain_mm":null,"rain_rate":null}'
+        with monkeypatch.context() as patch:
+            patch.setattr(mqtt, "ingest_message", Mock(side_effect=RuntimeError("private payload")))
+            ingestion.client.on_message(ingestion.client, None, message)
+        ingestion.client.on_message(ingestion.client, None, message)
+        with Session(engine) as db:
+            assert db.scalars(select(Telemetry)).one().water_level == 0
+        assert "Unexpected MQTT ingestion failure (RuntimeError)" in caplog.text
+        assert "private" not in caplog.text
+    finally:
+        engine.dispose()

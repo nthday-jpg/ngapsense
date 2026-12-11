@@ -84,6 +84,30 @@ def test_invalid_json_and_missing_measurements_do_not_create_station(engine, pay
         assert db.scalar(select(Station)) is None
 
 
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("telemetry", b'{"device_id":"esp32-test","water_level":25,"water_level":90,"rain_mm":0,"rain_rate":0}'),
+    ("status", b'{"online":true,"sensors":{"rain":"HEALTHY","rain":"ERROR"}}'),
+    ("status", b'{"online":true,"metadata":[{"tag":1,"tag":2}]}'),
+])
+def test_duplicate_json_keys_reject_whole_message(engine, kind, payload):
+    send(engine, payload, topic=f"{PREFIX}/{kind}")
+    with Session(engine) as db:
+        assert db.scalar(select(Station)) is db.scalar(select(Telemetry)) is None
+
+
+def test_unknown_metadata_does_not_override_known_fields(engine):
+    send(engine, READING | {"timestamp": "ignored", "metadata": {"label": "lab"}})
+    send(engine, HEARTBEAT | {
+        "mqtt_online": False,
+        "sensors": HEARTBEAT["sensors"] | {"battery": "future_state"},
+    }, topic=f"{PREFIX}/status")
+    with Session(engine) as db:
+        station = db.get_one(Station, DEVICE)
+        assert station.mqtt_online is True and station.rain_sensor_status == "HEALTHY"
+        record = db.scalars(select(Telemetry)).one()
+        assert record.timestamp.replace(tzinfo=UTC) == RECEIVED and record.water_level == READING["water_level"]
+
+
 @pytest.mark.parametrize("topic", [
     "ngapsense/esp32-test/telemetry", "lab/ngapsense/other/status", "lab/ngapsense/other/telemetry",
     f"{PREFIX}/telemetry/extra", f"{PREFIX}/alert", f"{PREFIX}/cmd/ack", "lab/ngapsense//status",

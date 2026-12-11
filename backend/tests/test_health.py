@@ -93,6 +93,20 @@ def test_pool_timeout_returns_503():
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize("failure", [psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable])
+def test_query_timeouts_are_safe_503_responses(monkeypatch, caplog, failure):
+    db = Mock(spec=Session)
+    db.execute.side_effect = OperationalError("private SQL", {"token": "secret"}, failure("private detail"))
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    with TestClient(app) as client:
+        response = client.get("/health/db")
+        assert (response.status_code, response.json()) == (503, {"database": "unavailable"})
+        response = client.get("/stations")
+        assert (response.status_code, response.json()) == (503, {"detail": "Database unavailable"})
+    assert failure.sqlstate in caplog.text
+    assert "private" not in caplog.text and "secret" not in caplog.text
+
+
 def test_real_driver_connection_refused_keeps_api_alive(monkeypatch, caplog):
     # Reserve a local port without listening so no running database can be contacted.
     with socket.socket() as reserved:

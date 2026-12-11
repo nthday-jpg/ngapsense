@@ -278,7 +278,8 @@ def test_invalid_history_range_returns_validation_details(client, params):
 
 @pytest.mark.parametrize(("error_type", "driver_error", "expected", "detail"), [
     (OperationalError, psycopg.errors.AdminShutdown, 503, "Database unavailable"),
-    (OperationalError, psycopg.errors.QueryCanceled, 500, "Internal server error"),
+    (OperationalError, psycopg.errors.QueryCanceled, 503, "Database unavailable"),
+    (OperationalError, psycopg.errors.LockNotAvailable, 503, "Database unavailable"),
     (ProgrammingError, psycopg.errors.UndefinedTable, 500, "Internal server error"),
 ])
 def test_station_database_errors_have_safe_responses_and_logs(
