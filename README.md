@@ -33,29 +33,32 @@ Topics below are relative to `ngapsense/{device_id}/`.
 | --- | --- |
 | `telemetry` | Unified water and rain payload, QoS 0, non-retained. Sent every 5 s while connected when at least one sensor has valid data. |
 | `status` | Retained online announcement and 30 s health heartbeat at QoS 0. The broker publishes a retained QoS 1 Last Will. |
-| `alert` | Reserved. The listener subscribes, and the firmware sends no alerts. |
+| `alert` | Reserved for future use. |
 | `cmd` | The ESP32 subscribes at QoS 0 and logs the payload. |
 | `cmd/ack` | Non-retained QoS 0 ACK with `{"result":"received"}`. |
 
 The combined telemetry has `device_id`, `water_level`, `rain_mm`, `rain_rate`, `rssi`, and
-`uptime_ms`. It carries no wall-clock timestamp. The listener subscribes to `telemetry`, `status`,
-`alert`, and `cmd/ack`. It runs independently of FastAPI.
+`uptime_ms`. It carries no wall-clock timestamp. The standalone listener subscribes to
+`telemetry` and `status` for one configured device.
 
-The online announcement is `{"online":true,"fw":"0.1.0"}`. The Last Will is `{"online":false}`.
+Firmware version `0.2.0` identifies the unified telemetry and sensor-health contract.
+The online announcement is `{"online":true,"fw":"0.2.0"}`. The Last Will is `{"online":false}`.
 The heartbeat runs on each MQTT connect and every 30 s while connected, even if both sensors fail.
 
 ```json
 {
   "device_id": "esp32-01-7f3a9c",
   "online": true,
-  "fw": "0.1.0",
+  "fw": "0.2.0",
   "uptime_ms": 120000,
   "rssi": -55,
   "sensors": {"water_level": "HEALTHY", "rain": "HEALTHY"}
 }
 ```
 
-Water sensor health is `HEALTHY`, `DEGRADED`, or `ERROR`. A failed read has no echo or a
+Sensor health labels describe diagnostic evidence. `HEALTHY` means no fault detected,
+`DEGRADED` means unstable operation, and `ERROR` means a fault was detected. Water uses all
+three states and rain uses `HEALTHY` and `ERROR`. A failed water read has no echo or a
 distance outside 2–400 cm. Three consecutive failures or more than 15 s since the last valid
 reading give `ERROR`. One or two failures, or no valid reading yet, give `DEGRADED` unless
 the error condition applies. A rain contact held LOW for five minutes gives `ERROR` until it
@@ -92,23 +95,39 @@ The firmware sends one unified message on `ngapsense/{device_id}/telemetry`.
 - A GPIO interrupt captures rain tips during HC-SR04 and network waits. Further falling
   edges within 50 ms of a tip are ignored. Spurious edges outside that interval can be
   counted. The rate buffer retains the most recent 64 tips, so the reported rate caps at
-  about 1,072.9 mm/h. Additional accepted tips still add to `rain_mm`.
+  about 1,072.9 mm/h. Additional accepted tips still add to `rain_mm`. During a rain sensor
+  fault the counter can miss real tips.
 - The echo wait is limited to 30 ms, the TCP connect timeout is 1.5 s, and the MQTT socket
   timeout is 2 s. Network calls, including DNS, can delay water samples, telemetry and
   heartbeats. Sampling and publish timers use elapsed milliseconds and skip missed slots
   without replaying them.
+- PubSubClient allocates a 320-byte MQTT packet buffer. Compile-time checks cover the topic,
+  MQTT header and maximum formatted telemetry and heartbeat buffers. Use a short device ID
+  and rebuild if you change the topic root or ID. FastAPI separately caps inbound payloads at 4 KiB.
 
 ### FastAPI MQTT ingestion
 
 FastAPI creates one paho-mqtt client in its lifespan, with a client ID distinct from firmware
 and the debug listener. `connect_async()` and `loop_start()` let REST start while the broker is
-unavailable. Paho reconnects automatically and subscribes to the exact allowed `telemetry` and
-`status` topics on every successful connection. Shutdown disconnects MQTT and joins its network
-thread before disposing the database engine. Run **one FastAPI worker and one ingestion instance**
+unavailable. After CONNACK, FastAPI records the broker connection and sends one subscription batch
+for the exact device topics, requesting QoS 0 for telemetry and QoS 1 for status. It checks the
+send result, then matches the SUBACK to that request and checks every topic result. A failed send
+or rejected topic is logged. A partial SUBACK can still deliver messages for the accepted topics.
+Disconnect clears the state. Paho reconnects automatically and sends a fresh subscription batch
+after the next successful connection. A rejected subscription by itself leaves the connection
+open. After correcting the broker ACL or configuration, reconnect or restart FastAPI to subscribe
+again. `/health/mqtt` reports broker connectivity throughout this lifecycle.
+For successful CONNACK, request and SUBACK messages, enable INFO for `app.mqtt` in the server's
+Python logging configuration. Failures are logged at WARNING.
+Shutdown disconnects MQTT and joins its network thread before disposing the database engine.
+Run **one FastAPI worker and one ingestion instance**
 per allowlist and database. Additional instances with overlapping subscriptions can store the same
 live publish multiple times.
 
 - FastAPI checks the topic and allowlist before validating a UTF-8 JSON object of up to 4 KiB.
+  Duplicate JSON keys cause rejection at any nesting depth, including in extra metadata.
+  Unknown fields are ignored in telemetry, status and `sensors`. Known fields still follow
+  the validation rules below.
   The telemetry `device_id` must match the topic. All three measurements are required and may
   be null according to the unified telemetry contract. PostgreSQL `INTEGER` and `BIGINT` bound
   RSSI and uptime respectively. Each accepted live telemetry message creates one record with a
@@ -125,9 +144,10 @@ live publish multiple times.
   heartbeat. `status_at` records the most recent live status receipt, including a live Last
   Will. A replay leaves it unchanged. It is an event timestamp, with no separate timestamp
   for individual metadata fields.
-- Each accepted message uses its own database session and transaction, including initial
-  station creation. On a database failure FastAPI rolls back, logs the error without payloads
-  or credentials, and drops that message. New messages can be stored once PostgreSQL recovers.
+- Each accepted message uses its own synchronous database session and transaction on the Paho
+  network thread, including initial station creation. On database failure the transaction rolls
+  back and the session is released. Logging includes the exception type and SQLSTATE when available.
+  FastAPI drops the affected message. New messages can be stored once PostgreSQL recovers.
 - Ingestion is best effort. QoS 0 telemetry may be lost during an outage and provides no
   exactly-once guarantee. FastAPI skips telemetry delivered as a retained replay. In MQTT 3.1.1
   a broker can forward a retained publish to an existing subscription with the retain flag cleared,
@@ -186,7 +206,8 @@ History requires inclusive `start` and `end` query parameters with a timezone. U
 UTC offset, for example `?start=2026-12-06T08:00:00%2B07:00&end=2026-12-06T02:00:00Z`.
 The API compares the bounds in UTC. Missing or invalid bounds, `start > end`, and ranges
 over 24 hours return **422**. An unknown station returns **404**. Station reads return **503**
-for connection failures or pool timeouts. Database query or schema errors return **500** with
+for database connection, pool, statement or lock failures classified as temporary. Other database
+query and schema errors return **500** with
 `{"detail":"Internal server error"}`.
 
 ### Planned
@@ -218,11 +239,55 @@ nonnegative bigint. Sensor states and alert levels have enum checks.
 
 ## Run locally
 
-From the repository root, use Python 3.13+, uv, and Docker Compose or an existing PostgreSQL
-database. Copy the root `.env.example` to `.env` on first setup and set matching PostgreSQL
-credentials in `POSTGRES_*` and `DATABASE_URL`. Use scheme `postgresql+psycopg://` and percent-encode
-reserved characters in the URL password. A process `DATABASE_URL` overrides `.env`. For Supabase,
-use its PostgreSQL connection details and required SSL settings.
+Use Python 3.13+, uv and a PostgreSQL database. Run the commands below from the repository root.
+Copy `.env.example` to `.env` on first setup. The application reads the database connection from
+`DATABASE_URL`. A process value takes precedence over the root `.env`. Use scheme
+`postgresql+psycopg://` and percent-encode reserved characters in the URL password.
+
+### Choose a database
+
+- **Local PostgreSQL.** Start your installed PostgreSQL instance. Create an empty development
+  database and a login role with access to create tables in its target schema and read and write
+  application rows. Use their connection details in `DATABASE_URL`, following the example in
+  `.env.example`.
+- **Supabase.** In the project dashboard, open **Connect** and copy the PostgreSQL **Direct
+  connection** string if your network can reach it. On IPv4-only networks, use the **Session
+  pooler** string. Use the hostname, port and database username from the copied string, change
+  its scheme to `postgresql+psycopg://`, and supply the database password. Use
+  `sslmode=verify-full` with `sslrootcert` pointing to the CA certificate from the project.
+  `sslmode=require` requires encryption and skips hostname and certificate identity verification
+  by default. For Supavisor session mode, use the project's SSL enforcement setting when you
+  also need encryption from the pooler to PostgreSQL. These connection modes preserve the
+  session settings used for application timeouts.
+  [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+  [Supabase SSL enforcement](https://supabase.com/docs/guides/platform/ssl-enforcement)
+
+For example, with PostgreSQL client tools on PATH and a local administrator named `postgres`,
+create the role and database once. Choose a password when prompted.
+
+```powershell
+createuser -h 127.0.0.1 -U postgres --pwprompt ngapsense
+createdb -h 127.0.0.1 -U postgres -O ngapsense ngapsense
+```
+
+### Database and HTTP timeouts
+
+| Timeout | Scope |
+| --- | --- |
+| PostgreSQL connect, 3 s | Establishing a new connection, per host. |
+| SQLAlchemy pool, 5 s | Waiting for a connection slot from the app's pool. |
+| PostgreSQL statement, 5 s | One SQL statement on the server. |
+| PostgreSQL lock, 2 s | Each wait for a PostgreSQL lock, within the statement limit. |
+| Streamlit HTTP client, 7 s | Blocking HTTP socket operations, including waiting for a response. |
+
+SQLAlchemy applies the two server settings to each new PostgreSQL connection and checks
+pooled connections before reuse. These limits operate at different layers. A transaction can
+execute multiple statements, and an established connection with stalled network I/O can
+still block the MQTT network thread. During that wait, new messages, MQTT keepalive and
+shutdown can be delayed. Failed transactions are dropped with no application retry or
+durable queue. While the broker is down, REST can continue serving stored data if PostgreSQL
+is available. While PostgreSQL is down, FastAPI liveness and broker health are independent
+of database health.
 
 ### Configure FastAPI MQTT
 
@@ -245,12 +310,24 @@ can impersonate an allowed device by publishing to its topic. Use the unauthenti
 public broker only for simulation. For a shared or sensitive deployment, use a private broker
 with authentication, TLS, and access control for device topics.
 
-### Start PostgreSQL, FastAPI and Streamlit
+### Initialize a new database once
+
+Run these commands when setting up a new NgậpSense database.
 
 ```powershell
 uv sync --locked
-docker compose up -d --wait postgres
 uv run --directory backend python -m app.db.init_db
+```
+
+`init_db` runs SQLAlchemy `create_all()` for missing tables. Schema upgrades and imports from
+older separate telemetry tables require a separate migration. To preserve historical rows,
+back up the source and import readings with their original station, timestamp and metadata.
+Represent old independent readings as partial rows and verify them before switching databases.
+For new development work, an empty database avoids conflicts with an existing schema.
+
+### Start FastAPI and Streamlit
+
+```powershell
 uv run uvicorn app.main:app --app-dir backend --workers 1 --port 8000
 ```
 
@@ -267,11 +344,19 @@ reads the setting at startup. Latest readings, station status, and alerts refres
 The station list refreshes about every 30 s. **Làm mới dữ liệu** refreshes both the list and the
 live readings, status, and alerts. The station table shows one latest telemetry timestamp in
 Vietnam time (UTC+7), including for offline stations. A record is stale when it is more than
-15 s old. A null measurement is displayed as unavailable. Connectivity, heartbeat, Wi-Fi signal,
-and sensor health come from station status. During a backend outage the station table and online
-count show the last loaded connection states and the time of the last successful list request.
-The dashboard reports the MQTT connection once per list refresh. The broker connection, station
-online state, sensor diagnostics and telemetry freshness are separate indicators.
+15 s old. A null measurement is displayed as unavailable. The station list provides the overview
+and online count. The detail panel labels connectivity confirmed by the status API with its
+fetch time. If the detail request fails, the panel identifies the latest station-list summary
+and marks detailed sensor health unavailable. During an outage the table and KPI label saved
+connection states as last known. Telemetry and alert errors are handled independently of the
+selected station's status request.
+
+The dashboard checks MQTT health with the station-list poll and labels a cached result with the
+time of the last successful check. A disconnected broker has its own label. A database error
+comes from the station REST API responses. The detail panel labels `status_at` as the last
+live status received by the backend. It can be newer than some of the sensor fields carried
+forward from earlier messages. When both sensors fail, the most recent telemetry record still
+has its original timestamp and values, while later heartbeats report sensor diagnostics.
 
 In **Dữ liệu lịch sử** (FR05 in the proposal), choose 15 minutes, 1 hour (the default), 6 hours,
 24 hours, or enter a custom start and end in Vietnam time. The dashboard requests one time
@@ -290,32 +375,40 @@ three managed demo IDs and their samples in one transaction, run the following c
 uv run --directory backend python -m app.db.seed_db --refresh
 ```
 
-### Start a fresh development database after the schema change
+### Run a live demo alongside FastAPI
 
-For an existing development database that only contains demo data, create a fresh database in
-the local PostgreSQL instance. With Docker Compose, use the configured `POSTGRES_USER` in place
-of `ngapsense` if it differs.
-
-```powershell
-docker compose up -d --wait postgres
-docker compose exec postgres createdb -U ngapsense ngapsense_unified_dev
-```
-
-Change the database name at the end of the root `.env` value for `DATABASE_URL` to
-`ngapsense_unified_dev`. Update the process variable too if it is set. Then initialize the schema,
-seed the data, and restart FastAPI against that database.
+From the repository root, open a separate terminal and run this command while FastAPI is up.
+The simulator reads the same `DATABASE_URL` as the backend and writes simulated readings
+directly to PostgreSQL. Run it with a development database whose tables have already been created.
 
 ```powershell
-uv run --directory backend python -m app.db.init_db
-uv run --directory backend python -m app.db.seed_db
+uv run --directory backend python -m app.db.live_demo
 ```
 
-`create_all()` creates missing tables. Existing tables and rows stay in place. If the old
-database contains historical data to preserve, back it up and plan a separate import into the
-new database. Keep each source reading's station, timestamp, metadata and sensor values. Import
-independent readings as partial telemetry records and verify the imported rows against the
-source before switching databases. A pre-existing table named `telemetry` also needs a schema
-check before any import.
+The default is 12 stations and one sample per station every 5 s. The tool reuses its existing
+`demo-esp32-*` stations tagged `demo-sim`, then creates random IDs if more are needed. It appends
+to their history and keeps their cumulative rain and uptime on restart. Select a demo station in
+Streamlit and use **Làm mới lịch sử** to reload the selected window. Press Ctrl+C to stop the
+simulator and mark its stations offline. Saved telemetry remains available. Only one live demo
+process can run per database.
+
+Use `--stations 3 --seconds 30` after the module name for a shorter three-station run. If another
+simulator is still updating the same demo stations, wait for it to finish before starting one.
+
+### Clear the development database
+
+Stop the live simulator and any MQTT ingestion writing to the target database. From the repository
+root, preview the database target and row counts first, then run the second command to clear it.
+
+```powershell
+uv run --directory backend python -m app.db.reset_db
+uv run --directory backend python -m app.db.reset_db --confirm
+```
+
+The confirmed command permanently clears the NgapSense `stations`, `telemetry`, `alerts` and
+`users` tables in the default schema, including device history and user accounts. It resets their
+generated IDs, keeps the table definitions and leaves other tables in place. To populate the
+database again, start `app.db.live_demo` or resume MQTT ingestion.
 
 ## Testing and next steps
 
@@ -323,29 +416,32 @@ check before any import.
 
 From the repository root, run `uv run python firmware/bundle.py`. Use
 `firmware/dist/wokwi_sketch.ino` as the sketch in an ESP32 Wokwi project, along with
-`firmware/diagram.json` and `firmware/libraries.txt`. Choose a unique `DEVICE_ID` on the
-public broker before bundling if the default ID is already in use. Add that ID to the FastAPI
+`firmware/diagram.json` and `firmware/libraries.txt`. Choose a unique `DEVICE_ID` for your run
+on the public broker before bundling. Add that ID to the FastAPI
 allowlist and enable MQTT in the root `.env` before starting the API.
 
 After `uv sync --locked`, run `uv run python -u backend/mqtt_listener.py`. To override the
 listener defaults, use `backend/.env.example` as a template for `backend/.env` and match
-the broker and topic root in `firmware/config.h`. The listener can run on its own.
+the broker, topic root and `MQTT_DEVICE_ID` to `firmware/config.h`. The listener can run on its own.
 Start the simulation and watch `ngapsense/{device_id}/telemetry` and
 `ngapsense/{device_id}/status`.
 
 - Check the 5 s telemetry cadence and the 30 s heartbeat using `uptime_ms`. With no rain
   after boot, both rain fields are zero. Press the rain button once to see about 0.28 mm
   added and 16.76 mm/h for 60 s after the tip.
-- Set the simulated distance to 120 cm to read zero water. Run a test diagram with ECHO
-  disconnected to get `water_level: null` while rain is available.
+- Change the simulated distance between readings and verify the water level changes. Set the
+  distance to 120 cm to read zero water. Run a test diagram with ECHO disconnected to get
+  `water_level: null` while rain is available.
 - Ctrl-click the Wokwi rain button (Cmd-click on macOS) to hold it LOW. After five minutes
   of simulated time, both rain fields become `null` if water is available. With ECHO also
   disconnected, only the status heartbeat continues. Click again to release the button
   and verify that rain measurements resume. [Wokwi pushbutton reference](https://docs.wokwi.com/parts/wokwi-pushbutton#stickiness)
 - The listener prints messages from the broker without writing to PostgreSQL. To verify persisted
   data, check `/health/mqtt`, then query the station's `status`, `latest`, and `history` in `/docs`
-  and select the same station in Streamlit. Stopping the simulator lets the broker send Last Will
-  on an unexpected disconnect. A station also appears offline after 90 s without a live heartbeat.
+  and select the same station in Streamlit. In PostgreSQL, check the new rows in `telemetry` for
+  that device ID, including their timestamps and null measurements. Stopping the simulator lets
+  the broker send Last Will on an unexpected disconnect. A station also appears offline after
+  90 s without a live heartbeat.
 
 ### Application checks
 
@@ -355,15 +451,38 @@ uv run pytest -q
 git diff --check
 ```
 
-The suite uses SQLite, fake MQTT callbacks, and isolated loopback connection checks. For a smoke
-test with real services, initialize a dedicated test PostgreSQL database, enable MQTT for a unique
-test device ID, and publish a live online status, full telemetry, telemetry with `water_level: null`,
-and an offline status to that device's topics. Check the stored rows, REST latest and history, rain
-values in Streamlit, and the offline status. With FastAPI still running, stop the test PostgreSQL
-instance and check `/health` (**200**) and `/health/db` (**503**). Publish during the outage, then
-start PostgreSQL and check that `/health/db` returns **200** and a new publish is stored. If you
-control the test broker, restart it and check that `/health/mqtt` returns **200** again and both
-subscriptions receive new messages.
+The default suite includes SQLite, fake MQTT callbacks, loopback connection checks and Streamlit
+AppTest. For PostgreSQL timeout, rollback and REST recovery checks, point to the directory with
+the server executables. The tests initialize and stop a disposable cluster on loopback.
+
+```powershell
+$env:NGAPSENSE_TEST_POSTGRES_BIN = 'C:/path/to/postgresql/bin'
+uv run pytest -q backend/tests/test_postgresql_integration.py
+```
+
+For a real-service smoke test, initialize a dedicated test PostgreSQL instance and run FastAPI
+with a broker you control and a unique allowlisted device ID. Check for the SUBACK in the backend
+log. Publish live status, full telemetry and each partial reading, then check PostgreSQL,
+`latest`, `status`, `history`, and the Streamlit table and charts. Send an online heartbeat
+with both sensors reporting `ERROR` and pause telemetry. Verify that station online, sensor
+diagnostics and the last stored reading remain distinct.
+
+Stop only the test database and publish telemetry and a heartbeat. Check `/health` (**200**) and
+`/health/db` (**503**). Start PostgreSQL again, publish new messages and verify storage resumes.
+Restart the test broker and check `/health/mqtt`, both subscription results and a new telemetry
+record. A retained online replay preserves the previous heartbeat. A station times out after
+90 s without live heartbeat even if telemetry continues. Verify Last Will by dropping a test
+publisher connection without sending MQTT DISCONNECT.
+
+### Verification for this stabilization pass
+
+- PostgreSQL 17.12 on loopback verified statement and lock timeouts, rollback and REST recovery.
+  A separate live run used Aedes 0.51.3 and Paho test publishers to verify ingestion, partial
+  readings, both sensor errors, database and broker recovery, SUBACK after reconnect, retained
+  replay, the 90 s heartbeat timeout and live and retained Last Will. Streamlit AppTest checked
+  the dashboard against the live FastAPI endpoints.
+- Firmware `0.2.0` compiled for ESP32. Wokwi and physical sensors still need an end-to-end run.
+  Supabase connection settings follow its documentation and still need a live project check.
 
 Administrator login, automatic alerts and notifications, demo controls, chatbot queries, and
 forecast integration remain planned.

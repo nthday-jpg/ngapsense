@@ -24,11 +24,10 @@
 #define TOPIC_ROOT      "ngapsense"
 #define TOPIC_TELEMETRY TOPIC_ROOT "/" DEVICE_ID "/telemetry"
 #define TOPIC_STATUS    TOPIC_ROOT "/" DEVICE_ID "/status"
-#define TOPIC_ALERT     TOPIC_ROOT "/" DEVICE_ID "/alert"
 #define TOPIC_CMD       TOPIC_ROOT "/" DEVICE_ID "/cmd"
 #define TOPIC_CMD_ACK   TOPIC_ROOT "/" DEVICE_ID "/cmd/ack"
 
-#define FIRMWARE_VERSION "0.1.0"
+#define FIRMWARE_VERSION "0.2.0"
 #define SENSOR_INTERVAL_MS 1000UL
 #define TELEMETRY_INTERVAL_MS 5000UL
 #define HEALTH_INTERVAL_MS 30000UL
