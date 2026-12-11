@@ -54,7 +54,9 @@ async def database_error(request: Request, error: SQLAlchemyError) -> JSONRespon
         sqlstate = error.orig.sqlstate if isinstance(error.orig, psycopg.Error) else None
         unavailable = error.connection_invalidated
         if sqlstate is not None:
-            unavailable |= sqlstate.startswith("08") or sqlstate in {"53300", "57P01", "57P02", "57P03"}
+            unavailable |= sqlstate.startswith("08") or sqlstate in {
+                "53300", "55P03", "57014", "57P01", "57P02", "57P03",
+            }
         elif isinstance(error, OperationalError):
             # libpq may report connection setup failures (e.g. connection refused) without SQLSTATE.
             unavailable |= error.statement is None and isinstance(error.orig, psycopg.OperationalError)

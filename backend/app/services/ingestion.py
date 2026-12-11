@@ -4,7 +4,7 @@ from datetime import datetime
 from sqlalchemy import Engine
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import MqttConfig
@@ -73,4 +73,7 @@ def ingest_message(
                 _apply_status(station, payload, received_at, retained)
     except SQLAlchemyError as error:
         # SQL and driver errors can include connection details or parameters.
-        logger.warning("Could not store MQTT %s for %s (%s)", kind, device_id, type(error).__name__)
+        sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None
+        logger.warning(
+            "Could not store MQTT %s for %s (%s, SQLSTATE %s)", kind, device_id, type(error).__name__, sqlstate or "-",
+        )

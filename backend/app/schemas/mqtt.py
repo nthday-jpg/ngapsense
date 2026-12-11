@@ -19,16 +19,30 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON object contains a duplicate key")
+        result[key] = value
+    return result
+
+
 def decode_payload(payload: bytes) -> dict:
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("Payload exceeds size limit")
-    data = json.loads(payload.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float)
+    data = json.loads(
+        payload.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float,
+        object_pairs_hook=_unique_object,
+    )
     if not isinstance(data, dict):
         raise ValueError("Payload must be a JSON object")
     return data
 
 
 class TelemetryPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     device_id: StrictStr
     water_level: Measurement | None
     rain_mm: Measurement | None
@@ -47,7 +61,7 @@ class TelemetryPayload(BaseModel):
 
 class StatusFields(BaseModel):
     # Defaults represent omitted fields. Validators run on supplied values only.
-    model_config = ConfigDict(validate_default=False)
+    model_config = ConfigDict(extra="ignore", validate_default=False)
 
     @field_validator("*", mode="before")
     @classmethod

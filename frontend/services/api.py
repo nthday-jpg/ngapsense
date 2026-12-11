@@ -24,10 +24,11 @@ def load_base_url() -> str:
 
 
 API_BASE_URL = load_base_url()
-# Leave enough time for the backend's 3 s database connection check to report a 503.
-TIMEOUT_SECONDS = 4
+# Allow a typical backend statement or lock timeout to produce a 503 before the HTTP client times out.
+TIMEOUT_SECONDS = 7
 API_ERRORS = {
     "connection": "Không kết nối được với backend.",
+    "interrupted": "Kết nối với backend bị gián đoạn.",
     "timeout": "Backend phản hồi quá chậm.",
     "url": "Địa chỉ API chưa hợp lệ.",
     "response": "Phản hồi từ backend không đúng định dạng.",
@@ -198,7 +199,7 @@ def get_json(path: str, *, accepted_error: int | None = None) -> dict:
     except ValueError:
         raise ApiError("url") from None
     except OSError:
-        raise ApiError("connection") from None
+        raise ApiError("interrupted") from None
     except HTTPException:
         raise ApiError("response") from None
 

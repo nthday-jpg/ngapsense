@@ -3,7 +3,8 @@
 from collections.abc import Generator
 from functools import lru_cache
 
-from sqlalchemy import Engine, create_engine
+from psycopg import Connection
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
 
 from app.core.config import get_database_url
@@ -12,7 +13,7 @@ from app.core.config import get_database_url
 @lru_cache(maxsize=1)
 def get_engine() -> Engine:
     # Engine construction is lazy: no network connection until the first query.
-    return create_engine(
+    engine = create_engine(
         get_database_url(),
         pool_pre_ping=True,
         pool_size=5,
@@ -21,6 +22,20 @@ def get_engine() -> Engine:
         connect_args={"connect_timeout": 3},
         hide_parameters=True,
     )
+    event.listen(engine, "connect", _set_postgresql_timeouts)
+    return engine
+
+
+def _set_postgresql_timeouts(connection: Connection, _record) -> None:
+    # Session-level settings work with direct PostgreSQL and session poolers.
+    # Apply them outside a transaction so pool rollbacks preserve them.
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET statement_timeout = '5s'")
+            cursor.execute("SET lock_timeout = '2s'")
+    finally:
+        connection.autocommit = False
 
 
 def get_db() -> Generator[Session, None, None]:
