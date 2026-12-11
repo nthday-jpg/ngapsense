@@ -5,11 +5,12 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.db.live_demo import DEMO_FW, DEMO_ID, load_demo_stations, write_samples
+from app.core.config import DEMO_PREFIX
+from app.db.live_demo import DemoStation, load_demo_stations, write_samples
 from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
 
 DEMO = "demo-esp32-0123456789"
-OTHER = "demo-esp32-abcdef1234"
+OTHER = "esp32-abcdef1234"
 
 
 @pytest.fixture
@@ -23,14 +24,14 @@ def engine():
 def test_live_demo_reuses_its_stations_and_appends_without_touching_other_stations(engine):
     now = datetime.now(UTC)
     with Session(engine) as db, db.begin():
-        db.add_all([Station(device_id=DEMO, fw=DEMO_FW), Station(device_id=OTHER, fw="0.1.0")])
+        db.add_all([Station(device_id=DEMO), Station(device_id=OTHER)])
         db.add(Telemetry(device_id=DEMO, timestamp=now, water_level=29.0, rain_mm=18.0, rain_rate=0.0, uptime_ms=50000))
 
     with Session(engine) as db, db.begin():
         profiles = load_demo_stations(db, 2)
         new_id = profiles[1].device_id
         assert profiles[0].device_id == DEMO
-        assert DEMO_ID.fullmatch(new_id) and new_id not in {DEMO, OTHER}
+        assert new_id.startswith(DEMO_PREFIX) and new_id not in {DEMO, OTHER}
 
     next_tick = now + timedelta(seconds=5)
     with Session(engine) as db, db.begin():
@@ -45,7 +46,7 @@ def test_live_demo_reuses_its_stations_and_appends_without_touching_other_statio
         assert all(row.water_level >= 0 and row.rain_rate >= 0 for row in records)
         demo = db.get_one(Station, DEMO)
         assert demo.mqtt_online and demo.last_heartbeat_at.replace(tzinfo=UTC) == next_tick
-        assert db.get_one(Station, new_id).fw == DEMO_FW
+        assert db.get_one(Station, new_id).mqtt_online
         assert not db.get_one(Station, OTHER).mqtt_online
         assert db.scalar(select(Telemetry).where(Telemetry.device_id == OTHER)) is None
 
@@ -53,8 +54,8 @@ def test_live_demo_reuses_its_stations_and_appends_without_touching_other_statio
 def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
     now = datetime.now(UTC)
     with Session(engine) as db, db.begin():
-        db.add(Station(device_id=DEMO, fw=DEMO_FW))
-        db.add(Station(device_id=OTHER, fw="0.2.0"))
+        db.add(Station(device_id=DEMO))
+        db.add(Station(device_id=OTHER))
         db.add_all([
             WaterAlertRule(device_id=DEMO, threshold_cm=0),
             WaterAlertRule(device_id=OTHER, threshold_cm=0),
@@ -85,15 +86,16 @@ def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
         assert db.get_one(WaterAlertRule, DEMO).above_threshold
         assert not db.get_one(WaterAlertRule, OTHER).above_threshold
 
-    with Session(engine) as db, db.begin():
-        db.get_one(Station, DEMO).fw = "0.2.0"
-    with pytest.raises(RuntimeError, match="no longer marked"), Session(engine) as db, db.begin():
-        write_samples(db, profiles, now, heartbeat=True)
+    with pytest.raises(RuntimeError, match="outside the demo namespace"), Session(engine) as db, db.begin():
+        write_samples(db, [DemoStation(OTHER, None)], now, heartbeat=True)
+    with Session(engine) as db:
+        assert not db.get_one(Station, OTHER).mqtt_online
+        assert db.scalar(select(Telemetry).where(Telemetry.device_id == OTHER)) is None
 
 
 def test_live_demo_does_not_take_over_a_still_active_station(engine):
     with Session(engine) as db, db.begin():
-        db.add(Station(device_id=DEMO, fw=DEMO_FW, mqtt_online=True, last_heartbeat_at=datetime.now(UTC)))
+        db.add(Station(device_id=DEMO, mqtt_online=True, last_heartbeat_at=datetime.now(UTC)))
 
     with Session(engine) as db, db.begin():
         with pytest.raises(RuntimeError, match="active heartbeat"):

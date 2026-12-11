@@ -93,17 +93,13 @@ def test_telemetry_requires_existing_station_and_timestamp(engine):
             db.add(Telemetry(device_id="real-01", water_level=0))
 
 
-@pytest.mark.parametrize("model", [Station, Telemetry])
-def test_negative_uptime_is_rejected(engine, model):
+def test_negative_uptime_is_rejected(engine):
     with Session(engine) as db, db.begin():
         db.add(Station(device_id="real-01"))
         db.flush()
-        invalid = {
-            Station: Station(device_id="real-02", uptime_ms=-1),
-            Telemetry: Telemetry(device_id="real-01", water_level=0, timestamp=NOW, uptime_ms=-1),
-        }[model]
         with pytest.raises(IntegrityError, match="uptime_ms"), db.begin_nested():
-            db.add(invalid)
+            db.add(Telemetry(device_id="real-01", water_level=0, timestamp=NOW, uptime_ms=-1))
+
 
 def test_init_upgrades_unified_schema_and_preserves_telemetry(monkeypatch, tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")

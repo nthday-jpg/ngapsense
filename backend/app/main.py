@@ -1,35 +1,27 @@
 import logging
 from contextlib import ExitStack, asynccontextmanager
-from typing import Annotated
 
 import psycopg
-from fastapi import Depends, FastAPI, Request
-from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
 from app.core.config import get_mqtt_config, get_smtp_config
-from app.db.session import get_db, get_engine
+from app.db.session import get_engine
 from app.mqtt import MqttIngestion
 from app.services.email_alerts import EmailAlerts
-from app.services.stations import StationDataNotFound
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app: FastAPI):
     config = get_mqtt_config()
     smtp_config = get_smtp_config()
     # Construct clients at startup without waiting for PostgreSQL or the MQTT broker.
     engine = get_engine()
-    app.state.mqtt = None
-    app.state.alert_email_configured = smtp_config is not None
     with ExitStack() as cleanup:
         cleanup.callback(engine.dispose)
         on_water_alert = None
@@ -41,23 +33,13 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("SMTP is unconfigured; water alerts are stored in PostgreSQL")
         ingestion = MqttIngestion(config, engine, on_water_alert=on_water_alert)
-        cleanup.callback(setattr, app.state, "mqtt", None)
         cleanup.callback(ingestion.stop)
         ingestion.start()
-        app.state.mqtt = ingestion
         yield
 
 
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
 app.include_router(stations_router)
-
-
-@app.exception_handler(RequestValidationError)
-async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
-    if getattr(request.scope.get("route"), "name", None) == "put_water_alert":
-        # Don't echo the invalid input: it may contain a non-JSON float such as infinity.
-        return JSONResponse(status_code=422, content={"detail": "Invalid water alert settings"})
-    return await request_validation_exception_handler(request, error)
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -83,35 +65,5 @@ async def database_error(request: Request, error: SQLAlchemyError) -> JSONRespon
         request.method, route, type(error).__name__, sqlstate or "-",
     )
     if unavailable:
-        content = {"database": "unavailable"} if route == "/health/db" else {"detail": "Database unavailable"}
-        return JSONResponse(status_code=503, content=content)
+        return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
-
-
-@app.exception_handler(StationDataNotFound)
-async def station_data_not_found(_request: Request, error: StationDataNotFound) -> JSONResponse:
-    return JSONResponse(status_code=404, content={"detail": str(error)})
-
-
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.get("/health/mqtt", responses={503: {"description": "MQTT broker disconnected"}})
-async def mqtt_health(request: Request) -> JSONResponse:
-    ingestion = request.app.state.mqtt
-    connected = ingestion is not None and ingestion.connected
-    return JSONResponse(
-        status_code=200 if connected else 503,
-        content={"connected": connected, "subscribed": connected and ingestion.subscribed},
-    )
-
-
-@app.get(
-    "/health/db",
-    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable"}},
-)
-def database_health(db: Annotated[Session, Depends(get_db)]) -> dict[str, str]:
-    db.execute(text("SELECT 1"))
-    return {"database": "connected"}

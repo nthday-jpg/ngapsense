@@ -1,7 +1,7 @@
 #ifndef RAIN_SENSOR_H
 #define RAIN_SENSOR_H
 
-#include "sensor_health.h"
+#include <Arduino.h>
 
 // Wokwi has no rain gauge part, so a tipping-bucket gauge is emulated with a
 // pushbutton: one press = one bucket tip. A real tipping bucket closes a reed
@@ -18,6 +18,7 @@ const float RAIN_MM_PER_TIP = 0.2794f;
 
 // Ignore further falling edges within 50 ms of an accepted tip.
 const unsigned long RAIN_DEBOUNCE_MS = 50UL;
+const unsigned long RAIN_STUCK_MS = 300000UL;
 
 // Rainfall rate is measured over this trailing window.
 const unsigned long RAIN_RATE_WINDOW_MS = 60000UL;
@@ -61,7 +62,7 @@ inline void setupRainSensor() {
   pinMode(RAIN_PIN, INPUT_PULLUP);
   rainPinState = digitalRead(RAIN_PIN);
   rainPinChangedAt = millis();
-  // Track both edges to diagnose how long the contact stays closed.
+  // Track both edges to determine how long the contact stays closed.
   attachInterrupt(digitalPinToInterrupt(RAIN_PIN), onRainPinChange, CHANGE);
 }
 
@@ -83,10 +84,14 @@ inline bool readRainSensor(float &totalMm, float &rateMmH) {
   unsigned long changedAt = rainPinChangedAt;
   portEXIT_CRITICAL(&rainMux);
 
-  recordRainPinState(pinState, changedAt, now);
+  // Latch a stuck contact until it opens, including across millis() wraparound.
+  static bool stuck = false;
+  static unsigned long lowSince = 0;
+  stuck = pinState == LOW && ((stuck && changedAt == lowSince) || now - changedAt >= RAIN_STUCK_MS);
+  lowSince = changedAt;
   totalMm = totalTips * RAIN_MM_PER_TIP;
   rateMmH = recentTips * RAIN_MM_PER_TIP * (3600000.0f / RAIN_RATE_WINDOW_MS);
-  return !rainHealth.stuck;
+  return !stuck;
 }
 
 #endif

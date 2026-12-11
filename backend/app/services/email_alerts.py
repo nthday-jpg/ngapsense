@@ -15,7 +15,7 @@ SMTP_TIMEOUT = 5
 def send_alert(config: SmtpConfig, alert: WaterThresholdCrossing) -> None:
     message = EmailMessage()
     message["Subject"] = "NgậpSense: Mực nước vượt ngưỡng"
-    message["From"] = config.sender
+    message["From"] = config.username
     message["To"] = config.recipient
     message.set_content(
         f"Trạm: {alert.device_id}\n"
@@ -23,16 +23,9 @@ def send_alert(config: SmtpConfig, alert: WaterThresholdCrossing) -> None:
         f"Ngưỡng cảnh báo: {alert.threshold_cm:g} cm\n"
         f"Thời điểm nhận số đo (UTC): {alert.timestamp.isoformat()}\n"
     )
-    tls = ssl.create_default_context()
-    if config.security == "ssl":
-        connection = smtplib.SMTP_SSL(config.host, config.port, timeout=SMTP_TIMEOUT, context=tls)
-    else:
-        connection = smtplib.SMTP(config.host, config.port, timeout=SMTP_TIMEOUT)
-    with connection as smtp:
-        if config.security == "starttls":
-            smtp.starttls(context=tls)
-        if config.username is not None:
-            smtp.login(config.username, config.password)
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.login(config.username, config.password)
         smtp.send_message(message)
 
 

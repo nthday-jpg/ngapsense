@@ -17,16 +17,6 @@ def test_water_alert_form_saves_per_station_and_can_disable(dashboard):
     assert not app.exception
 
 
-def overview(app, element):
-    grid = next(node.proto.body for node in app.get("html") if node.proto.body.startswith('<dl class="dashboard-kpis">'))
-    return [node.text for node in ElementTree.fromstring(grid).findall(f"./div/dd/{element}")]
-
-
-def bounds(url):
-    params = parse_qs(url.query)
-    return datetime.fromisoformat(params["start"][0]), datetime.fromisoformat(params["end"][0])
-
-
 def test_live_poll_does_not_reload_water_alert_settings(dashboard):
     app, state, requests = dashboard
     app.run()

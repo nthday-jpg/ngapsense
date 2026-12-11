@@ -36,7 +36,3 @@ def render_water_alert(station_ids: list[str]) -> None:
             st.error(f"Không lưu được ngưỡng cảnh báo. {error.user_message}")
 
     st.caption(f"Ngưỡng đang áp dụng: {saved:g} cm." if saved is not None else "Chưa bật ngưỡng cho trạm này.")
-    if settings["email_configured"]:
-        st.caption("Đã cấu hình SMTP. Hệ thống thử gửi email khi mực nước vượt ngưỡng. Khi nước xuống bằng hoặc dưới ngưỡng, đợt vượt ngưỡng tiếp theo sẽ tạo cảnh báo mới.")
-    else:
-        st.caption("Chưa cấu hình tài khoản và địa chỉ nhận email trong .env. Cảnh báo vẫn được lưu trên web.")

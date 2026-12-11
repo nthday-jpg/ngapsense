@@ -6,21 +6,16 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.config import MqttConfig
+from app.core.config import DEMO_PREFIX, MqttConfig
 from app.models.tables import Alert, Base, Station, Telemetry
-from app.schemas.mqtt import MAX_PAYLOAD_BYTES
-from app.services import stations
-from app.services.ingestion import ingest_message
+from app.services.ingestion import MAX_PAYLOAD_BYTES, ingest_message
 
 DEVICE = "esp32-test"
 RECEIVED = datetime(2026, 12, 8, tzinfo=UTC)
 SETTINGS = MqttConfig(topic_root="lab/ngapsense")
 PREFIX = f"lab/ngapsense/{DEVICE}"
 READING = dict(device_id=DEVICE, water_level=25.4, rain_mm=12.57, rain_rate=16.76, rssi=-55, uptime_ms=120000)
-HEARTBEAT = dict(
-    device_id=DEVICE, online=True, fw="0.1.0", uptime_ms=120000, rssi=-55,
-    sensors={"water_level": "HEALTHY", "rain": "HEALTHY"},
-)
+HEARTBEAT = {"online": True}
 
 
 @pytest.fixture
@@ -49,8 +44,7 @@ def test_valid_telemetry_creates_station_and_one_record(engine, changes):
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
         assert station.mqtt_online is False
-        assert station.last_heartbeat_at is station.status_at is station.rssi is station.uptime_ms is None
-        assert station.water_sensor_status is station.rain_sensor_status is None
+        assert station.last_heartbeat_at is None
         record = db.scalars(select(Telemetry)).one()
         assert record.timestamp.replace(tzinfo=UTC) == RECEIVED
         assert {key: getattr(record, key) for key in expected} == expected
@@ -86,21 +80,18 @@ def test_invalid_json_and_missing_measurements_do_not_create_station(engine, pay
 
 def test_duplicate_json_keys_use_the_last_value(engine):
     send(engine, b'{"water_level":25,"water_level":90,"rain_mm":0,"rain_rate":0}')
-    send(engine, b'{"online":true,"sensors":{"rain":"HEALTHY","rain":"ERROR"}}', topic=f"{PREFIX}/status")
+    send(engine, b'{"online":false,"online":true}', topic=f"{PREFIX}/status")
     with Session(engine) as db:
-        assert db.get_one(Station, DEVICE).rain_sensor_status == "ERROR"
+        assert db.get_one(Station, DEVICE).mqtt_online is True
         assert db.scalars(select(Telemetry)).one().water_level == 90
 
 
-def test_unknown_metadata_does_not_override_known_fields(engine):
+def test_backend_supplies_timestamp_and_ignores_unknown_metadata(engine):
     send(engine, READING | {"timestamp": "ignored", "metadata": {"label": "lab"}})
-    send(engine, HEARTBEAT | {
-        "mqtt_online": False,
-        "sensors": HEARTBEAT["sensors"] | {"battery": "future_state"},
-    }, topic=f"{PREFIX}/status")
+    send(engine, HEARTBEAT | {"mqtt_online": False}, topic=f"{PREFIX}/status")
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is True and station.rain_sensor_status == "HEALTHY"
+        assert station.mqtt_online is True
         record = db.scalars(select(Telemetry)).one()
         assert record.timestamp.replace(tzinfo=UTC) == RECEIVED and record.water_level == READING["water_level"]
 
@@ -108,10 +99,15 @@ def test_unknown_metadata_does_not_override_known_fields(engine):
 @pytest.mark.parametrize("topic", [
     "ngapsense/esp32-test/telemetry", "lab/ngapsense/../status", "lab/ngapsense/bad id/status",
     f"lab/ngapsense/{'x' * 129}/status", "lab/ngapsense/nested/station/status",
+    f"lab/ngapsense/{DEMO_PREFIX}0123456789/status",
+    f"lab/ngapsense/{DEMO_PREFIX}0123456789/telemetry",
     f"{PREFIX}/telemetry/extra", f"{PREFIX}/alert", f"{PREFIX}/cmd/ack", "lab/ngapsense//status",
 ])
 def test_unsubscribed_or_malformed_topics_are_ignored(engine, topic):
-    send(engine, {"online": True} if topic.endswith("/status") else READING, topic=topic)
+    payload = HEARTBEAT if topic.endswith("/status") else {
+        field: value for field, value in READING.items() if field != "device_id"
+    }
+    send(engine, payload, topic=topic)
     with Session(engine) as db:
         assert db.scalar(select(Station)) is None
 
@@ -161,10 +157,6 @@ def test_failed_insert_rolls_back_new_station_and_next_message_succeeds(engine, 
 
 @pytest.mark.parametrize("changes", [
     {"online": 1}, {"online": "true"}, {"device_id": "other"}, {"device_id": None},
-    {"fw": 1}, {"fw": "embedded\x00nul"}, {"fw": "\ud800"},
-    {"uptime_ms": 2**63}, {"rssi": 2**31},
-    {"sensors": []}, {"sensors": {"water_level": "healthy"}},
-    {"sensors": {"water_level": False}}, {"sensors": {"rain": "DEGRADED"}},
 ])
 def test_invalid_status_is_rejected_before_creating_station(engine, changes):
     send(engine, HEARTBEAT | changes, topic=f"{PREFIX}/status")
@@ -173,33 +165,13 @@ def test_invalid_status_is_rejected_before_creating_station(engine, changes):
 
 
 def test_status_requires_online(engine):
-    send(engine, {"fw": "0.1.0"}, topic=f"{PREFIX}/status")
+    send(engine, {}, topic=f"{PREFIX}/status")
     with Session(engine) as db:
         assert db.scalar(select(Station)) is None
 
 
-def test_null_status_metadata_preserves_values_and_live_heartbeat(engine):
-    topic = f"{PREFIX}/status"
-    send(engine, HEARTBEAT, topic=topic)
-    later = RECEIVED + timedelta(seconds=30)
-    send(engine, {"online": True, "fw": None, "rssi": None, "uptime_ms": None, "sensors": None},
-         topic=topic, at=later)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.last_heartbeat_at == later.replace(tzinfo=None)
-        assert (station.fw, station.rssi, station.uptime_ms) == ("0.1.0", -55, 120000)
-        assert station.rain_sensor_status == station.water_sensor_status == "HEALTHY"
-
-    send(engine, {"online": False, "sensors": {"water_level": None, "rain": "ERROR"}}, topic=topic)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert not station.mqtt_online
-        assert station.last_heartbeat_at == later.replace(tzinfo=None)
-        assert (station.water_sensor_status, station.rain_sensor_status) == ("HEALTHY", "ERROR")
-
-
 @pytest.mark.parametrize("retained", [False, True])
-def test_last_will_preserves_heartbeat_metadata_and_telemetry(engine, retained):
+def test_last_will_preserves_heartbeat_and_telemetry(engine, retained):
     topic = f"{PREFIX}/status"
     send(engine, HEARTBEAT, topic=topic)
     later = RECEIVED + timedelta(seconds=20)
@@ -209,60 +181,33 @@ def test_last_will_preserves_heartbeat_metadata_and_telemetry(engine, retained):
         station = db.get_one(Station, DEVICE)
         assert station.mqtt_online is False
         assert station.last_heartbeat_at == RECEIVED.replace(tzinfo=None)
-        assert station.status_at == (RECEIVED if retained else later).replace(tzinfo=None)
-        assert (station.fw, station.rssi, station.uptime_ms) == ("0.1.0", -55, 120000)
-        assert station.water_sensor_status == station.rain_sensor_status == "HEALTHY"
         assert db.scalars(select(Telemetry)).one().device_id == DEVICE
 
 
-def test_online_replay_can_create_station_and_fill_missing_metadata_without_time(engine):
-    topic = f"{PREFIX}/status"
-    send(engine, {"online": True, "fw": "old"}, topic=topic, retained=True)
+def test_retained_online_can_discover_a_station_without_marking_it_online(engine):
+    send(engine, HEARTBEAT, topic=f"{PREFIX}/status", retained=True)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
-        assert station.fw == "old"
         assert station.mqtt_online is False
-        assert station.status_at is station.last_heartbeat_at is None
-    send(engine, {"online": True, "fw": "live"}, topic=topic)
-    send(engine, HEARTBEAT | {"fw": "old"}, topic=topic, retained=True, at=RECEIVED + timedelta(seconds=120))
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert (station.fw, station.rssi) == ("live", -55)
-        assert station.last_heartbeat_at == station.status_at == RECEIVED.replace(tzinfo=None)
+        assert station.last_heartbeat_at is None
 
 
-def test_live_status_renews_heartbeat_and_retained_replay_cannot_restore_offline(engine, monkeypatch):
+def test_live_status_renews_heartbeat_and_retained_replay_cannot_restore_offline(engine):
     topic = f"{PREFIX}/status"
-    send(engine, {"online": True, "fw": "0.1.0"}, topic=topic)
+    send(engine, HEARTBEAT, topic=topic)
     second = RECEIVED + timedelta(seconds=30)
+    send(engine, HEARTBEAT, topic=topic, at=second)
+    later = second + timedelta(seconds=80)
+    send(engine, READING, at=later)
+    send(engine, HEARTBEAT, topic=topic, retained=True, at=later)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
         assert station.mqtt_online is True
-        assert station.last_heartbeat_at == station.status_at == RECEIVED.replace(tzinfo=None)
-    send(engine, HEARTBEAT, topic=topic, at=second)
-    send(engine, {"online": True, "sensors": {"water_level": "DEGRADED"}}, topic=topic, at=second)
-    send(engine, READING | {"rssi": -33}, at=second + timedelta(seconds=60))
-    send(engine, HEARTBEAT, topic=topic, retained=True, at=second + timedelta(seconds=80))
+        assert station.last_heartbeat_at == second.replace(tzinfo=None)
 
-    class Clock(datetime):
-        now_value = second + timedelta(seconds=89)
-
-        @classmethod
-        def now(cls, tz=None):
-            return cls.now_value.astimezone(tz)
-
-    monkeypatch.setattr(stations, "datetime", Clock)
-    with Session(engine) as db:
-        assert db.scalar(select(stations._current_online())) is True
-        Clock.now_value += timedelta(seconds=1)
-        assert db.scalar(select(stations._current_online())) is False
-
-    send(engine, {"online": False}, topic=topic, at=Clock.now_value)
-    send(engine, HEARTBEAT | {"fw": "stale", "rssi": -10}, topic=topic, retained=True, at=Clock.now_value)
+    send(engine, {"online": False}, topic=topic, at=later)
+    send(engine, HEARTBEAT, topic=topic, retained=True, at=later)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
         assert station.mqtt_online is False
-        assert station.status_at == Clock.now_value.replace(tzinfo=None)
         assert station.last_heartbeat_at == second.replace(tzinfo=None)
-        assert (station.fw, station.rssi, station.uptime_ms) == ("0.1.0", -55, 120000)
-        assert (station.water_sensor_status, station.rain_sensor_status) == ("DEGRADED", "HEALTHY")

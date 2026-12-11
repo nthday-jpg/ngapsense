@@ -7,17 +7,13 @@
 #include "config.h"
 
 constexpr size_t TELEMETRY_PAYLOAD_SIZE = 200;
-constexpr size_t HEALTH_PAYLOAD_SIZE = 256;
+constexpr char ONLINE_STATUS[] = "{\"online\":true}";
 
 // PubSubClient reserves up to five header bytes and two for the topic length.
 static_assert(MQTT_PACKET_BUFFER_SIZE >=
                   MQTT_MAX_HEADER_SIZE + 2 + sizeof(TOPIC_TELEMETRY) - 1 +
                       TELEMETRY_PAYLOAD_SIZE - 1,
               "MQTT packet buffer cannot hold telemetry");
-static_assert(MQTT_PACKET_BUFFER_SIZE >=
-                  MQTT_MAX_HEADER_SIZE + 2 + sizeof(TOPIC_STATUS) - 1 +
-                      HEALTH_PAYLOAD_SIZE - 1,
-              "MQTT packet buffer cannot hold heartbeat");
 
 inline void setupMqtt(PubSubClient &client,
                       void (*callback)(char *, uint8_t *, unsigned int)) {
@@ -60,8 +56,7 @@ inline bool ensureMqtt(PubSubClient &client) {
   }
 
   Serial.println(" connected");
-  if (!client.publish(TOPIC_STATUS,
-                      "{\"online\":true,\"fw\":\"" FIRMWARE_VERSION "\"}", true)) {
+  if (!client.publish(TOPIC_STATUS, ONLINE_STATUS, true)) {
     Serial.println("MQTT online announcement failed");
   }
   if (!client.subscribe(TOPIC_CMD)) {
@@ -115,35 +110,6 @@ inline bool publishTelemetry(PubSubClient &client,
   }
 
   return client.publish(TOPIC_TELEMETRY, payload, false);
-}
-
-// Publish the retained status topic with one health status per sensor.
-inline bool publishHealth(PubSubClient &client, const char *waterStatus,
-                          const char *rainStatus, int rssi,
-                          unsigned long uptimeMs) {
-  if (!client.connected()) {
-    return false;
-  }
-
-  char payload[HEALTH_PAYLOAD_SIZE];
-  int written = snprintf(
-      payload,
-      sizeof(payload),
-      "{\"device_id\":\"%s\",\"online\":true,\"fw\":\"" FIRMWARE_VERSION
-      "\",\"uptime_ms\":%lu,\"rssi\":%d,"
-      "\"sensors\":{\"water_level\":\"%s\",\"rain\":\"%s\"}}",
-      DEVICE_ID,
-      uptimeMs,
-      rssi,
-      waterStatus,
-      rainStatus);
-
-  if (written < 0 || written >= static_cast<int>(sizeof(payload))) {
-    Serial.println("Health payload too large");
-    return false;
-  }
-
-  return client.publish(TOPIC_STATUS, payload, true);
 }
 
 #endif

@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 from contextlib import redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from time import monotonic, sleep
@@ -125,14 +125,13 @@ def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, ca
             assert "SQLSTATE 55P03" in caplog.text
             assert blocker.scalar(select(Station).where(Station.device_id == device)) is None
         with postgres_engine.connect() as connection:
-            # A table lock can block a station read while the health query still completes.
+            # The dashboard returns a temporary error while the table is locked.
             connection.execute(text("LOCK TABLE stations IN ACCESS EXCLUSIVE MODE"))
             response = api.get("/dashboard")
             assert (response.status_code, response.json()) == (503, {"detail": "Database unavailable"})
-            assert api.get("/health/db").json() == {"database": "connected"}
         assert postgres_engine.pool.checkedout() == 0
         ingest_message(postgres_engine, config, topic, payload, retained=False, received_at=datetime.now(UTC))
-        assert api.get(f"/stations/{device}/latest").json()["reading"]["water_level"] == 5
+        assert api.get("/dashboard").json()[0]["reading"]["water_level"] == 5
         with postgres_engine.connect() as connection:
             assert connection.scalar(select(Telemetry.water_level).where(Telemetry.device_id == device)) == 5
 
@@ -151,36 +150,27 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     topic = "ngapsense/after-upgrade/telemetry"
     payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
     with TestClient(app) as api:
-        assert api.get("/health").status_code == 200
-        assert api.get("/stations").json()["items"][0]["device_id"] == "existing"
-        assert api.get("/health/db").json() == {"database": "connected"}
+        assert api.get("/dashboard").json()[0]["device_id"] == "existing"
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert "SQLSTATE 42P01" in caplog.text and init_db.SCHEMA_INIT_COMMAND in caplog.text
-        assert api.get("/stations/after-upgrade/latest").status_code == 404
+        assert [station["device_id"] for station in api.get("/dashboard").json()] == ["existing"]
 
         init_db.main()
         init_db.main()
         assert "water_alert_rules" in inspect(engine).get_table_names()
-        assert api.get("/health/db").json() == {"database": "connected"}
-        assert api.get("/stations/existing/latest").json()["reading"]["water_level"] == 11
+        assert api.get("/dashboard").json()[0]["reading"]["water_level"] == 11
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
-        assert api.get("/stations/after-upgrade/latest").json()["reading"]["water_level"] == 12
+        assert [station["reading"]["water_level"] for station in api.get("/dashboard").json()] == [12, 11]
 
 
-def test_missing_telemetry_does_not_prevent_station_list_or_status(empty_postgres_engine):
-    engine = empty_postgres_engine
-    Base.metadata.create_all(engine, tables=[table for table in Base.metadata.sorted_tables if table is not Telemetry.__table__])
-    with Session(engine) as db, db.begin():
-        db.add(Station(device_id="existing"))
-
-    with TestClient(app) as api:
-        health = api.get("/health/db")
-        assert health.status_code == 200
-        assert health.json() == {"database": "connected"}
-        assert api.get("/stations").status_code == 200
-        assert api.get("/stations/existing/status").status_code == 200
-        assert api.get("/stations/existing/latest").status_code == 500
-        assert api.get("/dashboard").status_code == 500
+def test_init_creates_current_station_columns(empty_postgres_engine):
+    init_db.main()
+    schema = inspect(empty_postgres_engine)
+    assert set(schema.get_table_names()) == set(Base.metadata.tables)
+    assert {column["name"] for column in schema.get_columns("stations")} == {
+        "device_id", "mqtt_online", "last_heartbeat_at",
+    }
+    assert next(column["type"].timezone for column in schema.get_columns("telemetry") if column["name"] == "timestamp")
 
 
 def test_dashboard_query_count_on_postgresql(postgres_engine):
@@ -191,7 +181,7 @@ def test_dashboard_query_count_on_postgresql(postgres_engine):
         statements.append(statement)
 
     with TestClient(app) as api:
-        assert api.get("/dashboard").json() == {"items": []}
+        assert api.get("/dashboard").json() == []
         for count_stations in (1, 4, 12, 48):
             with Session(engine) as db, db.begin():
                 profiles = load_demo_stations(db, count_stations)
@@ -204,19 +194,19 @@ def test_dashboard_query_count_on_postgresql(postgres_engine):
             finally:
                 event.remove(engine, "before_cursor_execute", count)
             assert response.status_code == 200
-            items = response.json()["items"]
+            items = response.json()
             assert len(items) == count_stations
             assert all(item["reading"] is not None and not item["online"] for item in items)
             assert len(statements) == 1
             statements.clear()
 
 
-def test_dashboard_agrees_with_station_details_and_keeps_latest_nulls(postgres_engine):
+def test_dashboard_connectivity_and_latest_match_history(postgres_engine):
     now = datetime.now(UTC)
     with Session(postgres_engine) as db, db.begin():
         db.add_all([
             Station(device_id="empty"),
-            Station(device_id="live", mqtt_online=True, last_heartbeat_at=now, status_at=now),
+            Station(device_id="live", mqtt_online=True, last_heartbeat_at=now),
             Station(device_id="expired", mqtt_online=True, last_heartbeat_at=now - timedelta(seconds=90)),
             Station(device_id="last-will", mqtt_online=False, last_heartbeat_at=now),
         ])
@@ -231,21 +221,22 @@ def test_dashboard_agrees_with_station_details_and_keeps_latest_nulls(postgres_e
     with TestClient(app) as api:
         response = api.get("/dashboard")
         assert response.status_code == 200
-        items = response.json()["items"]
-        summaries = api.get("/stations").json()["items"]
-        assert [item["device_id"] for item in items] == [station["device_id"] for station in summaries]
-        for item, summary in zip(items, summaries, strict=True):
-            path = f"/stations/{item['device_id']}"
-            status = api.get(f"{path}/status").json()
-            assert item == status | {"reading": api.get(f"{path}/latest").json()["reading"]}
-            assert {field: item[field] for field in summary} == summary
+        items = response.json()
+        assert [item["device_id"] for item in items] == ["empty", "expired", "last-will", "live"]
+        # Both offsets refer to the same UTC instant. The latest timestamp tie goes to the larger ID.
+        vietnam = timezone(timedelta(hours=7))
+        bounds = {"start": now.astimezone(vietnam).isoformat(), "end": now.isoformat()}
+        history = api.get("/stations/last-will/history", params=bounds).json()
+        assert len(history) == 2
+        assert items[2]["reading"] == history[-1]
+        assert datetime.fromisoformat(history[-1]["timestamp"]) == now
 
     by_id = {item["device_id"]: item for item in items}
     assert by_id["empty"]["reading"] is None
     assert not by_id["expired"]["online"]
     assert by_id["live"]["online"]
     assert by_id["live"]["reading"]["water_level"] == 0
-    assert by_id["live"]["timestamp"] != by_id["live"]["reading"]["timestamp"]
+    assert by_id["live"]["last_heartbeat_at"] != by_id["live"]["reading"]["timestamp"]
     assert not by_id["last-will"]["online"]
     assert by_id["last-will"]["reading"]["water_level"] is None
     assert by_id["last-will"]["reading"]["rain_mm"] == 0

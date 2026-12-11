@@ -6,7 +6,7 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from dotenv import dotenv_values
 
-from app.core.config import ENV_FILE, MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, get_mqtt_config
+from app.core.config import ENV_FILE, get_mqtt_config
 
 
 def on_connect(client, _userdata, _flags, reason_code, _properties):
@@ -31,15 +31,9 @@ def main():
     device_id = os.getenv("MQTT_DEVICE_ID")
     if device_id is None:
         device_id = dotenv_values(ENV_FILE).get("MQTT_DEVICE_ID") or "esp32-01-7f3a9c"
-    if len(device_id) > MQTT_DEVICE_ID_MAX_LENGTH or device_id in {".", ".."} or not MQTT_TOPIC_SEGMENT.fullmatch(device_id):
-        raise SystemExit("Set a single valid MQTT_DEVICE_ID.")
     prefix = f"{config.topic_root}/{device_id}"
     topics = [(f"{prefix}/telemetry", 0), (f"{prefix}/status", 1)]
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ngapsense-debug-{uuid4().hex}", userdata=topics)
-    if config.username is not None:
-        client.username_pw_set(config.username, config.password)
-    if config.tls:
-        client.tls_set()
     client.on_connect = on_connect
     client.on_subscribe = on_subscribe
     client.on_message = on_message

@@ -3,7 +3,6 @@
 import argparse
 import math
 import random
-import re
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from time import monotonic, sleep
@@ -13,17 +12,15 @@ from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.enums import RainSensorHealth, WaterSensorHealth
+from app.core.config import DEMO_PREFIX
 from app.db.session import get_engine
 from app.models.tables import Station, Telemetry
 from app.services.stations import HEARTBEAT_TIMEOUT
 from app.services.water_alerts import evaluate_readings
 
-DEMO_ID = re.compile(r"demo-esp32-[0-9a-f]{10}")
-DEMO_FW = "demo-sim"
 DEMO_LOCK = int.from_bytes(b"NGAPDEMO", "big")
 SAMPLE_SECONDS = 5
-STATUS_SECONDS = 30
+HEARTBEAT_SECONDS = 30
 RAIN_TIP_MM = 0.2794
 RAIN_WINDOW = timedelta(seconds=60)
 
@@ -72,8 +69,10 @@ class DemoStation:
 
 
 def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
-    known_ids = db.scalars(select(Station.device_id).where(Station.fw == DEMO_FW).order_by(Station.device_id))
-    device_ids = [device_id for device_id in known_ids if DEMO_ID.fullmatch(device_id)][:count]
+    device_ids = db.scalars(
+        select(Station.device_id).where(Station.device_id.startswith(DEMO_PREFIX))
+        .order_by(Station.device_id).limit(count)
+    ).all()
     active = db.scalar(select(Station.device_id).where(
         Station.device_id.in_(device_ids), Station.mqtt_online,
         Station.last_heartbeat_at > datetime.now(UTC) - HEARTBEAT_TIMEOUT,
@@ -89,20 +88,20 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
         )
         profiles.append(DemoStation(device_id, latest))
     for _ in range(count - len(profiles)):
-        device_id = f"demo-esp32-{uuid4().hex[:10]}"
-        db.add(Station(device_id=device_id, fw=DEMO_FW))
+        device_id = f"{DEMO_PREFIX}{uuid4().hex[:10]}"
+        db.add(Station(device_id=device_id))
         profiles.append(DemoStation(device_id, None))
     return profiles
 
 
 def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, heartbeat: bool) -> None:
     device_ids = [profile.device_id for profile in profiles]
-    # Keep a concurrent status update from changing a station's demo marker mid-batch.
+    # Check the namespace before writing and lock the station rows for the batch.
     demo_ids = db.scalars(select(Station.device_id).where(
-        Station.device_id.in_(device_ids), Station.fw == DEMO_FW,
+        Station.device_id.in_(device_ids), Station.device_id.startswith(DEMO_PREFIX),
     ).order_by(Station.device_id).with_for_update(key_share=True)).all()
     if len(demo_ids) != len(device_ids):
-        raise RuntimeError("A simulator station is missing or no longer marked as a demo station.")
+        raise RuntimeError("A simulator station is missing or outside the demo namespace.")
 
     rows = [profile.sample(now) for profile in profiles]
     db.execute(insert(Telemetry), rows)
@@ -110,10 +109,7 @@ def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, he
         db.execute(update(Station), [
             {
                 "device_id": row["device_id"], "mqtt_online": True,
-                "last_heartbeat_at": now, "status_at": now,
-                "rssi": row["rssi"], "uptime_ms": row["uptime_ms"],
-                "water_sensor_status": WaterSensorHealth.HEALTHY,
-                "rain_sensor_status": RainSensorHealth.HEALTHY,
+                "last_heartbeat_at": now,
             }
             for row in rows
         ])
@@ -131,19 +127,19 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
             profiles = load_demo_stations(db, count)
         print(f"Feeding {count} demo stations every {SAMPLE_SECONDS} seconds. Press Ctrl+C to stop.", flush=True)
         next_sample = started = monotonic()
-        next_status = started
+        next_heartbeat = started
         deadline = started + seconds if seconds is not None else math.inf
         batches = 0
         while next_sample < deadline:
             sleep(max(0.0, next_sample - monotonic()))
             now = datetime.now(UTC)
-            heartbeat = monotonic() >= next_status
+            heartbeat = monotonic() >= next_heartbeat
             with Session(connection) as db, db.begin():
                 write_samples(db, profiles, now, heartbeat=heartbeat)
             batches += 1
             if heartbeat:
                 print(f"{now.isoformat(timespec='seconds')} · {batches * count} readings stored", flush=True)
-                next_status = monotonic() + STATUS_SECONDS
+                next_heartbeat = monotonic() + HEARTBEAT_SECONDS
             next_sample = max(next_sample + SAMPLE_SECONDS, monotonic())
         sleep(max(0.0, deadline - monotonic()))
     finally:
@@ -151,8 +147,8 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
             if profiles and not connection.invalidated:
                 with connection.begin():
                     connection.execute(update(Station).where(
-                        Station.device_id.in_([profile.device_id for profile in profiles]), Station.fw == DEMO_FW,
-                    ).values(mqtt_online=False, status_at=datetime.now(UTC)))
+                        Station.device_id.in_([profile.device_id for profile in profiles]), Station.device_id.startswith(DEMO_PREFIX),
+                    ).values(mqtt_online=False))
         finally:
             if not connection.invalidated:
                 with connection.begin():

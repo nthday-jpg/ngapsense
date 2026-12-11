@@ -4,7 +4,6 @@
 #include "config.h"
 #include "wifi_connection.h"
 #include "mqtt_connection.h"
-#include "sensor_health.h"
 #include "water_sensor.h"
 #include "rain_sensor.h"
 #include "servo_control.h"
@@ -14,7 +13,7 @@ PubSubClient mqttClient(netClient);
 
 unsigned long lastSensorRead = 0;
 unsigned long lastTelemetry = 0;
-unsigned long lastHealth = 0;
+unsigned long lastHeartbeat = 0;
 // Store every read attempt, including failures.
 float waterLevel = WATER_LEVEL_NO_ECHO;
 
@@ -60,8 +59,15 @@ void loop() {
   unsigned long now = millis();
   bool sensorDue = now - lastSensorRead >= SENSOR_INTERVAL_MS;
   bool telemetryDue = now - lastTelemetry >= TELEMETRY_INTERVAL_MS;
-  bool healthDue = mqttConnected &&
-                   (!wasConnected || now - lastHealth >= HEALTH_INTERVAL_MS);
+  if (mqttConnected && !wasConnected) {
+    lastHeartbeat = now;  // The retained announcement was just sent.
+  }
+  if (mqttConnected && now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    lastHeartbeat = now;
+    if (!mqttClient.publish(TOPIC_STATUS, ONLINE_STATUS, true)) {
+      Serial.println("MQTT heartbeat publish failed");
+    }
+  }
 
   // Consume the slot even when disconnected, both readings are invalid, or
   // publish fails.
@@ -72,10 +78,9 @@ void loop() {
   if (sensorDue) {
     lastSensorRead = now;
     waterLevel = readWaterLevel();
-    recordWaterReading(waterLevel, millis());
   }
 
-  if (sensorDue || (telemetryDue && mqttConnected) || healthDue) {
+  if (sensorDue || (telemetryDue && mqttConnected)) {
     float rainTotal;
     float rainRate;
     bool rainAvailable = readRainSensor(rainTotal, rainRate);
@@ -100,20 +105,6 @@ void loop() {
         Serial.print("Water level: ");
         Serial.print(waterLevel, 2);
         Serial.println(" cm");
-      }
-    }
-
-    if (healthDue) {
-      lastHealth = now;
-      const char *waterStatus = waterHealthStatus(now);
-      const char *rainStatus = rainHealthStatus();
-      if (publishHealth(mqttClient, waterStatus, rainStatus, WiFi.RSSI(), now)) {
-        Serial.print("Health report sent (QoS 0): water=");
-        Serial.print(waterStatus);
-        Serial.print(", rain=");
-        Serial.println(rainStatus);
-      } else {
-        Serial.println("Health report publish failed");
       }
     }
 

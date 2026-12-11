@@ -14,6 +14,7 @@ NOW = datetime(2026, 12, 7, 6, 10, tzinfo=UTC)
 
 def sample(timestamp, water_level=None, rain_mm=None, rain_rate=None):
     return {
+        "device_id": "station-1",
         "timestamp": f"2026-12-07T{timestamp}Z",
         "water_level": water_level,
         "rain_mm": rain_mm,
@@ -60,8 +61,7 @@ def dashboard(api, monkeypatch):
     ]
     state = {
         "stations": snapshots, "clock": 100, "history": READINGS, "latest": LATEST,
-        "latest_by_device": {}, "sensors": {"water_level": None, "rain": None}, "status_timestamp": None,
-        "mqtt": {"connected": False, "subscribed": False}, "database": "connected",
+        "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
     }
     requests = []
@@ -85,36 +85,26 @@ def dashboard(api, monkeypatch):
             raise HTTPError(request.full_url, state["http_errors"][url.path], "", {}, BytesIO())
 
         if url.path == "/dashboard":
-            body = {"items": [
-                station | {
-                    "reading": state["latest_by_device"].get(station["device_id"], state["latest"]),
-                    "fw": "test", "rssi": None, "uptime_ms": None,
-                    "sensors": state["sensors"], "timestamp": state["status_timestamp"],
-                }
-                for station in state["stations"]
-            ]}
+            body = []
+            for station in state["stations"]:
+                device_id = station["device_id"]
+                reading = state["latest_by_device"].get(device_id, state["latest"])
+                body.append(station | {"reading": reading | {"device_id": device_id} if reading is not None else None})
         elif url.path == "/alerts":
-            body = {"items": state["alerts"]}
-        elif url.path == "/health/db":
-            body = {"database": state["database"]}
-            if state["database"] != "connected":
-                raise HTTPError(request.full_url, 503, "", {}, BytesIO(json.dumps(body).encode()))
-        elif url.path == "/health/mqtt":
-            body = state["mqtt"]
-            if not body["connected"]:
-                raise HTTPError(request.full_url, 503, "", {}, BytesIO(json.dumps(body).encode()))
+            body = state["alerts"]
         else:
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":
                 if request.get_method() == "PUT":
                     state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
-                body = {"threshold_cm": state["water_alerts"].get(device), "email_configured": True}
+                body = {"threshold_cm": state["water_alerts"].get(device)}
             elif endpoint == "history":
                 params = parse_qs(url.query)
                 start, end = (datetime.fromisoformat(params[key][0]) for key in ("start", "end"))
-                body = {"device_id": device, "items": [
-                    item for item in state["history"] if start <= datetime.fromisoformat(item["timestamp"]) <= end
-                ]}
+                body = [
+                    item | {"device_id": device}
+                    for item in state["history"] if start <= datetime.fromisoformat(item["timestamp"]) <= end
+                ]
             else:
                 raise AssertionError(url.path)
         return BytesIO(json.dumps(body).encode())

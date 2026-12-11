@@ -1,41 +1,23 @@
+import json
 import logging
+import re
 from datetime import datetime
 
-from pydantic import ValidationError
 from sqlalchemy import Engine
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, MqttConfig
+from app.core.config import DEMO_PREFIX, MqttConfig
 from app.db.init_db import SCHEMA_INIT_COMMAND
 from app.models.tables import Station, Telemetry
-from app.schemas.mqtt import MAX_PAYLOAD_BYTES, StatusPayload, TelemetryPayload
+from app.schemas.stations import StatusPayload
+from app.schemas.telemetry import TelemetryData
 from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
 
 logger = logging.getLogger(__name__)
-
-
-def _apply_status(station: Station, payload: StatusPayload, received_at: datetime, retained: bool) -> None:
-    if not retained:
-        station.status_at = received_at
-        station.mqtt_online = payload.online
-        if payload.online:
-            station.last_heartbeat_at = received_at
-    elif not payload.online:
-        station.mqtt_online = False
-
-    metadata = {
-        "fw": payload.fw,
-        "uptime_ms": payload.uptime_ms,
-        "rssi": payload.rssi,
-        "water_sensor_status": payload.sensors.water_level if payload.sensors else None,
-        "rain_sensor_status": payload.sensors.rain if payload.sensors else None,
-    }
-    for name, value in metadata.items():
-        if value is not None and (not retained or getattr(station, name) is None):
-            setattr(station, name, value)
+MAX_PAYLOAD_BYTES = 4096
+MQTT_DEVICE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
 def ingest_message(
@@ -46,9 +28,9 @@ def ingest_message(
     if (
         not topic.startswith(prefix)
         or kind not in {"telemetry", "status"}
-        or len(device_id) > MQTT_DEVICE_ID_MAX_LENGTH
+        or device_id.startswith(DEMO_PREFIX)
         or device_id in {".", ".."}
-        or not MQTT_TOPIC_SEGMENT.fullmatch(device_id)
+        or not MQTT_DEVICE_ID.fullmatch(device_id)
     ):
         logger.debug("Ignored MQTT message outside the configured ingestion topics")
         return None
@@ -59,35 +41,47 @@ def ingest_message(
         logger.warning("Rejected oversized MQTT %s payload for %s", kind, device_id)
         return None
 
-    schema = TelemetryPayload if kind == "telemetry" else StatusPayload
     try:
-        payload = schema.model_validate_json(raw_payload)
-    except ValidationError:
+        data = json.loads(raw_payload)
+        if not isinstance(data, dict):
+            raise ValueError("MQTT payload must be a JSON object")
+        if data.get("device_id", device_id) != device_id:
+            raise ValueError("MQTT device ID does not match topic")
+        payload: TelemetryData | StatusPayload
+        if kind == "telemetry":
+            data["device_id"] = device_id
+            data["timestamp"] = received_at
+            payload = TelemetryData.model_validate(data)
+        else:
+            payload = StatusPayload.model_validate(data)
+    except (ValueError, RecursionError):
         logger.warning("Rejected invalid MQTT %s payload for %s", kind, device_id)
         return None
 
-    if "device_id" in payload.model_fields_set and payload.device_id != device_id:
-        logger.warning("Rejected MQTT %s with mismatched device_id for %s", kind, device_id)
-        return None
-
-    crossing = None
+    crossing: WaterThresholdCrossing | None = None
     try:
         with Session(engine) as db, db.begin():
             is_status = isinstance(payload, StatusPayload)
             station = db.get(Station, device_id, with_for_update=is_status)
             if station is None:
                 # The primary key also protects concurrent first messages for a station.
-                insert = sqlite_insert if engine.dialect.name == "sqlite" else postgres_insert
-                db.execute(insert(Station).values(device_id=device_id).on_conflict_do_nothing(index_elements=["device_id"]))
-            if isinstance(payload, TelemetryPayload):
-                db.add(Telemetry(device_id=device_id, timestamp=received_at, **payload.model_dump(exclude={"device_id"})))
+                db.execute(
+                    insert(Station).values(device_id=device_id)
+                    .on_conflict_do_nothing(index_elements=[Station.device_id])
+                )
+            if isinstance(payload, TelemetryData):
+                db.add(Telemetry(**payload.model_dump()))
                 # Acquire the telemetry foreign key's station lock before the rule lock.
                 db.flush()
                 crossing = evaluate_reading(db, device_id, payload.water_level, received_at)
             else:
                 if station is None:
                     station = db.get_one(Station, device_id, with_for_update=True)
-                _apply_status(station, payload, received_at, retained)
+                if not payload.online:
+                    station.mqtt_online = False
+                elif not retained:
+                    station.mqtt_online = True
+                    station.last_heartbeat_at = received_at
     except SQLAlchemyError as error:
         # SQL and driver errors can include connection details or parameters.
         sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None

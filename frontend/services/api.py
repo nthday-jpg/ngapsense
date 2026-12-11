@@ -23,7 +23,6 @@ API_ERRORS = {
     "response": "Phản hồi từ backend không đúng định dạng.",
     404: "Backend không tìm thấy dữ liệu được yêu cầu.",
     422: "Backend từ chối dữ liệu không hợp lệ.",
-    503: "Cơ sở dữ liệu tạm thời chưa khả dụng.",
 }
 
 
@@ -37,7 +36,9 @@ class ApiError(Exception):
         return API_ERRORS.get(self.code, "Backend chưa thể trả dữ liệu.")
 
 
-def get_json(path: str, *, method: str = "GET", body: dict | None = None, accept_503: bool = False) -> dict:
+def get_json[Response: (dict, list)](
+    path: str, response_type: type[Response], *, method: str = "GET", body: dict | None = None,
+) -> Response:
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -46,18 +47,14 @@ def get_json(path: str, *, method: str = "GET", body: dict | None = None, accept
         request = Request(API_BASE_URL + path, data=data, headers=headers, method=method)
         if request.type not in {"http", "https"}:
             raise ApiError("url")
-        try:
-            response = urlopen(request, timeout=TIMEOUT_SECONDS)
-        except HTTPError as error:
-            if not (accept_503 and error.code == 503):
-                error.close()
-                raise ApiError(error.code) from None
-            response = error
-        with response:
+        with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             try:
                 result = json.load(response)
             except (json.JSONDecodeError, UnicodeError, RecursionError):
                 raise ApiError("response") from None
+    except HTTPError as error:
+        error.close()
+        raise ApiError(error.code) from None
     except URLError as error:
         raise ApiError("timeout" if isinstance(error.reason, TimeoutError) else "connection") from None
     except TimeoutError:
@@ -66,7 +63,7 @@ def get_json(path: str, *, method: str = "GET", body: dict | None = None, accept
         raise ApiError("url") from None
     except (OSError, HTTPException):
         raise ApiError("interrupted") from None
-    if not isinstance(result, dict):
+    if not isinstance(result, response_type):
         raise ApiError("response")
     return result
 
@@ -76,29 +73,21 @@ def station_path(device_id: str, resource: str) -> str:
 
 
 def get_dashboard() -> list[dict]:
-    return get_json("/dashboard")["items"]
+    return get_json("/dashboard", list)
 
 
 def get_alerts() -> list[dict]:
-    return get_json("/alerts")["items"]
+    return get_json("/alerts", list)
 
 
-def get_mqtt_health() -> dict:
-    return get_json("/health/mqtt", accept_503=True)
-
-
-def get_database_health() -> dict:
-    return get_json("/health/db", accept_503=True)
-
-
-def get_history(device_id: str, start: datetime, end: datetime) -> dict:
+def get_history(device_id: str, start: datetime, end: datetime) -> list[dict]:
     query = urlencode({"start": start.astimezone(UTC).isoformat(), "end": end.astimezone(UTC).isoformat()})
-    return get_json(f"{station_path(device_id, 'history')}?{query}")
+    return get_json(f"{station_path(device_id, 'history')}?{query}", list)
 
 
 def get_water_alert(device_id: str) -> dict:
-    return get_json(station_path(device_id, "water-alert"))
+    return get_json(station_path(device_id, "water-alert"), dict)
 
 
 def save_water_alert(device_id: str, threshold_cm: float | None) -> dict:
-    return get_json(station_path(device_id, "water-alert"), method="PUT", body={"threshold_cm": threshold_cm})
+    return get_json(station_path(device_id, "water-alert"), dict, method="PUT", body={"threshold_cm": threshold_cm})

@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import streamlit as st
 
 from components.alerts import render_alerts
-from components.layout import render_header, render_system_health
+from components.layout import render_header
 from components.overview import render_overview
 from components.stations import render_station_details, render_station_table
 from constants import LIVE_POLL_INTERVAL
@@ -30,8 +30,10 @@ def dashboard(alert_slot) -> None:
         st.rerun()
 
     error = state.dashboard_error
-    render_system_health(connection, state.system_health, error)
-    if error is not None:
+    if error is None:
+        connection.write(":green[● Đã kết nối backend]")
+    else:
+        connection.write(":orange[● Dashboard chưa cập nhật]")
         st.warning(f"Dashboard chưa cập nhật được. {error.user_message}")
         if stations is not None:
             st.caption(f"Đang hiển thị dữ liệu lần cuối lúc {local_time(state.dashboard_updated_at)} (UTC+7).")

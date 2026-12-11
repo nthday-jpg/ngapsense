@@ -5,12 +5,6 @@ import streamlit as st
 
 from utils.formatting import local_time, telemetry_time
 
-SENSOR_HEALTH = {
-    "HEALTHY": ":green[Chưa phát hiện lỗi]",
-    "DEGRADED": ":orange[Hoạt động không ổn định]",
-    "ERROR": ":red[Lỗi cảm biến]",
-    None: "Chưa có thông tin",
-}
 MEASUREMENTS = {
     "water_level": "Mực nước (cm)",
     "rain_mm": "Mưa tích lũy (mm)",
@@ -81,21 +75,16 @@ def render_station_table(
 
 def render_station_details(station: dict, stale: bool) -> None:
     with st.expander(f"Chi tiết trạm · {station['device_id']}"):
-        connection, heartbeat, wifi = st.columns(3)
+        connection, heartbeat, received, wifi = st.columns(4)
         if stale:
             connection.write(f"Trạng thái lần cuối · {'Online' if station['online'] else 'Offline'}")
         else:
             connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
         heartbeat.write("**Heartbeat gần nhất (UTC+7)**")
         heartbeat.caption(local_time(station["last_heartbeat_at"]))
-        rssi = station["rssi"]
+        reading = station["reading"]
+        received.write("**Số đo gần nhất (UTC+7)**")
+        received.caption(local_time(reading["timestamp"] if reading is not None else None))
+        rssi = reading["rssi"] if reading is not None else None
         wifi.write("**Tín hiệu Wi-Fi (RSSI)**")
         wifi.caption("—" if rssi is None else f"{rssi} dBm")
-        st.markdown("**Tình trạng cảm biến**")
-        if station["timestamp"] is not None:
-            st.caption(f"Backend nhận status trực tiếp gần nhất (UTC+7) · {local_time(station['timestamp'])}")
-        st.caption("Chẩn đoán được lưu gần nhất cho từng cảm biến.")
-        water, rain = st.columns(2)
-        sensors = station["sensors"]
-        water.write(f"Mực nước · {SENSOR_HEALTH[sensors['water_level']]}")
-        rain.write(f"Lượng mưa · {SENSOR_HEALTH[sensors['rain']]}")

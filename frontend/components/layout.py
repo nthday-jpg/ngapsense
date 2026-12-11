@@ -2,9 +2,6 @@ from html import escape
 
 import streamlit as st
 
-from services.api import ApiError
-from utils.formatting import local_time
-
 SECTIONS = {
     "overview": "Tổng quan",
     "stations": "Trạm quan trắc",
@@ -26,34 +23,6 @@ def render_header():
         account.markdown("**Quản trị viên**")
         account.caption("Chưa tích hợp đăng nhập")
     return refresh_now, connection
-
-
-def render_system_health(column, health: dict, dashboard_error: ApiError | None) -> None:
-    if dashboard_error is None:
-        column.write(":green[● Đã kết nối backend]")
-    elif isinstance(dashboard_error.code, int):
-        column.warning("Backend phản hồi · Dashboard chưa tải được.")
-    else:
-        column.warning("Backend · Chưa xác nhận kết nối")
-
-    database = health["database"]
-    if database == "unavailable":
-        column.warning("PostgreSQL · Tạm thời chưa khả dụng")
-    else:
-        label = "Truy vấn được" if database == "connected" else "Chưa kiểm tra được"
-        column.caption(f"PostgreSQL · {label}")
-
-    mqtt = health["mqtt"]
-    if mqtt is None:
-        label = "Chưa kiểm tra được"
-    elif not mqtt["connected"]:
-        label = "Chưa kết nối broker"
-    elif not mqtt["subscribed"]:
-        label = "Đã kết nối broker · Chưa xác nhận subscription"
-    else:
-        label = "Đã kết nối broker · Subscription đã được chấp nhận"
-    column.caption(f"MQTT · {label}")
-    column.caption(f"Lần kiểm tra PostgreSQL và MQTT (UTC+7) · {local_time(health['checked_at'])}")
 
 
 def render_sidebar():

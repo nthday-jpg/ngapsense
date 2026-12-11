@@ -21,8 +21,7 @@ def isolated_database_config(monkeypatch, tmp_path):
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
     client.socket.return_value = None
     monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
-    for name in ("SMTP", "SMTP_SSL"):
-        monkeypatch.setattr(smtplib, name, Mock(side_effect=AssertionError("Unexpected SMTP connection")))
+    monkeypatch.setattr(smtplib, "SMTP", Mock(side_effect=AssertionError("Unexpected SMTP connection")))
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]

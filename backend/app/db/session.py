@@ -22,13 +22,12 @@ def get_engine() -> Engine:
         connect_args={"connect_timeout": 3},
         hide_parameters=True,
     )
-    event.listen(engine, "connect", _set_postgresql_timeouts)
+    event.listen(engine, "connect", _set_session_timeouts)
     return engine
 
 
-def _set_postgresql_timeouts(connection: Connection, _record) -> None:
-    # Supavisor can ignore startup options. SET also works through its session pooler.
-    # Apply them outside a transaction so pool rollbacks preserve them.
+def _set_session_timeouts(connection: Connection, _record) -> None:
+    # Session SET works with the Supabase session pooler. Apply it outside a transaction.
     connection.autocommit = True
     try:
         with connection.cursor() as cursor:

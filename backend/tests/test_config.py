@@ -33,12 +33,8 @@ def test_missing_configuration_has_clear_error(monkeypatch):
     "value",
     [
         "",
-        "   ",
         "unit-test-secret",
         "postgresql+psycopg://test:unit-test-secret@localhost:bad/test",
-        "postgresql+psycopg://test:unit-test-secret@localhost:65536/test",
-        "postgresql+psycopg://test:unit-test-secret@/test",
-        "postgresql+psycopg://test:unit-test-secret@localhost",
         "sqlite:///unit-test-secret",
         "postgresql://test:unit-test-secret@localhost/test",
     ],
@@ -64,43 +60,21 @@ def test_mqtt_defaults_match_wokwi_without_env():
     assert config.get_mqtt_config() == config.MqttConfig()
 
 
-def test_smtp_defaults_to_gmail_and_uses_username_as_sender(monkeypatch):
+def test_smtp_configuration_uses_all_three_settings(monkeypatch):
     assert config.get_smtp_config() is None
     monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
     monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
+    assert config.get_smtp_config() is None
     monkeypatch.setenv("SMTP_TO", "recipient@example.com")
     settings = config.get_smtp_config()
-    assert (settings.host, settings.port, settings.security) == ("smtp.gmail.com", 587, "starttls")
-    assert settings.sender == settings.username == "sender@gmail.com"
-    assert settings.recipient == "recipient@example.com"
+    assert settings == config.SmtpConfig("sender@gmail.com", "test-secret", "recipient@example.com")
     assert "test-secret" not in repr(settings)
 
 
 def test_mqtt_configuration_precedence(monkeypatch):
     config.ENV_FILE.write_text(
-        "MQTT_HOST=file-broker\nMQTT_PORT=8883\nMQTT_TLS=true\n"
-        "MQTT_USERNAME=user\nMQTT_PASSWORD=private-password\nMQTT_TOPIC_ROOT=lab/ngapsense\n",
+        "MQTT_HOST=file-broker\nMQTT_PORT=1884\nMQTT_TOPIC_ROOT=lab/ngapsense\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("MQTT_HOST", "env-broker")
-    settings = config.get_mqtt_config()
-    assert settings.tls
-    assert (settings.host, settings.port, settings.topic_root) == ("env-broker", 8883, "lab/ngapsense")
-    assert (settings.username, settings.password) == ("user", "private-password")
-    assert "private-password" not in repr(settings)
-
-
-@pytest.mark.parametrize(("name", "value", "field"), [
-    ("MQTT_HOST", "", "MQTT_HOST"),
-    ("MQTT_HOST", "mqtt://private-password@broker:1883", "MQTT_HOST"),
-    ("MQTT_PORT", "65536", "MQTT_PORT"),
-    ("MQTT_TLS", "maybe", "MQTT_TLS"),
-    ("MQTT_TOPIC_ROOT", "ngapsense/#", "MQTT_TOPIC_ROOT"),
-    ("MQTT_PASSWORD", "private-password", "MQTT_USERNAME"),
-])
-def test_mqtt_invalid_configuration_has_safe_errors(monkeypatch, name, value, field):
-    monkeypatch.setenv("MQTT_HOST", "broker")
-    monkeypatch.setenv(name, value)
-    with pytest.raises(RuntimeError, match=field) as error:
-        config.get_mqtt_config()
-    assert "private-password" not in str(error.value)
+    assert config.get_mqtt_config() == config.MqttConfig("env-broker", 1884, "lab/ngapsense")

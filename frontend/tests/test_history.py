@@ -70,7 +70,7 @@ def test_history_respects_custom_window(dashboard):
     app.time_input[1].set_value(time(13, 2))
     next(button for button in app.button if button.label == "Áp dụng khoảng thời gian").click().run()
     data = app.session_state["history_snapshot"]["data"]
-    assert data["items"] == [state["history"][0]]
+    assert data == [state["history"][0]]
     assert not app.get("plotly_chart")
     assert any("Chưa đủ số đo liên tiếp" in info.value for info in app.info)
     assert not app.exception

@@ -152,14 +152,13 @@ def render_history(station_ids: list[str], selected: str | None, zone: ZoneInfo)
             snapshot = {"request": request, "bounds": (start, end), "data": data, "error": error}
             st.session_state.history_snapshot = snapshot
 
-        bounds, data, error = snapshot["bounds"], snapshot["data"], snapshot["error"]
+        bounds, readings, error = snapshot["bounds"], snapshot["data"], snapshot["error"]
         if error:
             st.warning(error)
             return
 
         start, end = bounds
         st.caption(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S}")
-        readings = data["items"]
         if not readings:
             st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")
             return
