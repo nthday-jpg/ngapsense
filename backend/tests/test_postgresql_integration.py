@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 from contextlib import redirect_stdout
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from time import monotonic, sleep
@@ -13,7 +13,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -127,7 +127,7 @@ def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, ca
         with postgres_engine.connect() as connection:
             # A table lock can block a station read while the health query still completes.
             connection.execute(text("LOCK TABLE stations IN ACCESS EXCLUSIVE MODE"))
-            response = api.get("/stations")
+            response = api.get("/dashboard")
             assert (response.status_code, response.json()) == (503, {"detail": "Database unavailable"})
             assert api.get("/health/db").json() == {"database": "connected"}
         assert postgres_engine.pool.checkedout() == 0
@@ -153,9 +153,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     with TestClient(app) as api:
         assert api.get("/health").status_code == 200
         assert api.get("/stations").json()["items"][0]["device_id"] == "existing"
-        unavailable = api.get("/health/db")
-        assert unavailable.status_code == 503
-        assert unavailable.json()["missing_tables"] == ["water_alert_rules"]
+        assert api.get("/health/db").json() == {"database": "connected"}
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert "SQLSTATE 42P01" in caplog.text and init_db.SCHEMA_INIT_COMMAND in caplog.text
         assert api.get("/stations/after-upgrade/latest").status_code == 404
@@ -177,12 +175,80 @@ def test_missing_telemetry_does_not_prevent_station_list_or_status(empty_postgre
 
     with TestClient(app) as api:
         health = api.get("/health/db")
-        assert health.status_code == 503
-        assert health.json()["database"] == "schema_incomplete"
-        assert health.json()["missing_tables"] == ["telemetry"]
+        assert health.status_code == 200
+        assert health.json() == {"database": "connected"}
         assert api.get("/stations").status_code == 200
         assert api.get("/stations/existing/status").status_code == 200
         assert api.get("/stations/existing/latest").status_code == 500
+        assert api.get("/dashboard").status_code == 500
+
+
+def test_dashboard_query_count_on_postgresql(postgres_engine):
+    engine = postgres_engine
+    statements = []
+
+    def count(_conn, _cursor, statement, *_rest):
+        statements.append(statement)
+
+    with TestClient(app) as api:
+        assert api.get("/dashboard").json() == {"items": []}
+        for count_stations in (1, 4, 12, 48):
+            with Session(engine) as db, db.begin():
+                profiles = load_demo_stations(db, count_stations)
+                db.flush()
+                now = datetime.now(UTC)
+                write_samples(db, profiles, now, heartbeat=False)
+            event.listen(engine, "before_cursor_execute", count)
+            try:
+                response = api.get("/dashboard")
+            finally:
+                event.remove(engine, "before_cursor_execute", count)
+            assert response.status_code == 200
+            items = response.json()["items"]
+            assert len(items) == count_stations
+            assert all(item["reading"] is not None and not item["online"] for item in items)
+            assert len(statements) == 1
+            statements.clear()
+
+
+def test_dashboard_agrees_with_station_details_and_keeps_latest_nulls(postgres_engine):
+    now = datetime.now(UTC)
+    with Session(postgres_engine) as db, db.begin():
+        db.add_all([
+            Station(device_id="empty"),
+            Station(device_id="live", mqtt_online=True, last_heartbeat_at=now, status_at=now),
+            Station(device_id="expired", mqtt_online=True, last_heartbeat_at=now - timedelta(seconds=90)),
+            Station(device_id="last-will", mqtt_online=False, last_heartbeat_at=now),
+        ])
+        db.flush()
+        db.add_all([
+            Telemetry(device_id="live", timestamp=now + timedelta(seconds=5), water_level=0),
+            Telemetry(device_id="last-will", timestamp=now, water_level=42),
+            Telemetry(device_id="last-will", timestamp=now, rain_mm=0, rain_rate=0),
+            Telemetry(device_id="last-will", timestamp=now - timedelta(seconds=5), water_level=99),
+        ])
+
+    with TestClient(app) as api:
+        response = api.get("/dashboard")
+        assert response.status_code == 200
+        items = response.json()["items"]
+        summaries = api.get("/stations").json()["items"]
+        assert [item["device_id"] for item in items] == [station["device_id"] for station in summaries]
+        for item, summary in zip(items, summaries, strict=True):
+            path = f"/stations/{item['device_id']}"
+            status = api.get(f"{path}/status").json()
+            assert item == status | {"reading": api.get(f"{path}/latest").json()["reading"]}
+            assert {field: item[field] for field in summary} == summary
+
+    by_id = {item["device_id"]: item for item in items}
+    assert by_id["empty"]["reading"] is None
+    assert not by_id["expired"]["online"]
+    assert by_id["live"]["online"]
+    assert by_id["live"]["reading"]["water_level"] == 0
+    assert by_id["live"]["timestamp"] != by_id["live"]["reading"]["timestamp"]
+    assert not by_id["last-will"]["online"]
+    assert by_id["last-will"]["reading"]["water_level"] is None
+    assert by_id["last-will"]["reading"]["rain_mm"] == 0
 
 
 def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine):

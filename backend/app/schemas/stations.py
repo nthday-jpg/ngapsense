@@ -5,6 +5,7 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.core.enums import AlertLevel, RainSensorHealth, WaterSensorHealth
 
+
 def as_utc(value: datetime) -> datetime:
     try:
         return value.astimezone(UTC)
@@ -67,6 +68,14 @@ class TelemetryReading(BaseModel):
 class LatestTelemetry(BaseModel):
     device_id: str
     reading: TelemetryReading | None
+
+
+class DashboardStation(StationStatus):
+    reading: TelemetryReading | None
+
+
+class DashboardSnapshot(BaseModel):
+    items: list[DashboardStation]
 
 
 class TelemetryHistory(BaseModel):

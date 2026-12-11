@@ -27,7 +27,7 @@ def get_engine() -> Engine:
 
 
 def _set_postgresql_timeouts(connection: Connection, _record) -> None:
-    # Session-level settings work with direct PostgreSQL and session poolers.
+    # Supavisor can ignore startup options. SET also works through its session pooler.
     # Apply them outside a transaction so pool rollbacks preserve them.
     connection.autocommit = True
     try:

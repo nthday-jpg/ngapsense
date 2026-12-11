@@ -1,0 +1,49 @@
+from datetime import UTC, datetime
+
+import streamlit as st
+
+from components.alerts import render_alerts
+from components.layout import render_header, render_system_health
+from components.overview import render_overview
+from components.stations import render_station_details, render_station_table
+from constants import LIVE_POLL_INTERVAL
+from services.monitoring import update_snapshots
+from utils.formatting import local_time
+
+
+@st.fragment(run_every=LIVE_POLL_INTERVAL)
+def dashboard(alert_slot) -> None:
+    state = st.session_state
+    refresh, connection = render_header()
+    previous_ids = tuple(state.get("dashboard_data", {}))
+    update_snapshots(state, refresh)
+
+    stations = state.get("dashboard_data")
+    station_ids = tuple(stations or {})
+    selected = state.get("selected_station")
+    if selected not in station_ids:
+        selected = next(iter(station_ids), None)
+    state.selected_station = selected
+    if state.get("history_station") != selected or station_ids != previous_ids:
+        state.history_station = selected
+        # History, notifications and placeholders are outside this fragment.
+        st.rerun()
+
+    error = state.dashboard_error
+    render_system_health(connection, state.system_health, error)
+    if error is not None:
+        st.warning(f"Dashboard chưa cập nhật được. {error.user_message}")
+        if stations is not None:
+            st.caption(f"Đang hiển thị dữ liệu lần cuối lúc {local_time(state.dashboard_updated_at)} (UTC+7).")
+
+    station = stations.get(selected) if stations else None
+    alerts = state.get("alerts_data")
+    now = datetime.now(UTC)
+    render_overview(stations, station, alerts, now, stale=error is not None)
+    with st.container(border=True, key="station_panel"):
+        render_station_table(stations, selected, now, state.get("dashboard_updated_at"), stale=error is not None)
+        if station is not None:
+            render_station_details(station, stale=error is not None)
+
+    with alert_slot.container():
+        render_alerts(alerts, state.alerts_error)

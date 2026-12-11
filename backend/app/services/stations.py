@@ -1,12 +1,14 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, and_, select, true
+from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from app.models.tables import Alert, Station, Telemetry
 from app.schemas.stations import (
     AlertEvent,
     AlertList,
+    DashboardSnapshot,
+    DashboardStation,
     HistoryRange,
     LatestTelemetry,
     SensorStatus,
@@ -18,6 +20,7 @@ from app.schemas.stations import (
 )
 
 HEARTBEAT_TIMEOUT = timedelta(seconds=90)
+RECENT_ALERT_LIMIT = 100
 
 
 class StationDataNotFound(LookupError):
@@ -43,26 +46,26 @@ def list_stations(db: Session) -> StationList:
     return StationList(items=[StationSummary.model_validate(row) for row in db.execute(query)])
 
 
-def latest(db: Session, device_id: str) -> LatestTelemetry:
-    _require_station(db, device_id)
-    row = db.scalar(
+def _latest_query(device_id: str | InstrumentedAttribute[str]) -> Select[tuple[Telemetry]]:
+    return (
         select(Telemetry)
         .where(Telemetry.device_id == device_id)
         .order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
         .limit(1)
     )
+
+
+def latest(db: Session, device_id: str) -> LatestTelemetry:
+    _require_station(db, device_id)
+    row = db.scalar(_latest_query(device_id))
     return LatestTelemetry(
         device_id=device_id,
         reading=TelemetryReading.model_validate(row) if row is not None else None,
     )
 
 
-def status(db: Session, device_id: str) -> StationStatus:
-    row = db.execute(select(Station, _current_online()).where(Station.device_id == device_id)).one_or_none()
-    if row is None:
-        raise StationDataNotFound("Station not found")
-    station, online = row
-    return StationStatus(
+def _status_fields(station: Station, online: bool) -> dict:
+    return dict(
         device_id=station.device_id,
         online=online,
         last_heartbeat_at=station.last_heartbeat_at,
@@ -72,6 +75,27 @@ def status(db: Session, device_id: str) -> StationStatus:
         sensors=SensorStatus(water_level=station.water_sensor_status, rain=station.rain_sensor_status),
         timestamp=station.status_at,
     )
+
+
+def status(db: Session, device_id: str) -> StationStatus:
+    row = db.execute(select(Station, _current_online()).where(Station.device_id == device_id)).one_or_none()
+    if row is None:
+        raise StationDataNotFound("Station not found")
+    return StationStatus(**_status_fields(*row))
+
+
+def dashboard(db: Session) -> DashboardSnapshot:
+    # LATERAL keeps the indexed top-one lookup inside the join, including stations without readings.
+    latest_reading = aliased(Telemetry, _latest_query(Station.device_id).correlate(Station).lateral())
+    query = (
+        select(Station, _current_online(), latest_reading)
+        .outerjoin(latest_reading, true())
+        .order_by(Station.device_id)
+    )
+    return DashboardSnapshot(items=[
+        DashboardStation(**_status_fields(station, online), reading=reading)
+        for station, online, reading in db.execute(query)
+    ])
 
 
 def history(db: Session, device_id: str, bounds: HistoryRange) -> TelemetryHistory:
@@ -87,12 +111,9 @@ def history(db: Session, device_id: str, bounds: HistoryRange) -> TelemetryHisto
     )
 
 
-def alerts(db: Session, device_id: str) -> AlertList:
-    _require_station(db, device_id)
-    query = (
-        select(Alert)
-        .where(Alert.device_id == device_id)
-        .order_by(Alert.timestamp.desc(), Alert.id.desc())
-        .limit(100)
-    )
+def alerts(db: Session, device_id: str | None = None) -> AlertList:
+    query = select(Alert).order_by(Alert.timestamp.desc(), Alert.id.desc()).limit(RECENT_ALERT_LIMIT)
+    if device_id is not None:
+        _require_station(db, device_id)
+        query = query.where(Alert.device_id == device_id)
     return AlertList(items=[AlertEvent.model_validate(row) for row in db.scalars(query)])

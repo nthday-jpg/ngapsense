@@ -51,12 +51,14 @@ Example telemetry:
   to 4 KiB. IDs use 1–128 ASCII letters, digits, `_`, `-`, or `.`. The standalone IDs `.`
   and `..` are invalid. A supplied payload ID must match the topic. The three measurement fields
   must be present, with at least one finite, nonnegative sensor reading and both rain fields
-  either null or numeric. Duplicate JSON keys are rejected at every depth. Extra fields are
-  ignored. Optional telemetry `rssi` and `uptime_ms` follow PostgreSQL integer and bigint bounds.
+  either null or numeric. Pydantic parses the JSON directly. For duplicate keys, the last
+  value is used. Extra fields are ignored. Optional telemetry `rssi` and `uptime_ms` follow
+  PostgreSQL integer and bigint bounds.
 - FastAPI automatically creates a station on its first valid live telemetry or accepted status
   and records the callback receipt time in UTC. Status requires a boolean `online` and can carry
-  `fw`, `rssi`, `uptime_ms`, and `sensors.water_level` or `sensors.rain`. A live online
-  status renews the 90 s heartbeat timeout. A retained online replay can fill missing metadata
+  `fw`, `rssi`, `uptime_ms`, and `sensors.water_level` or `sensors.rain`. Absent or null
+  metadata leaves stored values intact. A live online status renews the 90 s heartbeat
+  timeout. A retained online replay can fill missing metadata
   while leaving connectivity and heartbeat untouched. Offline status clears online state and
   preserves the last heartbeat. Retained telemetry replays are discarded.
 - Sensor health describes the diagnostics available to firmware. Water reports `DEGRADED`
@@ -96,7 +98,9 @@ FastAPI exposes OpenAPI at `/docs`. The development API is unauthenticated.
 | --- | --- |
 | `GET /health` | HTTP 200 with `{"status":"ok"}` once FastAPI is running. |
 | `GET /health/mqtt` | HTTP 200 while the broker connection is up. `{"connected":true,"subscribed":false}` indicates pending or unsuccessful subscription. `subscribed` becomes true after the broker accepts both topics and resets on each connection. HTTP 503 returns `{"connected":false,"subscribed":false}`. Successful subscription confirms broker acceptance only. |
-| `GET /health/db` | HTTP 200 with `{"database":"connected"}` when the required application tables exist. HTTP 503 gives `database: unavailable` for a temporary PostgreSQL failure or `database: schema_incomplete` with `missing_tables` and the initialization command in `detail`. |
+| `GET /health/db` | `SELECT 1` returns HTTP 200 with `{"database":"connected"}`. A temporary failure returns HTTP 503 with `{"database":"unavailable"}`. This checks query availability only. |
+| `GET /dashboard` | All stations ordered by device ID, each with status and its latest unified `reading` or `null`. |
+| `GET /alerts` | Up to 100 recent events across all stations, ordered by timestamp and ID descending. |
 | `GET /stations` | Station IDs, online state, and nullable last heartbeat. |
 | `GET /stations/{device_id}/status` | Station connectivity, firmware, RSSI, uptime, sensor status and last live status receipt time. |
 | `GET /stations/{device_id}/latest` | Latest unified reading by timestamp and ID. `reading` is `null` until the first reading. |
@@ -104,6 +108,36 @@ FastAPI exposes OpenAPI at `/docs`. The development API is unauthenticated.
 | `GET /stations/{device_id}/alerts` | Up to 100 recent alert events, newest first. |
 | `GET /stations/{device_id}/water-alert` | `threshold_cm` and `email_configured`. |
 | `PUT /stations/{device_id}/water-alert` | Unauthenticated. Saves `{"threshold_cm":30}` or disables the rule with `{"threshold_cm":null}`. |
+
+A dashboard station has the same fields as `GET /stations/{device_id}/status` plus
+`reading`, whose shape is the same as in the station's latest response.
+
+```json
+{
+  "items": [{
+    "device_id": "esp32-01-7f3a9c",
+    "online": true,
+    "last_heartbeat_at": "2026-12-11T10:00:00Z",
+    "fw": "0.2.0",
+    "uptime_ms": 120000,
+    "rssi": -55,
+    "sensors": {"water_level": "HEALTHY", "rain": "HEALTHY"},
+    "timestamp": "2026-12-11T10:00:00Z",
+    "reading": {
+      "timestamp": "2026-12-11T10:00:05Z",
+      "water_level": null,
+      "rain_mm": 0,
+      "rain_rate": 0,
+      "rssi": -55,
+      "uptime_ms": 125000
+    }
+  }]
+}
+```
+
+The outer `timestamp` records the last live status message. The reading timestamp records
+the telemetry receipt time. A `LEFT JOIN LATERAL` reads at most one telemetry row per station
+using the station/timestamp/ID index. Stations without telemetry stay in the snapshot.
 
 History takes timezone-aware `start` and `end` query parameters up to 24 hours apart.
 For example, use `start=2026-12-06T01:00:00Z&end=2026-12-06T02:00:00Z`. Latest and history
@@ -128,9 +162,10 @@ Process environment values take precedence.
 
 Start an installed PostgreSQL service and create a development database, or use an existing
 PostgreSQL instance. Use a role with access to the intended schema. For Supabase, use the direct
-connection or the session pooler and configure TLS certificate verification. PostgreSQL session
-settings depend on the pooler mode. Validate the settings on the connection method you deploy.
+connection or the session pooler and configure TLS certificate verification. The backend sets
+session timeouts after connecting because Supavisor can ignore startup timeout options.
 [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+[Supabase session timeouts](https://supabase.com/docs/guides/database/postgres/timeouts)
 
 PostgreSQL uses a 3 s connection timeout, a 5 s SQLAlchemy pool wait, a 5 s server-side
 statement timeout and a 2 s server-side lock timeout. SQLSTATE `57014` and `55P03` on REST
@@ -162,6 +197,7 @@ On an existing unified telemetry database, the second command adds missing table
 SQLAlchemy `create_all()` creates missing tables. Changes to an existing table's structure
 require a migration. Upgrading from older separate sensor tables requires a data migration
 into unified telemetry. FastAPI startup leaves schema changes to the initialization command.
+During ingestion, a missing table rolls back the message and logs the initialization command.
 
 ## Start FastAPI and Streamlit
 
@@ -175,40 +211,26 @@ uv run uvicorn app.main:app --app-dir backend --workers 1 --port 8000
 uv run streamlit run frontend/app.py --server.port 8501
 ```
 
-Open `http://localhost:8501`. With valid configuration, REST starts during broker or PostgreSQL
-outages. Streamlit targets one latest-reading request per station and one selected-station status
-request every 5 s. The station list, PostgreSQL health, MQTT health, and recent alerts normally
-refresh about every 30 s. **Làm mới dữ liệu** refreshes all live groups and health checks.
-Changing the selected station fetches its status immediately. History keeps its own
-station, range and refresh controls.
+Open `http://localhost:8501`. With valid configuration, FastAPI can start during database or
+broker outages. Streamlit uses one `/dashboard` request every 5 s. Every 30 s it also calls
+`/alerts`, `/health/db` and `/health/mqtt`. **Làm mới dữ liệu** refreshes those four requests.
+Station selection uses the dashboard snapshot. History loads for the initial view, when its
+station or time range changes, and on **Làm mới lịch sử**. Alert settings load when their
+station changes or on **Tải lại cấu hình**.
 
-The dashboard uses the most recently fetched connectivity result for each station. A newer
-status response replaces the list summary across the KPI, table, filters and station details.
-The table and detail show the source and fetch time, including cached results. FastAPI computes
-connectivity from heartbeat and status. Partial request failures preserve successful results and
-mark previously loaded readings or alerts shown from cache.
+When a dashboard request fails, Streamlit shows the last successful snapshot with its load
+time and labels the displayed connectivity as the last known state. Alert history preserves
+its own last successful result. The header shows the latest checks of PostgreSQL query
+availability and MQTT broker and subscription status.
 
-The header displays PostgreSQL and MQTT separately. Database health can report ready, temporarily
-unavailable, reachable with missing tables, or unchecked. A failed check labels the last result as
-cached and shows its time. A confirmed outage pauses live station requests while broker health can
-still refresh. If the schema is incomplete, the header shows the missing tables and the manual
-`init_db` command. Queries for intact tables can continue. Schema health checks for required
-tables on the search path.
-
-Historical charts use Vietnam time (UTC+7) and preserve nulls. Rainfall compares adjacent counter
-readings inside the selected window, excluding null rain readings, gaps over 15 s, counter decreases,
-uptime decreases, and non-increasing timestamps. Buckets start at the selected range start and use
-1, 5 or 15 minutes depending on the range. Coverage is the duration of valid reading intervals
-intersecting a bucket divided by its actual length, including a shorter final bucket. A bucket
-can be complete, partial, or missing. A hatched bar or open circle marks partial coverage. A
-solid dot marks complete coverage with zero increase. A grey cross marks missing data.
-
-Each increment goes to the bucket containing the ending reading, with a reading at an exact
-boundary assigned to the preceding bucket. Only coverage is split across boundaries. No
-interpolation or time-weighted rain allocation is performed. This timestamp convention cannot
-locate the actual rainfall inside a measurement interval. The chart shows recorded increases and
-coverage for each bucket and for the full range. With partial coverage, the total describes only
-the observed intervals.
+History uses Vietnam time (UTC+7). The water chart breaks at null readings and gaps over
+15 s. Rainfall uses differences between consecutive counters within the selected window.
+It discards pairs with null rain, a decreased counter or uptime, a non-increasing timestamp,
+or a gap over 15 s. The chart uses 1, 5 or 15 minute buckets from the start of the selected
+range. An increase belongs to the bucket containing the ending reading, with exact boundaries
+assigned to the preceding bucket. Empty buckets have no valid pair. A dot at zero means the
+observed pairs recorded zero increase. The displayed total sums the valid pairs and may
+understate actual rainfall. The charts use the recorded readings without interpolation.
 
 ## Wokwi and the debug listener
 
@@ -307,56 +329,13 @@ new station discovery, live and retained status, alert deduplication, and recove
 and database outages. Mock SMTP and check that the alert row is visible from another transaction
 when the mail worker dispatches it. Use a real SMTP recipient only with explicit test authorization.
 
-Open Streamlit in a browser. Select a station in the table, exercise Online and Offline filters,
-and check that the KPI and station details follow the same status. Verify the 5 s live refresh,
-independent history controls, partial and missing rainfall marks, and the alert threshold form.
-In an isolated database, start with a required table missing and verify that the dashboard shows
-the table name while displaying data from intact tables. Use the initialization command and
-manually refresh to verify recovery. Test broker readiness independently from database health.
-
-For a Supabase smoke test, use an authorized development or test database with the direct
-connection or session pooler and TLS certificate verification. Initialize the schema and verify
-`SHOW statement_timeout` and `SHOW lock_timeout` through an application connection. Confirm
-ingestion, latest and history results, and alert rule transactions with a test device. Leave
-existing Supabase data intact.
-
-### Stabilization verification
-
-- Pytest collected 306 cases. The default run passed 301, with five opt-in PostgreSQL
-  cases run separately on the isolated cluster.
-- PostgreSQL 17.12 on loopback verified missing-table detection, initialization with preserved
-  telemetry, statement and lock timeouts, rollback and recovery, 48-station demo batches, and
-  reset protections in disposable test databases. Mock SMTP verified that crossing alerts were
-  already committed when dispatch began.
-- Chrome exercised real Streamlit table selection, filters, history and coverage, live refresh
-  and the alert threshold form. FastAPI, Aedes 0.51.3, and a synthetic MQTT publisher verified
-  partial SUBACK, reconnect, telemetry persistence, and the dashboard update. The dashboard
-  showed the missing rule table and continued displaying telemetry until schema recovery.
-- The bundle compiled for ESP32 with Arduino ESP32 core 4.0.0, PubSubClient 2.8 and ESP32Servo
-  6.0.0. Wokwi execution, hardware, Supabase and real SMTP delivery remain unverified.
-
-### Local polling measurements
-
-Sequential HTTP calls to a loopback FastAPI process used PostgreSQL 17.12 with one reading
-and one recent alert per station. The table compares the reviewed commit with normal
-5 s batches after moving alerts to the 30 s cadence. Normal times are medians of seven warmed
-batches. SQL entries count application statements and their cumulative execution time. The
-slow trial adds a 60 ms PostgreSQL sleep per statement. Measurements exclude station list and
-health requests. They describe local data and latency.
-
-| Stations | HTTP calls | SQL statements | Normal batch (ms) | SQL time (ms) | Slow batch (s) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 3 → 2 | 5 → 3 | 10.6 → 4.2 | 0.9 → 0.5 | 0.38 → 0.19 |
-| 4 | 9 → 5 | 17 → 9 | 35.5 → 22.8 | 3.6 → 1.7 | 1.25 → 0.68 |
-| 12 | 25 → 13 | 49 → 25 | 64.7 → 58.6 | 9.2 → 5.3 | 3.66 → 1.91 |
-| 48 | 97 → 49 | 193 → 97 | 344.0 → 181.3 | 41.4 → 20.2 | 14.47 → 7.22 |
-
-When alerts and telemetry are due together, the live workload still uses `2N + 1` HTTP calls
-and `4N + 1` application statements. The 30 s station-list/health cycle adds three HTTP calls
-and two application statements in healthy operation. In the single-HTTP-500 trial, other
-stations still refreshed and the failed station retained its last reading with a cache mark.
-The default 12-station workload stayed within the target interval in the slow trial. At 48
-stations the artificial slow trial still exceeded 5 s. Supabase latency has not been measured.
+Open Streamlit against a disposable development database and exercise table selection,
+Online and Offline filters, the history charts, manual refresh, and the warning threshold
+form. Stop and restart the test database or API to check the last successful snapshot and
+recovery. Check broker subscription and PostgreSQL availability independently.
+To verify the timeouts on the deployment connection, run `SHOW statement_timeout` and
+`SHOW lock_timeout` through an application session. Use a test SMTP recipient only with
+explicit authorization.
 
 ## Current limitations and planned features
 

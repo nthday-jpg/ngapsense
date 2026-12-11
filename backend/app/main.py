@@ -1,5 +1,5 @@
 import logging
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from typing import Annotated
 
 import psycopg
@@ -14,9 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
 from app.core.config import get_mqtt_config, get_smtp_config
-from app.db.init_db import SCHEMA_INIT_COMMAND
 from app.db.session import get_db, get_engine
-from app.models.tables import Base
 from app.mqtt import MqttIngestion
 from app.services.email_alerts import EmailAlerts
 from app.services.stations import StationDataNotFound
@@ -30,32 +28,24 @@ async def lifespan(app: FastAPI):
     smtp_config = get_smtp_config()
     # Construct clients at startup without waiting for PostgreSQL or the MQTT broker.
     engine = get_engine()
-    ingestion = None
-    email_alerts = None
     app.state.mqtt = None
     app.state.alert_email_configured = smtp_config is not None
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        on_water_alert = None
         if smtp_config is not None:
             worker = EmailAlerts(smtp_config)
             worker.start()
-            email_alerts = worker
+            cleanup.callback(worker.stop)
+            on_water_alert = worker.enqueue
         else:
             logger.info("SMTP is unconfigured; water alerts are stored in PostgreSQL")
-        ingestion = MqttIngestion(config, engine, on_water_alert=email_alerts.enqueue if email_alerts else None)
+        ingestion = MqttIngestion(config, engine, on_water_alert=on_water_alert)
+        cleanup.callback(setattr, app.state, "mqtt", None)
+        cleanup.callback(ingestion.stop)
         ingestion.start()
         app.state.mqtt = ingestion
         yield
-    finally:
-        try:
-            if ingestion is not None:
-                ingestion.stop()
-        finally:
-            app.state.mqtt = None
-            try:
-                if email_alerts is not None:
-                    email_alerts.stop()
-            finally:
-                engine.dispose()
 
 
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
@@ -77,14 +67,14 @@ async def database_error(request: Request, error: SQLAlchemyError) -> JSONRespon
     unavailable = isinstance(error, (PoolTimeoutError, DisconnectionError))
     if isinstance(error, DBAPIError):
         sqlstate = error.orig.sqlstate if isinstance(error.orig, psycopg.Error) else None
-        unavailable = error.connection_invalidated
-        if sqlstate is not None:
+        unavailable |= error.connection_invalidated
+        if sqlstate:
             unavailable |= sqlstate.startswith("08") or sqlstate in {
                 "53300", "55P03", "57014", "57P01", "57P02", "57P03",
             }
-        elif isinstance(error, OperationalError):
-            # libpq may report connection setup failures (e.g. connection refused) without SQLSTATE.
-            unavailable |= error.statement is None and isinstance(error.orig, psycopg.OperationalError)
+        elif isinstance(error, OperationalError) and error.statement is None:
+            # libpq connection setup failures can lack a SQLSTATE.
+            unavailable |= isinstance(error.orig, psycopg.OperationalError)
 
     # Exception messages and tracebacks can include connection details or SQL parameters.
     logger.log(
@@ -120,21 +110,8 @@ async def mqtt_health(request: Request) -> JSONResponse:
 
 @app.get(
     "/health/db",
-    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable or schema incomplete"}},
+    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable"}},
 )
-def database_health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
-    missing = db.execute(text("""
-        SELECT required.name FROM unnest(CAST(:tables AS text[])) AS required(name)
-        WHERE NOT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_class
-            WHERE oid = pg_catalog.to_regclass(required.name) AND relkind IN ('r', 'p')
-        )
-        ORDER BY required.name
-    """), {"tables": list(Base.metadata.tables)}).scalars().all()
-    if missing:
-        return JSONResponse(status_code=503, content={
-            "database": "schema_incomplete",
-            "missing_tables": missing,
-            "detail": f"Run {SCHEMA_INIT_COMMAND}",
-        })
-    return JSONResponse({"database": "connected"})
+def database_health(db: Annotated[Session, Depends(get_db)]) -> dict[str, str]:
+    db.execute(text("SELECT 1"))
+    return {"database": "connected"}

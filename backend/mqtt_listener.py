@@ -1,11 +1,12 @@
 """Print telemetry and status for one device without running FastAPI."""
 
 import os
-from pathlib import Path
 from uuid import uuid4
 
 import paho.mqtt.client as mqtt
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+
+from app.core.config import ENV_FILE, MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, get_mqtt_config
 
 
 def on_connect(client, _userdata, _flags, reason_code, _properties):
@@ -26,22 +27,23 @@ def on_message(_client, _userdata, message):
 
 
 def main():
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    root = os.getenv("MQTT_TOPIC_ROOT", "ngapsense")
-    device_id = os.getenv("MQTT_DEVICE_ID", "esp32-01-7f3a9c")
-    if not root or not device_id or any(char in f"{root}/{device_id}" for char in "+#\0") or "/" in device_id:
-        raise SystemExit("Set a valid MQTT_TOPIC_ROOT and a single MQTT_DEVICE_ID.")
-    topics = [(f"{root}/{device_id}/telemetry", 0), (f"{root}/{device_id}/status", 1)]
+    config = get_mqtt_config()
+    device_id = os.getenv("MQTT_DEVICE_ID")
+    if device_id is None:
+        device_id = dotenv_values(ENV_FILE).get("MQTT_DEVICE_ID") or "esp32-01-7f3a9c"
+    if len(device_id) > MQTT_DEVICE_ID_MAX_LENGTH or device_id in {".", ".."} or not MQTT_TOPIC_SEGMENT.fullmatch(device_id):
+        raise SystemExit("Set a single valid MQTT_DEVICE_ID.")
+    prefix = f"{config.topic_root}/{device_id}"
+    topics = [(f"{prefix}/telemetry", 0), (f"{prefix}/status", 1)]
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ngapsense-debug-{uuid4().hex}", userdata=topics)
-    username = os.getenv("MQTT_USERNAME")
-    if username:
-        client.username_pw_set(username, os.getenv("MQTT_PASSWORD") or None)
-    if os.getenv("MQTT_TLS", "false").lower() == "true":
+    if config.username is not None:
+        client.username_pw_set(config.username, config.password)
+    if config.tls:
         client.tls_set()
     client.on_connect = on_connect
     client.on_subscribe = on_subscribe
     client.on_message = on_message
-    client.connect(os.getenv("MQTT_HOST", "broker.emqx.io"), int(os.getenv("MQTT_PORT", "1883")), keepalive=60)
+    client.connect(config.host, config.port, keepalive=60)
     try:
         client.loop_forever()
     except KeyboardInterrupt:

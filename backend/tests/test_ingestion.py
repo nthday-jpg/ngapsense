@@ -84,15 +84,12 @@ def test_invalid_json_and_missing_measurements_do_not_create_station(engine, pay
         assert db.scalar(select(Station)) is None
 
 
-@pytest.mark.parametrize(("kind", "payload"), [
-    ("telemetry", b'{"device_id":"esp32-test","water_level":25,"water_level":90,"rain_mm":0,"rain_rate":0}'),
-    ("status", b'{"online":true,"sensors":{"rain":"HEALTHY","rain":"ERROR"}}'),
-    ("status", b'{"online":true,"metadata":[{"tag":1,"tag":2}]}'),
-])
-def test_duplicate_json_keys_reject_whole_message(engine, kind, payload):
-    send(engine, payload, topic=f"{PREFIX}/{kind}")
+def test_duplicate_json_keys_use_the_last_value(engine):
+    send(engine, b'{"water_level":25,"water_level":90,"rain_mm":0,"rain_rate":0}')
+    send(engine, b'{"online":true,"sensors":{"rain":"HEALTHY","rain":"ERROR"}}', topic=f"{PREFIX}/status")
     with Session(engine) as db:
-        assert db.scalar(select(Station)) is db.scalar(select(Telemetry)) is None
+        assert db.get_one(Station, DEVICE).rain_sensor_status == "ERROR"
+        assert db.scalars(select(Telemetry)).one().water_level == 90
 
 
 def test_unknown_metadata_does_not_override_known_fields(engine):
@@ -164,10 +161,10 @@ def test_failed_insert_rolls_back_new_station_and_next_message_succeeds(engine, 
 
 @pytest.mark.parametrize("changes", [
     {"online": 1}, {"online": "true"}, {"device_id": "other"}, {"device_id": None},
-    {"fw": None}, {"fw": 1}, {"fw": "embedded\x00nul"}, {"fw": "\ud800"},
-    {"uptime_ms": 2**63}, {"uptime_ms": None}, {"rssi": 2**31}, {"rssi": None},
-    {"sensors": None}, {"sensors": []}, {"sensors": {"water_level": "healthy"}},
-    {"sensors": {"water_level": False}}, {"sensors": {"rain": "DEGRADED"}}, {"sensors": {"rain": None}},
+    {"fw": 1}, {"fw": "embedded\x00nul"}, {"fw": "\ud800"},
+    {"uptime_ms": 2**63}, {"rssi": 2**31},
+    {"sensors": []}, {"sensors": {"water_level": "healthy"}},
+    {"sensors": {"water_level": False}}, {"sensors": {"rain": "DEGRADED"}},
 ])
 def test_invalid_status_is_rejected_before_creating_station(engine, changes):
     send(engine, HEARTBEAT | changes, topic=f"{PREFIX}/status")
@@ -179,6 +176,26 @@ def test_status_requires_online(engine):
     send(engine, {"fw": "0.1.0"}, topic=f"{PREFIX}/status")
     with Session(engine) as db:
         assert db.scalar(select(Station)) is None
+
+
+def test_null_status_metadata_preserves_values_and_live_heartbeat(engine):
+    topic = f"{PREFIX}/status"
+    send(engine, HEARTBEAT, topic=topic)
+    later = RECEIVED + timedelta(seconds=30)
+    send(engine, {"online": True, "fw": None, "rssi": None, "uptime_ms": None, "sensors": None},
+         topic=topic, at=later)
+    with Session(engine) as db:
+        station = db.get_one(Station, DEVICE)
+        assert station.last_heartbeat_at == later.replace(tzinfo=None)
+        assert (station.fw, station.rssi, station.uptime_ms) == ("0.1.0", -55, 120000)
+        assert station.rain_sensor_status == station.water_sensor_status == "HEALTHY"
+
+    send(engine, {"online": False, "sensors": {"water_level": None, "rain": "ERROR"}}, topic=topic)
+    with Session(engine) as db:
+        station = db.get_one(Station, DEVICE)
+        assert not station.mqtt_online
+        assert station.last_heartbeat_at == later.replace(tzinfo=None)
+        assert (station.water_sensor_status, station.rain_sensor_status) == ("HEALTHY", "ERROR")
 
 
 @pytest.mark.parametrize("retained", [False, True])

@@ -131,6 +131,19 @@ def test_latest_returns_one_row_offline_and_preserves_null_at_timestamp_tie(clie
     }
 
 
+def test_recent_alerts_are_global_limited_and_ordered(client, station_db):
+    with station_db.begin() as db:
+        db.add_all([
+            Alert(device_id="live" if i % 2 else "last-will", level=AlertLevel.WARNING, water_level=i, timestamp=NOW)
+            for i in range(105)
+        ])
+    response = client.get("/alerts")
+    assert response.status_code == 200
+    alerts = response.json()["items"]
+    assert {alert["device_id"] for alert in alerts} == {"live", "last-will"}
+    assert [alert["water_level"] for alert in alerts] == list(range(104, 4, -1))
+
+
 @pytest.mark.parametrize(("device_id", "measurements"), [
     ("live", (99.0, 2.24, 16.76)),
     ("telemetry-only", (21.0, None, None)),

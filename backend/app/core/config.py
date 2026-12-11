@@ -5,7 +5,6 @@ import re
 from dataclasses import dataclass, field
 from email.errors import MessageError
 from email.headerregistry import Address
-from ipaddress import IPv6Address
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -27,60 +26,40 @@ class MqttConfig:
     topic_root: str = "ngapsense"
 
 
-def _mqtt_bool(name: str, value: str) -> bool:
-    value = value.strip().lower()
-    if value not in {"true", "false"}:
-        raise RuntimeError(f"{name} must be true or false.")
-    return value == "true"
+def _settings() -> dict[str, str]:
+    return {key: value for key, value in dotenv_values(ENV_FILE).items() if value is not None} | os.environ
+
+
+def _port(name: str, value: str) -> int:
+    try:
+        port = int(value)
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    raise RuntimeError(f"{name} must be an integer between 1 and 65535.")
 
 
 def get_mqtt_config() -> MqttConfig:
-    defaults = dotenv_values(ENV_FILE)
-
-    def setting(name: str, default: str = "") -> str:
-        value = os.environ.get(name, defaults.get(name))
-        return default if value is None else value
-
+    settings = _settings()
     default = MqttConfig()
-    host = setting("MQTT_HOST", default.host).strip()
-    try:
-        if ":" in host:
-            IPv6Address(host)
-        elif len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?", host):
-            raise ValueError
-    except ValueError:
-        raise RuntimeError("MQTT_HOST must be a hostname or IP address without a scheme or port.") from None
-
-    try:
-        port = int(setting("MQTT_PORT", str(default.port)))
-        if not 1 <= port <= 65535:
-            raise ValueError
-    except ValueError:
-        raise RuntimeError("MQTT_PORT must be an integer between 1 and 65535.") from None
-
-    username = setting("MQTT_USERNAME") or None
-    password = setting("MQTT_PASSWORD") or None
+    host = settings.get("MQTT_HOST", default.host).strip()
+    if not host or "/" in host or "@" in host or any(char.isspace() for char in host):
+        raise RuntimeError("MQTT_HOST must be a hostname or IP address.")
+    username = settings.get("MQTT_USERNAME") or None
+    password = settings.get("MQTT_PASSWORD") or None
     if password is not None and username is None:
         raise RuntimeError("MQTT_USERNAME is required when MQTT_PASSWORD is set.")
-    for name, value in (("MQTT_USERNAME", username), ("MQTT_PASSWORD", password)):
-        if value is not None:
-            try:
-                if len(value.encode("utf-8")) > 65535 or "\0" in value:
-                    raise ValueError
-            except ValueError:
-                raise RuntimeError(f"{name} must be valid MQTT UTF-8 of at most 65535 bytes.") from None
-
-    tls = _mqtt_bool("MQTT_TLS", setting("MQTT_TLS", "false"))
-    root = setting("MQTT_TOPIC_ROOT", default.topic_root).strip()
+    tls = settings.get("MQTT_TLS", "false").strip().lower()
+    if tls not in {"true", "false"}:
+        raise RuntimeError("MQTT_TLS must be true or false.")
+    root = settings.get("MQTT_TOPIC_ROOT", default.topic_root).strip()
     if not all(MQTT_TOPIC_SEGMENT.fullmatch(part) for part in root.split("/")):
         raise RuntimeError("MQTT_TOPIC_ROOT must contain valid slash-separated MQTT topic segments.")
 
-    if len(root) + MQTT_DEVICE_ID_MAX_LENGTH + len("//telemetry") > 65535:
-        raise RuntimeError("MQTT_TOPIC_ROOT is too long for MQTT device topics.")
-
     return MqttConfig(
-        host=host, port=port, username=username, password=password,
-        tls=tls, topic_root=root,
+        host=host, port=_port("MQTT_PORT", settings.get("MQTT_PORT", str(default.port))),
+        username=username, password=password, tls=tls == "true", topic_root=root,
     )
 
 
@@ -89,75 +68,54 @@ class SmtpConfig:
     host: str
     port: int
     security: str
-    sender: str
-    recipient: str
+    sender: str = field(repr=False)
+    recipient: str = field(repr=False)
     username: str | None = field(default=None, repr=False)
     password: str | None = field(default=None, repr=False)
 
 
 def get_smtp_config() -> SmtpConfig | None:
-    defaults = dotenv_values(ENV_FILE)
-
-    def setting(name: str, default: str = "") -> str:
-        value = os.environ.get(name, defaults.get(name))
-        return default if value is None else value
-
-    username = setting("SMTP_USERNAME").strip() or None
-    password = setting("SMTP_PASSWORD") or None
-    sender = setting("SMTP_FROM").strip() or username or ""
-    recipient = setting("SMTP_TO").strip()
+    settings = _settings()
+    username = settings.get("SMTP_USERNAME", "").strip() or None
+    password = settings.get("SMTP_PASSWORD") or None
+    sender = settings.get("SMTP_FROM", "").strip() or username or ""
+    recipient = settings.get("SMTP_TO", "").strip()
     if not any((sender, recipient, password)):
         return None
     if (username is None) != (password is None):
         raise RuntimeError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither.")
 
-    host = setting("SMTP_HOST", "smtp.gmail.com").strip()
-    if not host or any(char.isspace() or char in "/:" for char in host):
-        raise RuntimeError("SMTP_HOST must be a hostname without a scheme or port.")
-    security = setting("SMTP_SECURITY", "starttls").strip().lower()
+    host = settings.get("SMTP_HOST", "smtp.gmail.com").strip()
+    if not (host and sender and recipient):
+        raise RuntimeError("SMTP needs a host, a sender (SMTP_FROM or SMTP_USERNAME) and SMTP_TO.")
+    for name, mailbox in (("SMTP_FROM", sender), ("SMTP_TO", recipient)):
+        try:
+            Address(addr_spec=mailbox)
+        except (MessageError, ValueError):
+            raise RuntimeError(f"{name} must be a single email address.") from None
+    security = settings.get("SMTP_SECURITY", "starttls").strip().lower()
     if security not in {"starttls", "ssl"}:
         raise RuntimeError("SMTP_SECURITY must be starttls or ssl.")
-    try:
-        port = int(setting("SMTP_PORT", "465" if security == "ssl" else "587"))
-        if not 1 <= port <= 65535:
-            raise ValueError
-    except ValueError:
-        raise RuntimeError("SMTP_PORT must be an integer between 1 and 65535.") from None
-
-    def mailbox(name: str, value: str) -> str:
-        try:
-            address = Address(addr_spec=value)
-            if not value.isascii() or not address.username or not address.domain:
-                raise ValueError
-        except (ValueError, MessageError):
-            raise RuntimeError(f"{name} must be a single email address.") from None
-        return address.addr_spec
-
-    return SmtpConfig(host, port, security, mailbox("SMTP_FROM", sender), mailbox("SMTP_TO", recipient), username, password)
+    port = _port("SMTP_PORT", settings.get("SMTP_PORT", "465" if security == "ssl" else "587"))
+    return SmtpConfig(host, port, security, sender, recipient, username, password)
 
 
 def get_database_url() -> URL:
-    value = os.environ.get("DATABASE_URL")
-    if value is None:
-        value = dotenv_values(ENV_FILE).get("DATABASE_URL")
-    if not value or not value.strip():
+    value = _settings().get("DATABASE_URL", "").strip()
+    if not value:
         raise RuntimeError("DATABASE_URL is required. Set it in the environment or root .env file.")
 
     try:
-        url = make_url(value.strip())
-        valid = (
+        url = make_url(value)
+        if (
             url.drivername == "postgresql+psycopg"
             and url.host
             and url.username
             and url.database
             and (url.port is None or 1 <= url.port <= 65535)
-        )
+        ):
+            return url
     except (ArgumentError, ValueError):
-        valid = False
-
-    if not valid:
-        # Never include the supplied URL or the parser's exception: both may contain secrets.
-        raise RuntimeError(
-            "DATABASE_URL must be a valid postgresql+psycopg URL with a host, user and database."
-        ) from None
-    return url
+        pass
+    # Never include the supplied URL or parser error: both may contain credentials.
+    raise RuntimeError("DATABASE_URL must be a valid postgresql+psycopg URL with a host, user and database.")

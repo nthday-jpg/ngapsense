@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime
 
+from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, MqttConfig
 from app.db.init_db import SCHEMA_INIT_COMMAND
 from app.models.tables import Station, Telemetry
-from app.schemas.mqtt import StatusPayload, TelemetryPayload, decode_payload
+from app.schemas.mqtt import MAX_PAYLOAD_BYTES, StatusPayload, TelemetryPayload
 from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
 
 logger = logging.getLogger(__name__)
@@ -25,16 +26,15 @@ def _apply_status(station: Station, payload: StatusPayload, received_at: datetim
     elif not payload.online:
         station.mqtt_online = False
 
-    fields = payload.model_dump(exclude_unset=True)
-    sensors = fields.get("sensors", {})
     metadata = {
-        key: fields[key] for key in ("fw", "uptime_ms", "rssi") if key in fields
+        "fw": payload.fw,
+        "uptime_ms": payload.uptime_ms,
+        "rssi": payload.rssi,
+        "water_sensor_status": payload.sensors.water_level if payload.sensors else None,
+        "rain_sensor_status": payload.sensors.rain if payload.sensors else None,
     }
-    for key, column in (("water_level", "water_sensor_status"), ("rain", "rain_sensor_status")):
-        if key in sensors:
-            metadata[column] = sensors[key]
     for name, value in metadata.items():
-        if not retained or getattr(station, name) is None:
+        if value is not None and (not retained or getattr(station, name) is None):
             setattr(station, name, value)
 
 
@@ -53,16 +53,21 @@ def ingest_message(
         logger.debug("Ignored MQTT message outside the configured ingestion topics")
         return None
 
+    if retained and kind == "telemetry":
+        return None
+    if len(raw_payload) > MAX_PAYLOAD_BYTES:
+        logger.warning("Rejected oversized MQTT %s payload for %s", kind, device_id)
+        return None
+
+    schema = TelemetryPayload if kind == "telemetry" else StatusPayload
     try:
-        data = decode_payload(raw_payload)
-        payload = TelemetryPayload.model_validate(data) if kind == "telemetry" else StatusPayload.model_validate(data)
-        if "device_id" in payload.model_fields_set and payload.device_id != device_id:
-            raise ValueError("Payload device_id differs from topic")
-    except (ValueError, RecursionError):
+        payload = schema.model_validate_json(raw_payload)
+    except ValidationError:
         logger.warning("Rejected invalid MQTT %s payload for %s", kind, device_id)
         return None
 
-    if retained and isinstance(payload, TelemetryPayload):
+    if "device_id" in payload.model_fields_set and payload.device_id != device_id:
+        logger.warning("Rejected MQTT %s with mismatched device_id for %s", kind, device_id)
         return None
 
     crossing = None
