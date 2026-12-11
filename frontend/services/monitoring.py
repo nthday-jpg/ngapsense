@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from time import monotonic
 
 from constants import LIVE_POLL_INTERVAL, STATIONS_POLL_SECONDS
-from services.api import ApiError, get_alerts, get_latest, get_mqtt_health, get_stations, get_status
+from services.api import ApiError, get_alerts, get_database_health, get_latest, get_mqtt_health, get_stations, get_status
 
 UNREACHABLE = {"connection", "interrupted", "timeout", "url"}
 BASE_URL_UNREACHABLE = {"connection", "url"}
@@ -23,6 +23,8 @@ def update_station_list(state, refresh: bool) -> ApiError | None:
     previous_error = state.get("stations_error")
     state.stations_next_poll = monotonic() + STATIONS_POLL_SECONDS
     state.stations_error = error
+    db_health, _ = fetch(get_database_health) if error and error.code == 503 else (None, None)
+    state.database_unavailable = db_health == "unavailable"
     if stations is not None:
         state.stations_by_id = {station["device_id"]: station for station in stations}
         state.stations_loaded_at = datetime.now(UTC).isoformat()
@@ -45,8 +47,9 @@ def update_live(state, selected: str | None, refresh: bool, list_error: ApiError
         return
 
     stations_error = state.get("stations_error")
-    # An unusable base URL short-circuits the batch. Individual request failures are independent.
-    blocked = stations_error if stations_error and stations_error.code in BASE_URL_UNREACHABLE else None
+    # Only confirmed service outages short-circuit the batch.
+    base_error = stations_error if stations_error and stations_error.code in BASE_URL_UNREACHABLE else None
+    blocked = stations_error if state.get("database_unavailable") else base_error
     status, status_error = (None, blocked)
     if selected is not None and blocked is None:
         status, status_error = fetch(get_status, selected)
@@ -87,5 +90,5 @@ def update_live(state, selected: str | None, refresh: bool, list_error: ApiError
     errors.extend(error for error in (status_error, list_error) if error)
     any_response = status is not None or bool(state.get("latest_by_id")) or bool(state.get("alerts_by_id"))
     state.backend_unreachable = (
-        blocked or (errors[0] if errors and not any_response and all(error.code in UNREACHABLE for error in errors) else None)
+        base_error or (errors[0] if errors and not any_response and all(error.code in UNREACHABLE for error in errors) else None)
     )

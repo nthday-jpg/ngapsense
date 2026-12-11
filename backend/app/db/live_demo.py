@@ -17,6 +17,7 @@ from app.core.enums import RainSensorHealth, WaterSensorHealth
 from app.db.session import get_engine
 from app.models.tables import Station, Telemetry
 from app.services.stations import HEARTBEAT_TIMEOUT
+from app.services.water_alerts import evaluate_readings
 
 DEMO_ID = re.compile(r"demo-esp32-[0-9a-f]{10}")
 DEMO_FW = "demo-sim"
@@ -95,6 +96,14 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
 
 
 def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, heartbeat: bool) -> None:
+    device_ids = [profile.device_id for profile in profiles]
+    # Keep a concurrent status update from changing a station's demo marker mid-batch.
+    demo_ids = db.scalars(select(Station.device_id).where(
+        Station.device_id.in_(device_ids), Station.fw == DEMO_FW,
+    ).order_by(Station.device_id).with_for_update(key_share=True)).all()
+    if len(demo_ids) != len(device_ids):
+        raise RuntimeError("A simulator station is missing or no longer marked as a demo station.")
+
     rows = [profile.sample(now) for profile in profiles]
     db.execute(insert(Telemetry), rows)
     if heartbeat:
@@ -108,6 +117,7 @@ def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, he
             }
             for row in rows
         ])
+    evaluate_readings(db, {row["device_id"]: row["water_level"] for row in rows}, now)
 
 
 def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
@@ -137,13 +147,16 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
             next_sample = max(next_sample + SAMPLE_SECONDS, monotonic())
         sleep(max(0.0, deadline - monotonic()))
     finally:
-        if not connection.invalidated:
-            with connection.begin():
-                if profiles:
+        try:
+            if profiles and not connection.invalidated:
+                with connection.begin():
                     connection.execute(update(Station).where(
                         Station.device_id.in_([profile.device_id for profile in profiles]), Station.fw == DEMO_FW,
                     ).values(mqtt_online=False, status_at=datetime.now(UTC)))
-                connection.execute(select(func.pg_advisory_unlock(DEMO_LOCK)))
+        finally:
+            if not connection.invalidated:
+                with connection.begin():
+                    connection.execute(select(func.pg_advisory_unlock(DEMO_LOCK)))
 
 
 def positive_int(value: str) -> int:

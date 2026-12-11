@@ -1,6 +1,8 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.enums import AlertLevel
@@ -47,6 +49,23 @@ def evaluate_reading(
     rule = db.get(WaterAlertRule, device_id, with_for_update=True)
     if rule is None:
         return None
+    return _evaluate_rule(db, rule, water_level, timestamp)
+
+
+def evaluate_readings(db: Session, readings: Mapping[str, float], timestamp: datetime) -> None:
+    """Evaluate one batch of demo readings with a single rule query."""
+    rules = db.scalars(
+        select(WaterAlertRule).where(WaterAlertRule.device_id.in_(readings))
+        .order_by(WaterAlertRule.device_id).with_for_update()
+    )
+    for rule in rules:
+        _evaluate_rule(db, rule, readings[rule.device_id], timestamp)
+
+
+def _evaluate_rule(
+    db: Session, rule: WaterAlertRule, water_level: float, timestamp: datetime,
+) -> WaterThresholdCrossing | None:
+    device_id = rule.device_id
 
     above = water_level > rule.threshold_cm
     if above == rule.above_threshold:

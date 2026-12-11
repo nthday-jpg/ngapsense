@@ -62,7 +62,7 @@ def test_valid_telemetry_creates_station_and_one_record(engine, changes):
     {"water_level": -1}, {"rain_rate": -1}, {"water_level": float("nan")}, {"rain_mm": float("inf")},
     {"water_level": float("-inf")}, {"water_level": 10**400}, {"rain_mm": True}, {"water_level": "25.4"},
     {"rssi": -(2**31) - 1}, {"rssi": 2**31}, {"uptime_ms": 2**63}, {"uptime_ms": -1},
-    {"rssi": 1.0}, {"uptime_ms": True}, {"uptime_ms": "1"}, {"device_id": "another-device"},
+    {"rssi": 1.0}, {"uptime_ms": True}, {"uptime_ms": "1"}, {"device_id": "another-device"}, {"device_id": None},
 ])
 def test_invalid_telemetry_is_rejected_without_station_creation(engine, changes):
     send(engine, READING | changes)
@@ -122,7 +122,8 @@ def test_unsubscribed_or_malformed_topics_are_ignored(engine, topic):
 def test_multiple_unknown_devices_are_discovered_and_kept_separate(engine):
     other = "station-02"
     send(engine, {"online": True}, topic=f"lab/ngapsense/{other}/status")
-    send(engine, READING | {"device_id": other, "water_level": 40}, topic=f"lab/ngapsense/{other}/telemetry")
+    second_reading = {field: value for field, value in READING.items() if field != "device_id"}
+    send(engine, second_reading | {"water_level": 40}, topic=f"lab/ngapsense/{other}/telemetry")
     send(engine, READING)
     with Session(engine) as db:
         assert {station.device_id: station.mqtt_online for station in db.scalars(select(Station))} == {

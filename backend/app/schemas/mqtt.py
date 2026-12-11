@@ -43,7 +43,7 @@ def decode_payload(payload: bytes) -> dict:
 class TelemetryPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    device_id: StrictStr
+    device_id: StrictStr | None = None
     water_level: Measurement | None
     rain_mm: Measurement | None
     rain_rate: Measurement | None

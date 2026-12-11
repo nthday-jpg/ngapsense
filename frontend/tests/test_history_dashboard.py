@@ -62,6 +62,7 @@ def dashboard(monkeypatch):
         "sensors": {"water_level": None, "rain": None},
         "status_timestamp": None,
         "mqtt": {"connected": False},
+        "database": "connected",
         "alerts": [],
         "water_alerts": {},
         "http_errors": {},
@@ -85,6 +86,12 @@ def dashboard(monkeypatch):
                 raise HTTPError(request.full_url, state["http_errors"]["mqtt"], "", {}, BytesIO(b'{"detail":"failed"}'))
             body = BytesIO(json.dumps(state["mqtt"]).encode())
             if not state["mqtt"]["connected"]:
+                raise HTTPError(request.full_url, 503, "", {}, body)
+            return body
+        if url.path == "/health/db":
+            health = state["database"]
+            body = BytesIO(json.dumps({"database": health}).encode())
+            if health != "connected":
                 raise HTTPError(request.full_url, 503, "", {}, body)
             return body
         device, endpoint = url.path.split("/")[-2:]
@@ -435,7 +442,7 @@ def test_backend_connection_failure_stops_live_calls_and_recovers(dashboard):
     assert any("Trạng thái lần cuối · Online" in node.value for node in app.markdown)
     assert all("Trạm đang kết nối" not in node.value for node in app.markdown)
     assert any("Lần tải thông tin kết nối" in node.value and "07/12/2026 13:10:00" in node.value for node in app.caption)
-    assert any("MQTT · Đã tắt · Kết quả lần kiểm tra gần nhất" in node.value for node in app.caption)
+    assert any("MQTT · Chưa kết nối broker · Kết quả lần kiểm tra gần nhất" in node.value for node in app.caption)
     assert len(app.get("plotly_chart")) == 1
 
     requests.clear()
@@ -490,9 +497,33 @@ def test_mqtt_health_distinguishes_disconnected_and_db_outage(dashboard):
     assert not app.exception
 
 
+def test_confirmed_database_outage_avoids_station_batch_and_recovers(dashboard):
+    app, state, requests = dashboard
+    app.run()
+    state["http_errors"]["stations"] = 503
+    state["database"] = "unavailable"
+    state["mqtt"]["connected"] = True
+    requests.clear()
+    app.button(key="refresh_live").click().run()
+
+    assert {url.path for url in requests} == {"/stations", "/health/db", "/health/mqtt"}
+    assert list(app.dataframe[0].value["Kết nối"]) == ["Lần cuối: Online", "Lần cuối: Offline"]
+    assert any("Cơ sở dữ liệu" in node.value for node in app.warning)
+    assert any("MQTT · Đã kết nối broker · Kiểm tra lúc" in node.value for node in app.caption)
+    assert len(app.get("plotly_chart")) == 1
+
+    state["database"] = "connected"
+    del state["http_errors"]["stations"]
+    state["clock"] += 31
+    app.run()
+    assert overview(app, "strong")[0] == "12.00 cm"
+    assert any("Đã kết nối backend" in node.value for node in app.markdown)
+    assert not app.exception
+
+
 def test_mqtt_health_failure_is_independent_and_recovers_on_list_poll(dashboard):
     app, state, requests = dashboard
-    state["mqtt"] = {"enabled": True, "connected": True}
+    state["mqtt"] = {"connected": True}
     app.run()
     state["http_errors"]["mqtt"] = 503
     app.button(key="refresh_live").click().run()

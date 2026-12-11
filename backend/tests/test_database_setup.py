@@ -1,28 +1,26 @@
-import sys
-from datetime import UTC, datetime, timedelta
-from itertools import pairwise
-from unittest.mock import Mock
+from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy import create_engine, event, inspect, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.enums import AlertLevel
-from app.db import init_db, seed_db
-from app.models.tables import Alert, Station, Telemetry
+from app.db import init_db
+from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
 
 NOW = datetime(2026, 12, 6, 1, tzinfo=UTC)
-DEMO_IDS = {seed_db.ONLINE_ID, seed_db.OFFLINE_ID, seed_db.EMPTY_ID}
 
 
 @pytest.fixture
-def engine(monkeypatch):
-    engine = create_engine("sqlite://")
-    with engine.connect() as connection:
-        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+def engine(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'constraints.db'}")
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
     monkeypatch.setattr(init_db, "get_engine", lambda: engine)
-    monkeypatch.setattr(seed_db, "get_engine", lambda: engine)
     init_db.main()
     try:
         yield engine
@@ -107,82 +105,46 @@ def test_negative_uptime_is_rejected(engine, model):
         with pytest.raises(IntegrityError, match="uptime_ms"), db.begin_nested():
             db.add(invalid)
 
+def test_init_upgrades_unified_schema_and_preserves_telemetry(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
+    monkeypatch.setattr(init_db, "get_engine", lambda: engine)
+    try:
+        older_tables = [table for table in Base.metadata.sorted_tables if table.name != "water_alert_rules"]
+        Base.metadata.create_all(engine, tables=older_tables)
+        with Session(engine) as db, db.begin():
+            db.add(Station(device_id="real-01"))
+            db.flush()
+            db.add(Telemetry(device_id="real-01", timestamp=NOW, water_level=12.0))
 
-def test_seed_is_repeatable_and_refresh_preserves_unmanaged_stations(engine, monkeypatch):
-    clock = Mock(now=Mock(return_value=NOW))
-    monkeypatch.setattr(seed_db, "datetime", clock)
-    monkeypatch.setattr(sys, "argv", ["seed_db"])
-    unmanaged = {"real-01", "demo-unmanaged"}
-    with Session(engine) as db, db.begin():
-        db.add_all(Station(device_id=device_id) for device_id in unmanaged)
-        db.flush()
-        for device_id in unmanaged:
-            db.add_all([
-                Telemetry(device_id=device_id, water_level=40.0, rain_mm=3.0, rain_rate=9.0, timestamp=NOW),
-                Alert(device_id=device_id, level=AlertLevel.WATCH, water_level=40.0, timestamp=NOW),
-            ])
-
-    def snapshot(device_ids):
+        init_db.main()
+        init_db.main()
+        assert set(inspect(engine).get_table_names()) == {
+            "stations", "telemetry", "alerts", "water_alert_rules", "users",
+        }
         with Session(engine) as db:
-            return [
-                db.execute(select(table).where(table.c.device_id.in_(device_ids)).order_by(*table.primary_key.columns))
-                .all()
-                for table in (Station.__table__, Telemetry.__table__, Alert.__table__)
-            ]
-
-    unmanaged_before = snapshot(unmanaged)
-    seed_db.main()
-    demo_before = snapshot(DEMO_IDS)
-    assert [len(rows) for rows in demo_before] == [3, 16, 4]
-    assert all(row.device_id != seed_db.EMPTY_ID for rows in demo_before[1:] for row in rows)
-    stations, readings, _ = demo_before
-    assert {row.device_id: row.mqtt_online for row in stations} == {
-        seed_db.ONLINE_ID: True, seed_db.OFFLINE_ID: False, seed_db.EMPTY_ID: False,
-    }
-    assert any(row.water_level == row.rain_mm == row.rain_rate == 0 for row in readings)
-    online = sorted((row for row in readings if row.device_id == seed_db.ONLINE_ID), key=lambda row: row.timestamp)
-    offline = sorted((row for row in readings if row.device_id == seed_db.OFFLINE_ID), key=lambda row: row.timestamp)
-    assert [(new.timestamp - old.timestamp).total_seconds() for old, new in pairwise(online)] == [
-        5, 5, 5, 20, 5, 5, 5, 5, 5, 5, 5, 5,
-    ]
-    assert all(new.timestamp - old.timestamp == timedelta(seconds=5) for old, new in pairwise(offline))
-    assert online[-1].water_level is None and online[-1].rain_mm is not None
-    assert offline[-1].water_level is not None and offline[-1].rain_mm is offline[-1].rain_rate is None
-    online_by_age = {int((online[-1].timestamp - row.timestamp).total_seconds()): row for row in online}
-    # Four tips in total. By 5 s before seed the oldest tip has left the 60 s window.
-    assert online_by_age[15].rain_mm == pytest.approx(3 * 0.2794)
-    assert online_by_age[15].rain_rate == pytest.approx(3 * 0.2794 * 60)
-    assert online_by_age[10].rain_mm is online_by_age[10].rain_rate is None
-    assert online_by_age[5].rain_mm == pytest.approx(4 * 0.2794)
-    assert online_by_age[5].rain_rate == pytest.approx(3 * 0.2794 * 60)
-    assert online[-1].rain_mm == pytest.approx(4 * 0.2794)
-    assert online[-1].rain_rate == pytest.approx(3 * 0.2794 * 60)
-
-    clock.now.return_value = NOW + timedelta(minutes=10)
-    seed_db.main()
-    assert snapshot(DEMO_IDS) == demo_before
-
-    monkeypatch.setattr(sys, "argv", ["seed_db", "--refresh"])
-    seed_db.main()
-    demo_after = snapshot(DEMO_IDS)
-    assert [len(rows) for rows in demo_after] == [3, 16, 4]
-    assert demo_after[0][0].last_heartbeat_at - demo_before[0][0].last_heartbeat_at == timedelta(minutes=10)
-    assert snapshot(unmanaged) == unmanaged_before
+            assert db.scalars(select(Telemetry)).one().water_level == 12.0
+            assert db.get(Station, "real-01") is not None
+    finally:
+        engine.dispose()
 
 
-def test_failed_refresh_rolls_back_demo_deletes(engine, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["seed_db"])
-    seed_db.main()
-    monkeypatch.setattr(sys, "argv", ["seed_db", "--refresh"])
+def test_water_alert_rule_requires_station_and_defaults_to_below_threshold(engine):
+    with Session(engine) as db, db.begin():
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"), db.begin_nested():
+            db.add(WaterAlertRule(device_id="missing", threshold_cm=20))
+        db.add(Station(device_id="real-01"))
+        db.flush()
+        rule = WaterAlertRule(device_id="real-01", threshold_cm=0)
+        db.add(rule)
+        db.flush()
+        assert rule.threshold_cm == 0
+        assert rule.above_threshold is False
 
-    @event.listens_for(engine, "before_cursor_execute")
-    def fail_telemetry_insert(_conn, _cursor, statement, _params, _context, _many):
-        if statement.startswith("INSERT INTO telemetry"):
-            raise OperationalError(None, None, RuntimeError("simulated write failure"))
 
-    with pytest.raises(SystemExit, match="Could not seed demo data"):
-        seed_db.main()
-    with Session(engine) as db:
-        assert set(db.scalars(select(Station.device_id))) == DEMO_IDS
-        assert len(db.scalars(select(Telemetry.id)).all()) == 16
-        assert len(db.scalars(select(Alert.id)).all()) == 4
+@pytest.mark.parametrize("invalid", [-1.0, float("nan"), float("inf"), float("-inf")])
+def test_water_alert_rule_rejects_invalid_threshold(engine, invalid):
+    with Session(engine) as db, db.begin():
+        db.add(Station(device_id="real-01"))
+        db.flush()
+        with pytest.raises(IntegrityError), db.begin_nested():
+            db.add(WaterAlertRule(device_id="real-01", threshold_cm=invalid))

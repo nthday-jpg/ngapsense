@@ -29,13 +29,10 @@ class MqttIngestion:
         self._connected: Event = Event()
         self._subscribed: Event = Event()
         self._pending_message_id: int | None = None
-        self._subscriptions: list[tuple[str, int]] = []
-        for device_id in sorted(config.allowed_device_ids):
-            device_topic: str = f"{config.topic_root}/{device_id}"
-            self._subscriptions.extend([
-                (f"{device_topic}/telemetry", 0),
-                (f"{device_topic}/status", 1),
-            ])
+        self._subscriptions: list[tuple[str, int]] = [
+            (f"{config.topic_root}/+/telemetry", 0),
+            (f"{config.topic_root}/+/status", 1),
+        ]
 
         self.client: mqtt.Client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
@@ -92,11 +89,6 @@ class MqttIngestion:
         if reason_code != 0:
             logger.warning("MQTT broker refused the connection (%s)", reason_code)
             return
-        topics = [
-            (f"{self.config.topic_root}/+/{kind}", qos)
-            for kind, qos in (("telemetry", 0), ("status", 1))
-        ]
-        result, _ = client.subscribe(topics)
         self._connected.set()
         logger.info("Connected to MQTT broker")
         result: mqtt.MQTTErrorCode
@@ -162,7 +154,7 @@ class MqttIngestion:
     def _on_message(self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         received_at: datetime = datetime.now(UTC)
         try:
-            alert = ingest_message(
+            alert: WaterThresholdCrossing | None = ingest_message(
                 self.engine,
                 self.config,
                 message.topic,
@@ -173,5 +165,9 @@ class MqttIngestion:
         except Exception as error:
             # A callback failure must not terminate Paho's network thread. Avoid logging payloads or driver text.
             logger.error("Unexpected MQTT ingestion failure (%s)", type(error).__name__)
+            return
         if alert is not None and self.on_water_alert is not None:
-            self.on_water_alert(alert)
+            try:
+                self.on_water_alert(alert)
+            except Exception as error:
+                logger.error("Could not dispatch water alert (%s)", type(error).__name__)

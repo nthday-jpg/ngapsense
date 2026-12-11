@@ -1,11 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.live_demo import DEMO_FW, DEMO_ID, load_demo_stations, write_samples
-from app.models.tables import Base, Station, Telemetry
+from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
 
 DEMO = "demo-esp32-0123456789"
 OTHER = "demo-esp32-abcdef1234"
@@ -47,6 +48,47 @@ def test_live_demo_reuses_its_stations_and_appends_without_touching_other_statio
         assert db.get_one(Station, new_id).fw == DEMO_FW
         assert not db.get_one(Station, OTHER).mqtt_online
         assert db.scalar(select(Telemetry).where(Telemetry.device_id == OTHER)) is None
+
+
+def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
+    now = datetime.now(UTC)
+    with Session(engine) as db, db.begin():
+        db.add(Station(device_id=DEMO, fw=DEMO_FW))
+        db.add(Station(device_id=OTHER, fw="0.2.0"))
+        db.add_all([
+            WaterAlertRule(device_id=DEMO, threshold_cm=0),
+            WaterAlertRule(device_id=OTHER, threshold_cm=0),
+        ])
+        profiles = load_demo_stations(db, 1)
+
+    def fail_alert_insert(*_args):
+        raise OperationalError(None, None, RuntimeError("simulated alert write failure"))
+
+    event.listen(Alert, "before_insert", fail_alert_insert)
+    try:
+        with pytest.raises(OperationalError), Session(engine) as db, db.begin():
+            write_samples(db, profiles, now, heartbeat=True)
+    finally:
+        event.remove(Alert, "before_insert", fail_alert_insert)
+
+    with Session(engine) as db:
+        assert db.scalar(select(Telemetry)) is None
+        assert not db.get_one(WaterAlertRule, DEMO).above_threshold
+        assert not db.get_one(Station, DEMO).mqtt_online
+
+    for tick in range(2):
+        with Session(engine) as db, db.begin():
+            write_samples(db, profiles, now + timedelta(seconds=5 * tick), heartbeat=True)
+    with Session(engine) as db:
+        assert db.scalars(select(Alert.device_id)).all() == [DEMO]
+        assert db.scalars(select(Telemetry.device_id)).all() == [DEMO, DEMO]
+        assert db.get_one(WaterAlertRule, DEMO).above_threshold
+        assert not db.get_one(WaterAlertRule, OTHER).above_threshold
+
+    with Session(engine) as db, db.begin():
+        db.get_one(Station, DEMO).fw = "0.2.0"
+    with pytest.raises(RuntimeError, match="no longer marked"), Session(engine) as db, db.begin():
+        write_samples(db, profiles, now, heartbeat=True)
 
 
 def test_live_demo_does_not_take_over_a_still_active_station(engine):

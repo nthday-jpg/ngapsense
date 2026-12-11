@@ -120,6 +120,13 @@ def get_mqtt_health() -> dict:
     return data
 
 
+def get_database_health() -> str:
+    database = get_json("/health/db", accepted_error=503).get("database")
+    if database not in ("connected", "unavailable", "schema_incomplete"):
+        raise ApiError("response")
+    return database
+
+
 def get_status(device_id: str) -> dict:
     data = get_json(station_path(device_id, "status"))
     if not valid_station(data) or data["device_id"] != device_id:

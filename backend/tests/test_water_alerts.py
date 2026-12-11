@@ -82,6 +82,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, secur
             ["starttls", "login", "send_message"] if security == "starttls" else ["login", "send_message"]
         )
         assert mailer.call_args.args == ("smtp.example.com", 587 if security == "starttls" else 465)
+        assert mailer.call_args.kwargs["timeout"] == email_alerts.SMTP_TIMEOUT
         sent.clear()
 
         api.put(PATH, json={"threshold_cm": 30})  # Saving the same rule leaves its latch alone.
@@ -96,6 +97,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, secur
         assert api.put(PATH, json={"threshold_cm": None}).json()["threshold_cm"] is None
         publish(45)
         assert len(api.get("/stations/device-1/alerts").json()["items"]) == 2
+    assert mailer.return_value.__exit__.call_count == 2
 
 
 def test_bad_settings_and_rollback_do_not_send_mail(live_api, monkeypatch):
@@ -120,6 +122,49 @@ def test_bad_settings_and_rollback_do_not_send_mail(live_api, monkeypatch):
         event.remove(engine, "before_cursor_execute", fail_insert)
         publish(35)
         enqueue.assert_called_once()
+
+
+def test_crossings_are_stored_without_smtp_and_threshold_changes_reset_latch(live_api, monkeypatch):
+    _, publish = live_api
+    for key in ("SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_TO"):
+        monkeypatch.delenv(key)
+    worker = Mock()
+    monkeypatch.setattr(main, "EmailAlerts", worker)
+    with TestClient(main.app) as api:
+        publish(10)
+        assert api.put(PATH, json={"threshold_cm": 30}).json()["email_configured"] is False
+        publish(40)
+        api.put(PATH, json={"threshold_cm": 35})
+        publish(40)
+        publish(41)
+        assert [item["water_level"] for item in api.get("/stations/device-1/alerts").json()["items"]] == [40, 40]
+    worker.assert_not_called()
+
+
+def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog):
+    _, publish = live_api
+    sent = Event()
+    delivery = Mock(side_effect=[OSError("private SMTP reply"), None])
+
+    def deliver(config, alert):
+        delivery(config, alert)
+        sent.set()
+
+    monkeypatch.setattr(email_alerts, "send_alert", deliver)
+    with TestClient(main.app) as api:
+        publish(10)
+        assert api.put(PATH, json={"threshold_cm": 30}).status_code == 200
+        publish(35)
+        publish(30)
+        publish(40)
+        assert sent.wait(3)
+        assert delivery.call_count == 2
+        latest = api.get("/stations/device-1/latest").json()["reading"]
+        assert latest["water_level"] == 40
+        history = api.get("/stations/device-1/alerts").json()["items"]
+        assert [item["water_level"] for item in history] == [40, 35]
+        assert "Could not email alert for device-1 (OSError)" in caplog.text
+        assert "private SMTP reply" not in caplog.text
 
 
 def test_smtp_rejects_invalid_addresses_and_requires_tls(live_api, monkeypatch):

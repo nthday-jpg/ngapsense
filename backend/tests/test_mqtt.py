@@ -1,7 +1,7 @@
 import socket
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +14,7 @@ from app import mqtt
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Base, Telemetry
+from app.services.water_alerts import WaterThresholdCrossing
 
 REAL_CLIENT = mqtt.mqtt.Client
 
@@ -85,7 +86,7 @@ def test_one_client_subscribes_on_each_connect_and_stops_before_disposing_db(mon
         assert client.subscribe.call_count == 2
         client.subscribe.assert_called_with(topics)
 
-        ingest = Mock()
+        ingest = Mock(return_value=None)
         monkeypatch.setattr(mqtt, "ingest_message", ingest)
         before = datetime.now(UTC)
         topic = "ngapsense/new-station/telemetry"
@@ -113,7 +114,7 @@ def suback(*codes):
 
 
 @pytest.mark.parametrize("failed_result", [mqtt.mqtt.MQTT_ERR_NO_CONN, ValueError("bad request")])
-def test_failed_subscribe_send_leaves_broker_connected(monkeypatch, enabled_mqtt, caplog, failed_result):
+def test_failed_subscribe_send_leaves_broker_connected(monkeypatch, local_mqtt, caplog, failed_result):
     client = Mock()
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
     client.socket.return_value = None
@@ -125,44 +126,48 @@ def test_failed_subscribe_send_leaves_broker_connected(monkeypatch, enabled_mqtt
         else:
             client.subscribe.return_value = (failed_result, None)
         ingestion._on_connect(client, None, None, 0, None)
-        ingestion._on_subscribe(client, None, 42, suback(0, 1, 0, 1), None)
+        ingestion._on_subscribe(client, None, 42, suback(0, 1), None)
         assert not ingestion.subscribed
-        assert api.get("/health/mqtt").json() == {"enabled": True, "connected": True}
+        assert api.get("/health/mqtt").json() == {"connected": True}
+        client.subscribe.assert_called_once()
         assert "Could not send MQTT subscriptions" in caplog.text
 
 
-@pytest.mark.parametrize("codes", [(0, 1, 0, 1), (0, 128, 0, 128), (0, 1, 0), (128, 128, 128, 128)])
+@pytest.mark.parametrize("codes", [(0, 1), (0, 128), (0,), (0, 1, 0), (128, 128)])
 def test_suback_tracks_the_full_topic_batch(caplog, codes):
-    config = mqtt.MqttConfig(enabled=True, allowed_device_ids=frozenset({"device-1", "device-2"}))
+    config = mqtt.MqttConfig(topic_root="lab/ngapsense")
     ingestion = mqtt.MqttIngestion(config, get_engine())
     client = Mock()
     client.subscribe.side_effect = [(mqtt.mqtt.MQTT_ERR_SUCCESS, 12), (mqtt.mqtt.MQTT_ERR_SUCCESS, 13)]
     ingestion._on_connect(client, None, None, 0, None)
     assert ingestion.connected and not ingestion.subscribed
-    ingestion._on_subscribe(client, None, 11, suback(0, 1, 0, 1), None)
+    ingestion._on_subscribe(client, None, 11, suback(0, 1), None)
     assert not ingestion.subscribed
     ingestion._on_subscribe(client, None, 12, suback(*codes), None)
-    assert ingestion.subscribed is (codes == (0, 1, 0, 1))
+    assert ingestion.subscribed is (codes == (0, 1))
     if 128 in codes:
-        assert "MQTT SUBACK rejected ngapsense/device-1/status" in caplog.text
-        assert "MQTT SUBACK rejected ngapsense/device-2/status" in caplog.text
-    if len(codes) != 4:
-        assert "returned 3 codes for 4 topics" in caplog.text
+        assert "MQTT SUBACK rejected lab/ngapsense/+/status" in caplog.text
+    if len(codes) != 2:
+        assert f"returned {len(codes)} codes for 2 topics" in caplog.text
+    ingestion._on_subscribe(client, None, 12, suback(0, 1), None)
+    assert ingestion.subscribed is (codes == (0, 1))  # The matching MID was consumed.
     assert ingestion.connected
     ingestion._on_disconnect(client, None, None, 128, None)
     assert not ingestion.connected and not ingestion.subscribed
     ingestion._on_connect(client, None, None, 0, None)
     assert ingestion.connected and not ingestion.subscribed
-    ingestion._on_subscribe(client, None, 12, suback(0, 1, 0, 1), None)
+    ingestion._on_subscribe(client, None, 12, suback(0, 1), None)
     assert not ingestion.subscribed
-    ingestion._on_subscribe(client, None, 13, suback(0, 0, 0, 0), None)
-    assert ingestion.subscribed and client.subscribe.call_count == 2
+    ingestion._on_subscribe(client, None, 13, suback(0, 0), None)
+    assert ingestion.subscribed
+    topics = [("lab/ngapsense/+/telemetry", 0), ("lab/ngapsense/+/status", 1)]
+    assert client.subscribe.call_args_list == [call(topics), call(topics)]
 
 
 def test_message_callback_recovers_from_invalid_payload_and_unexpected_failure(monkeypatch, caplog):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
-    config = mqtt.MqttConfig(enabled=True, allowed_device_ids=frozenset({"device-1"}))
+    config = mqtt.MqttConfig()
     ingestion = mqtt.MqttIngestion(config, engine)
     message = SimpleNamespace(topic="ngapsense/device-1/telemetry", retain=False, payload=b'{"private":\xff}')
     try:
@@ -179,3 +184,20 @@ def test_message_callback_recovers_from_invalid_payload_and_unexpected_failure(m
         assert "private" not in caplog.text
     finally:
         engine.dispose()
+
+
+def test_notification_failure_leaves_next_message_able_to_dispatch(monkeypatch, caplog):
+    crossing = WaterThresholdCrossing("device-1", 20, 10, datetime.now(UTC))
+    ingest = Mock(side_effect=[crossing, None, crossing])
+    dispatch = Mock(side_effect=[RuntimeError("private notification"), None])
+    monkeypatch.setattr(mqtt, "ingest_message", ingest)
+    ingestion = mqtt.MqttIngestion(mqtt.MqttConfig(), get_engine(), dispatch)
+    message = SimpleNamespace(topic="ngapsense/device-1/telemetry", payload=b"{}", retain=False)
+
+    for _ in range(3):
+        ingestion.client.on_message(ingestion.client, None, message)
+
+    assert ingest.call_count == 3
+    assert dispatch.call_args_list == [call(crossing), call(crossing)]
+    assert "Could not dispatch water alert (RuntimeError)" in caplog.text
+    assert "private notification" not in caplog.text

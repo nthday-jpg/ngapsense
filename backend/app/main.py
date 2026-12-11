@@ -14,7 +14,9 @@ from sqlalchemy.orm import Session
 
 from app.api.stations import router as stations_router
 from app.core.config import get_mqtt_config, get_smtp_config
+from app.db.init_db import SCHEMA_INIT_COMMAND
 from app.db.session import get_db, get_engine
+from app.models.tables import Base
 from app.mqtt import MqttIngestion
 from app.services.email_alerts import EmailAlerts
 from app.services.stations import StationDataNotFound
@@ -38,7 +40,7 @@ async def lifespan(app: FastAPI):
             worker.start()
             email_alerts = worker
         else:
-            logger.warning("Email alerts need SMTP_USERNAME, SMTP_PASSWORD and SMTP_TO in .env")
+            logger.info("SMTP is unconfigured; water alerts are stored in PostgreSQL")
         ingestion = MqttIngestion(config, engine, on_water_alert=email_alerts.enqueue if email_alerts else None)
         ingestion.start()
         app.state.mqtt = ingestion
@@ -118,8 +120,21 @@ async def mqtt_health(request: Request) -> JSONResponse:
 
 @app.get(
     "/health/db",
-    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable"}},
+    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable or schema incomplete"}},
 )
-def database_health(db: Annotated[Session, Depends(get_db)]) -> dict[str, str]:
-    db.execute(text("SELECT 1")).scalar_one()
-    return {"database": "connected"}
+def database_health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
+    missing = db.execute(text("""
+        SELECT required.name FROM unnest(CAST(:tables AS text[])) AS required(name)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_class
+            WHERE oid = pg_catalog.to_regclass(required.name) AND relkind IN ('r', 'p')
+        )
+        ORDER BY required.name
+    """), {"tables": list(Base.metadata.tables)}).scalars().all()
+    if missing:
+        return JSONResponse(status_code=503, content={
+            "database": "schema_incomplete",
+            "missing_tables": missing,
+            "detail": f"Run {SCHEMA_INIT_COMMAND}",
+        })
+    return JSONResponse({"database": "connected"})

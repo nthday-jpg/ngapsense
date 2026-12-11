@@ -1,3 +1,5 @@
+import smtplib
+import socket
 from unittest.mock import Mock
 
 import pytest
@@ -19,10 +21,15 @@ def isolated_database_config(monkeypatch, tmp_path):
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
     client.socket.return_value = None
     monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
-    monkeypatch.setenv(
-        "DATABASE_URL", "postgresql+psycopg://test:unit-test-secret@127.0.0.1:5432/test"
-    )
-    yield
-    if engine_getter.cache_info().currsize:
-        engine_getter().dispose()
-    engine_getter.cache_clear()
+    for name in ("SMTP", "SMTP_SSL"):
+        monkeypatch.setattr(smtplib, name, Mock(side_effect=AssertionError("Unexpected SMTP connection")))
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        monkeypatch.setenv("DATABASE_URL", f"postgresql+psycopg://test:unit-test-secret@127.0.0.1:{port}/test")
+        try:
+            yield
+        finally:
+            if engine_getter.cache_info().currsize:
+                engine_getter().dispose()
+            engine_getter.cache_clear()

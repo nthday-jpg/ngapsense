@@ -36,6 +36,7 @@ def test_missing_config_fails_startup_clearly(monkeypatch):
 
 def test_db_endpoint_success_failure_and_recovery_without_api_restart():
     db = Mock(spec=Session)
+    db.execute.return_value.scalars.return_value.all.return_value = []
 
     def override_db():
         yield db
@@ -45,7 +46,9 @@ def test_db_endpoint_success_failure_and_recovery_without_api_restart():
         with TestClient(app) as client:
             assert client.get("/health/db").json() == {"database": "connected"}
             assert client.get("/health/db").status_code == 200
-            assert str(db.execute.call_args.args[0]) == "SELECT 1"
+            assert set(db.execute.call_args.args[1]["tables"]) == {
+                "stations", "telemetry", "alerts", "water_alert_rules", "users",
+            }
             db.execute.side_effect = OperationalError(
                 "SELECT 1", {}, psycopg.errors.CannotConnectNow("postgresql://test:unit-test-secret@localhost/test")
             )
@@ -58,6 +61,21 @@ def test_db_endpoint_success_failure_and_recovery_without_api_restart():
             assert client.get("/health/db").status_code == 200
     finally:
         app.dependency_overrides.clear()
+
+
+def test_database_health_identifies_missing_schema_tables(monkeypatch):
+    db = Mock(spec=Session)
+    db.execute.return_value.scalars.return_value.all.return_value = ["water_alert_rules"]
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    with TestClient(app) as client:
+        response = client.get("/health/db")
+        assert response.status_code == 503
+        assert response.json() == {
+            "database": "schema_incomplete",
+            "missing_tables": ["water_alert_rules"],
+            "detail": "Run uv run --directory backend python -m app.db.init_db",
+        }
+        assert client.get("/health").status_code == 200
 
 
 def test_database_health_returns_safe_500_for_programming_error(monkeypatch, caplog):

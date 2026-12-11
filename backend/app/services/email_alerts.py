@@ -66,6 +66,6 @@ class EmailAlerts:
                 continue
             try:
                 send_alert(self.config, alert)
-            except (OSError, ValueError) as error:
+            except Exception as error:
                 # SMTP replies and errors may include credentials or addresses.
                 logger.warning("Could not email alert for %s (%s)", alert.device_id, type(error).__name__)

@@ -8,6 +8,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import MQTT_DEVICE_ID_MAX_LENGTH, MQTT_TOPIC_SEGMENT, MqttConfig
+from app.db.init_db import SCHEMA_INIT_COMMAND
 from app.models.tables import Station, Telemetry
 from app.schemas.mqtt import StatusPayload, TelemetryPayload, decode_payload
 from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
@@ -55,7 +56,7 @@ def ingest_message(
     try:
         data = decode_payload(raw_payload)
         payload = TelemetryPayload.model_validate(data) if kind == "telemetry" else StatusPayload.model_validate(data)
-        if payload.device_id is not None and payload.device_id != device_id:
+        if "device_id" in payload.model_fields_set and payload.device_id != device_id:
             raise ValueError("Payload device_id differs from topic")
     except (ValueError, RecursionError):
         logger.warning("Rejected invalid MQTT %s payload for %s", kind, device_id)
@@ -74,7 +75,7 @@ def ingest_message(
                 insert = sqlite_insert if engine.dialect.name == "sqlite" else postgres_insert
                 db.execute(insert(Station).values(device_id=device_id).on_conflict_do_nothing(index_elements=["device_id"]))
             if isinstance(payload, TelemetryPayload):
-                db.add(Telemetry(timestamp=received_at, **payload.model_dump()))
+                db.add(Telemetry(device_id=device_id, timestamp=received_at, **payload.model_dump(exclude={"device_id"})))
                 # Acquire the telemetry foreign key's station lock before the rule lock.
                 db.flush()
                 crossing = evaluate_reading(db, device_id, payload.water_level, received_at)
@@ -88,5 +89,7 @@ def ingest_message(
         logger.warning(
             "Could not store MQTT %s for %s (%s, SQLSTATE %s)", kind, device_id, type(error).__name__, sqlstate or "-",
         )
+        if sqlstate == "42P01":
+            logger.warning("NgapSense database table missing. Run %s", SCHEMA_INIT_COMMAND)
         return None
     return crossing

@@ -14,7 +14,8 @@ def reset_database(connection: Connection, *, confirm: bool) -> bool:
     database, schema = connection.execute(select(func.current_database(), func.current_schema())).one()
     if schema is None:
         raise RuntimeError("No default PostgreSQL schema is available for the configured role.")
-    print(f"Target: {connection.engine.url.host} / {database}.{schema}", flush=True)
+    url = connection.engine.url
+    print(f"Target: {url.host}:{url.port or 5432} / {database}.{schema}", flush=True)
 
     known_tables = Base.metadata.tables.keys()
     tables = sorted(known_tables & set(inspect(connection).get_table_names(schema=schema)))
@@ -25,6 +26,7 @@ def reset_database(connection: Connection, *, confirm: bool) -> bool:
     # Qualify each application table so a search-path fallback cannot change the target.
     quote = connection.dialect.identifier_preparer.quote_identifier
     qualified = [f"{quote(schema)}.{quote(name)}" for name in tables]
+    print("A confirmed reset deletes application data, including user accounts and water alert rules.")
     if not confirm:
         for name, target in zip(tables, qualified, strict=True):
             count = connection.scalar(text(f"SELECT count(*) FROM {target}"))
