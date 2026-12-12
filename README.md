@@ -51,7 +51,8 @@ REST của đồ án cũng chưa xác thực.
 | --- | --- |
 | `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `device_id`, `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có số đo, không retain. |
 | `status` | `{"online":true}` lúc kết nối và mỗi 30 giây, retain, QoS 0. Last Will là `{"online":false}`, retain, QoS 1. |
-| `cmd`, `cmd/ack` | Firmware ghi log lệnh đến và trả `{"result":"received"}`. ACK xác nhận đã nhận lệnh. |
+| `cmd` | Lệnh JSON điều khiển LED hoặc buzzer. Gửi với `retain=false`. |
+| `cmd/ack` | Kết quả thực thi lệnh, QoS 0, `retain=false`. |
 
 Ví dụ telemetry với nước không khả dụng và hai số đo mưa bằng 0.
 
@@ -73,11 +74,85 @@ telemetry đều giữ nguyên heartbeat. Offline status chuyển trạm sang of
 Backend bỏ qua telemetry retained được phát lại. MQTT QoS 0 và xử lý đồng bộ
 có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 
+### Mạch Wokwi
+
 Để thử Wokwi, đặt `DEVICE_ID` riêng cho mỗi trạm và khớp broker và root trong
 `firmware/config.h`. Chạy `uv run python firmware/bundle.py` rồi dùng
 `firmware/dist/wokwi_sketch.ino`, `firmware/diagram.json` và `firmware/libraries.txt`
-trong dự án ESP32 Wokwi. Đổi khoảng cách HC-SR04, nhấn **R** cho mưa hoặc **S**
-cho servo. Có thể xem MQTT của một trạm bằng `uv run python -u backend/mqtt_listener.py`.
+trong dự án ESP32 Wokwi.
+
+| Linh kiện | GPIO và cách nối |
+| --- | --- |
+| HC-SR04 | TRIG GPIO 5, ECHO GPIO 18. Chỉnh khoảng cách để đổi mực nước. |
+| Nút mô phỏng gàu lật | GPIO 23, nhấn **R**. |
+| Servo và nút điều khiển | PWM GPIO 25, nút GPIO 26, nhấn **S**. |
+| LED cảnh báo đỏ | GPIO 32 qua điện trở 220 Ω tới anode, cathode nối GND. |
+| Piezo buzzer | Chân dương (`2`) nối GPIO 27, chân âm (`1`) nối GND. |
+
+LED và buzzer đều tắt khi khởi động. Chúng hoạt động độc lập và chỉ đổi trạng
+thái theo lệnh MQTT. Có thể xem telemetry và trạng thái của một trạm bằng
+`uv run python -u backend/mqtt_listener.py`.
+
+### Lệnh LED và buzzer
+
+Publish vào `ngapsense/{device_id}/cmd` với `retain=false`. Payload là một đối
+tượng JSON UTF-8, bắt buộc có `command_id` và `action` là chuỗi không rỗng. Dùng
+một `command_id` riêng cho mỗi lệnh để khớp với ACK. Firmware dùng buffer MQTT
+320 byte cho cả gói, gồm header và topic. Gói vượt buffer bị bỏ qua. Hãy giữ
+payload tối đa 256 byte để còn chỗ cho phần đầu gói với topic mặc định.
+
+| `action` | Thao tác và thời điểm ACK `success` |
+| --- | --- |
+| `led_on` | Bật LED, ACK sau khi đặt GPIO 32 ở mức cao. |
+| `led_off` | Tắt LED, ACK sau khi đặt GPIO 32 ở mức thấp. |
+| `buzzer_beep` | Phát âm 2 kHz trong 500 ms, ACK sau khi buzzer đã tắt. |
+
+Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
+
+```json
+{"command_id":"cmd-001","action":"led_on","result":"success"}
+```
+
+```json
+{"command_id":"cmd-004","action":"unknown_action","result":"error","error":"unsupported_action"}
+```
+
+| Mã `error` | Ý nghĩa |
+| --- | --- |
+| `invalid_action` | `action` thiếu, rỗng, sai kiểu hoặc lặp lại trong đối tượng. ACK bỏ trường `action`. |
+| `unsupported_action` | `action` là chuỗi ngoài ba lệnh được hỗ trợ. |
+| `buzzer_busy` | Một lần phát âm đang diễn ra. |
+| `buzzer_unavailable` | Firmware không thể khởi tạo, bật hoặc tắt PWM cho buzzer. |
+
+JSON hỏng hoặc `command_id` thiếu, rỗng, sai kiểu hay lặp lại được ghi lỗi trên
+Serial Monitor. Firmware bỏ qua lệnh và không gửi ACK khi không xác định được ID.
+Kết quả được gửi một lần bằng QoS 0, vì vậy ACK có thể mất khi kết nối gián đoạn.
+Tính năng điều khiển hiện có ở firmware. FastAPI và Streamlit chưa tích hợp gửi lệnh.
+
+### Thử lệnh bằng MQTT client
+
+Khởi động Wokwi và đợi Serial Monitor báo đã kết nối MQTT. Mở terminal thứ nhất
+để nghe ACK. Thay `esp32-01-7f3a9c` bằng `DEVICE_ID` của mô phỏng nếu đã đổi.
+
+```powershell
+mosquitto_sub -h broker.emqx.io -p 1883 -t 'ngapsense/esp32-01-7f3a9c/cmd/ack' -q 0 -v
+```
+
+Trong terminal PowerShell thứ hai, chạy lần lượt các lệnh dưới đây. Các lệnh
+`mosquitto_pub` dùng `retain=false` mặc định vì không có tùy chọn `-r`.
+
+```powershell
+$topic = 'ngapsense/esp32-01-7f3a9c/cmd'
+'{"command_id":"cmd-001","action":"led_on"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+'{"command_id":"cmd-002","action":"led_off"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+'{"command_id":"cmd-003","action":"buzzer_beep"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+```
+
+Quan sát LED bật rồi tắt, buzzer phát âm khoảng nửa giây và mỗi ACK khớp ID.
+Thử bíp khi LED đang sáng để kiểm tra LED vẫn sáng. Gửi `led_off` trong lúc
+buzzer phát để kiểm tra âm báo vẫn kết thúc theo bộ định thời. Thử
+`{"command_id":"cmd-004","action":"unknown_action"}` để nhận ACK lỗi và gửi
+JSON thiếu dấu `}` để kiểm tra Serial Monitor báo lỗi mà GPIO không đổi.
 
 ## REST và lưu trữ
 

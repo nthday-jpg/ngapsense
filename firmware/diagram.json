@@ -37,7 +37,10 @@
       "top": 165,
       "left": 410,
       "attrs": {}
-    }
+    },
+    { "type": "wokwi-led", "id": "alertLed", "top": -96, "left": 185, "attrs": { "color": "red", "label": "Alert LED" } },
+    { "type": "wokwi-resistor", "id": "alertResistor", "top": -24, "left": 120, "attrs": { "value": "220" } },
+    { "type": "wokwi-buzzer", "id": "buzzer1", "top": -104, "left": 305, "attrs": {} }
   ],
   "connections": [
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
@@ -61,7 +64,13 @@
     [ "servoButton:2.l", "bb1:tn.24", "black", [] ],
     [ "servo1:PWM", "esp:25", "orange", [] ],
     [ "servo1:V+", "bb1:tp.24", "red", [] ],
-    [ "servo1:GND", "bb1:tn.23", "black", [] ]
+    [ "servo1:GND", "bb1:tn.23", "black", [] ],
+
+    [ "esp:32", "alertResistor:1", "red", [] ],
+    [ "alertResistor:2", "alertLed:A", "red", [] ],
+    [ "alertLed:C", "bb1:tn.12", "black", [] ],
+    [ "esp:27", "buzzer1:2", "purple", [] ],
+    [ "buzzer1:1", "bb1:tn.18", "black", [] ]
   ],
   "dependencies": {}
 }

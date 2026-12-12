@@ -7,6 +7,9 @@
 #include "water_sensor.h"
 #include "rain_sensor.h"
 #include "servo_control.h"
+#include "led_control.h"
+#include "buzzer_control.h"
+#include "mqtt_commands.h"
 
 WiFiClient netClient;
 PubSubClient mqttClient(netClient);
@@ -18,21 +21,8 @@ unsigned long lastHeartbeat = 0;
 float waterLevel = WATER_LEVEL_NO_ECHO;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
-  char message[128];
-  unsigned int copyLength = length < sizeof(message) - 1
-                                ? length
-                                : sizeof(message) - 1;
-  memcpy(message, payload, copyLength);
-  message[copyLength] = '\0';
-
-  Serial.print("MQTT command on ");
-  Serial.print(topic);
-  Serial.print(": ");
-  Serial.println(message);
-
-  // Acknowledge receipt of the command.
-  if (!mqttClient.publish(TOPIC_CMD_ACK, "{\"result\":\"received\"}")) {
-    Serial.println("MQTT command ACK publish failed");
+  if (strcmp(topic, TOPIC_CMD) == 0) {
+    handleMqttCommand(mqttClient, payload, length);
   }
 }
 
@@ -43,12 +33,15 @@ void setup() {
   setupWaterSensor();
   setupRainSensor();
   setupServoControl();
+  setupLed();
+  setupBuzzer();
   setupWiFi();
   netClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
   setupMqtt(mqttClient, onMqttMessage);
 }
 
 void loop() {
+  publishBuzzerAckIfFinished(mqttClient);
   bool wasConnected = mqttClient.connected();
   bool wifiConnected = ensureWiFi();
   if (wifiConnected && ensureMqtt(mqttClient)) {
