@@ -79,7 +79,7 @@ có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 Để thử Wokwi, đặt `DEVICE_ID` riêng cho mỗi trạm và khớp broker và root trong
 `firmware/config.h`. Chạy `uv run python firmware/bundle.py` rồi dùng
 `firmware/dist/wokwi_sketch.ino`, `firmware/diagram.json` và `firmware/libraries.txt`
-trong dự án ESP32 Wokwi.
+trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho lệnh và ACK.
 
 | Linh kiện | GPIO và cách nối |
 | --- | --- |
@@ -95,11 +95,14 @@ thái theo lệnh MQTT. Có thể xem telemetry và trạng thái của một tr
 
 ### Lệnh LED và buzzer
 
-Publish vào `ngapsense/{device_id}/cmd` với `retain=false`. Payload là một đối
-tượng JSON UTF-8, bắt buộc có `command_id` và `action` là chuỗi không rỗng. Dùng
-một `command_id` riêng cho mỗi lệnh để khớp với ACK. Firmware dùng buffer MQTT
-320 byte cho cả gói, gồm header và topic. Gói vượt buffer bị bỏ qua. Hãy giữ
-payload tối đa 256 byte để còn chỗ cho phần đầu gói với topic mặc định.
+Publisher gửi vào `ngapsense/{device_id}/cmd` với `retain=false`. Payload là một
+đối tượng JSON UTF-8 tối đa 256 byte. Dùng UUID riêng làm `command_id` cho mỗi
+lệnh để đối chiếu ACK. Firmware chấp nhận ID là chuỗi dài 1–64 byte sau khi
+giải mã JSON. `action` phải là một trong ba chuỗi dưới đây.
+
+```json
+{"command_id":"550e8400-e29b-41d4-a716-446655440000","action":"led_on"}
+```
 
 | `action` | Thao tác và thời điểm ACK `success` |
 | --- | --- |
@@ -110,23 +113,22 @@ payload tối đa 256 byte để còn chỗ cho phần đầu gói với topic m
 Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
 
 ```json
-{"command_id":"cmd-001","action":"led_on","result":"success"}
+{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"success"}
 ```
 
 ```json
-{"command_id":"cmd-004","action":"unknown_action","result":"error","error":"unsupported_action"}
+{"command_id":"550e8400-e29b-41d4-a716-446655440001","result":"error","error":"invalid_action"}
 ```
 
 | Mã `error` | Ý nghĩa |
 | --- | --- |
-| `invalid_action` | `action` thiếu, rỗng, sai kiểu hoặc lặp lại trong đối tượng. ACK bỏ trường `action`. |
-| `unsupported_action` | `action` là chuỗi ngoài ba lệnh được hỗ trợ. |
+| `invalid_action` | `action` thiếu, sai kiểu hoặc khác ba chuỗi được hỗ trợ. |
 | `buzzer_busy` | Một lần phát âm đang diễn ra. |
 | `buzzer_unavailable` | Firmware không thể khởi tạo, bật hoặc tắt PWM cho buzzer. |
 
-JSON hỏng hoặc `command_id` thiếu, rỗng, sai kiểu hay lặp lại được ghi lỗi trên
-Serial Monitor. Firmware bỏ qua lệnh và không gửi ACK khi không xác định được ID.
-Kết quả được gửi một lần bằng QoS 0, vì vậy ACK có thể mất khi kết nối gián đoạn.
+Firmware bỏ qua payload quá dài, JSON hỏng, JSON không phải đối tượng và lệnh có
+`command_id` không hợp lệ. ACK dùng QoS 0 và `retain=false`, nên có thể mất khi
+kết nối gián đoạn.
 Tính năng điều khiển hiện có ở firmware. FastAPI và Streamlit chưa tích hợp gửi lệnh.
 
 ### Thử lệnh bằng MQTT client
@@ -143,16 +145,18 @@ Trong terminal PowerShell thứ hai, chạy lần lượt các lệnh dưới đ
 
 ```powershell
 $topic = 'ngapsense/esp32-01-7f3a9c/cmd'
-'{"command_id":"cmd-001","action":"led_on"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
-'{"command_id":"cmd-002","action":"led_off"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
-'{"command_id":"cmd-003","action":"buzzer_beep"}' | mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+foreach ($action in 'led_on', 'buzzer_beep', 'led_off', 'unknown_action') {
+    $commandId = [guid]::NewGuid().ToString()
+    Write-Host "$action $commandId"
+    @{command_id = $commandId; action = $action} | ConvertTo-Json -Compress |
+        mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+}
 ```
 
-Quan sát LED bật rồi tắt, buzzer phát âm khoảng nửa giây và mỗi ACK khớp ID.
-Thử bíp khi LED đang sáng để kiểm tra LED vẫn sáng. Gửi `led_off` trong lúc
-buzzer phát để kiểm tra âm báo vẫn kết thúc theo bộ định thời. Thử
-`{"command_id":"cmd-004","action":"unknown_action"}` để nhận ACK lỗi và gửi
-JSON thiếu dấu `}` để kiểm tra Serial Monitor báo lỗi mà GPIO không đổi.
+Quan sát LED bật rồi tắt, buzzer phát khoảng 500 ms và mỗi ACK khớp ID vừa in.
+`unknown_action` trả `invalid_action`. Gửi JSON thiếu dấu `}` để kiểm tra thiết
+bị giữ nguyên trạng thái và không gửi ACK. Nhấn **S** khi buzzer đang phát để
+kiểm tra servo hoạt động độc lập.
 
 ## REST và lưu trữ
 

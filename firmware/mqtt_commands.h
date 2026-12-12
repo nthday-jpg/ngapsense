@@ -16,34 +16,29 @@
 #include "led_control.h"
 #include "buzzer_control.h"
 
+constexpr size_t MAX_COMMAND_PAYLOAD_SIZE = 256;
+constexpr size_t MAX_COMMAND_ID_SIZE = 64;
+// A byte can take up to six characters as a JSON escape (\u00XX).
+constexpr size_t MAX_ACK_PAYLOAD_SIZE =
+    MAX_COMMAND_ID_SIZE * 6 +
+    sizeof(R"({"command_id":"","result":"error","error":"buzzer_unavailable"})") - 1;
 static_assert(MQTT_PACKET_BUFFER_SIZE >=
-                  MQTT_MAX_HEADER_SIZE + 2 + sizeof(TOPIC_CMD) - 1 + 256,
-              "MQTT packet buffer must fit at least 256 command payload bytes");
+                  MQTT_MAX_HEADER_SIZE + 2 + sizeof(TOPIC_CMD_ACK) - 1 +
+                      MAX_ACK_PAYLOAD_SIZE,
+              "MQTT packet buffer cannot hold the largest command ACK");
 
 static std::string buzzerCommandId;
 
 inline void publishCommandAck(PubSubClient &client, const std::string &commandId,
-                              const std::string &action, const char *error = nullptr) {
+                              const char *error) {
   nlohmann::json ack = {{"command_id", commandId},
-                        {"result", error ? "error" : "success"}};
-  if (!action.empty()) {
-    ack["action"] = action;
-  }
+                        {"result", error != nullptr ? "error" : "success"}};
   if (error != nullptr) {
     ack["error"] = error;
   }
 
-  std::string payload = ack.dump();
-  // The result fields can make an ACK longer than the received command.
-  // With beginPublish(), only the header and topic use the MQTT packet buffer.
-  bool sent = client.beginPublish(TOPIC_CMD_ACK, payload.size(), false);
-  if (sent) {
-    size_t written = client.write(reinterpret_cast<const uint8_t *>(payload.data()),
-                                  payload.size());
-    client.endPublish();
-    sent = written == payload.size();
-  }
-  if (!sent) {
+  const std::string payload = ack.dump();
+  if (!client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
     Serial.println("MQTT command ACK publish failed");
   }
 }
@@ -54,51 +49,34 @@ inline void publishBuzzerAckIfFinished(PubSubClient &client) {
     return;
   }
 
-  publishCommandAck(client, buzzerCommandId, "buzzer_beep",
+  publishCommandAck(client, buzzerCommandId,
                     state == BuzzerState::Stopped ? nullptr : "buzzer_unavailable");
   buzzerCommandId.clear();
 }
 
 inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
                               unsigned int length) {
-  // JSON text cannot contain a raw NUL. Guard against treating it as end of input.
-  if (memchr(payload, '\0', length) != nullptr) {
-    Serial.println("Invalid MQTT command JSON");
+  // The parser can treat a raw NUL as end of input even with a bounded range.
+  if (length > MAX_COMMAND_PAYLOAD_SIZE || memchr(payload, '\0', length) != nullptr) {
     return;
   }
 
-  unsigned int commandIdFields = 0;
-  unsigned int actionFields = 0;
-  nlohmann::json command = nlohmann::json::parse(
-      payload, payload + length,
-      [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &token) {
-        if (depth == 1 && event == nlohmann::json::parse_event_t::key) {
-          commandIdFields += (token == "command_id");
-          actionFields += (token == "action");
-        }
-        return true;
-      },
-      false);
+  nlohmann::json command = nlohmann::json::parse(payload, payload + length, nullptr, false);
   if (!command.is_object()) {
-    Serial.println("Invalid MQTT command JSON object");
     return;
   }
 
   const std::string *commandId = command["command_id"].get_ptr<const std::string *>();
-  if (commandIdFields != 1 || commandId == nullptr || commandId->empty()) {
-    Serial.println("Invalid MQTT command_id");
-    return;
-  }
-  const std::string *action = command["action"].get_ptr<const std::string *>();
-  if (actionFields != 1 || action == nullptr || action->empty()) {
-    publishCommandAck(client, *commandId, "", "invalid_action");
+  if (commandId == nullptr || commandId->empty() || commandId->size() > MAX_COMMAND_ID_SIZE) {
     return;
   }
 
+  // Only exact JSON strings match these actions. A missing field is null.
+  const nlohmann::json &action = command["action"];
   const char *error = nullptr;
-  if (*action == "led_on" || *action == "led_off") {
-    setLed(*action == "led_on");
-  } else if (*action == "buzzer_beep") {
+  if (action == "led_on" || action == "led_off") {
+    setLed(action == "led_on");
+  } else if (action == "buzzer_beep") {
     publishBuzzerAckIfFinished(client);
     if (!buzzerCommandId.empty()) {
       error = "buzzer_busy";
@@ -109,9 +87,9 @@ inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
       error = "buzzer_unavailable";
     }
   } else {
-    error = "unsupported_action";
+    error = "invalid_action";
   }
-  publishCommandAck(client, *commandId, *action, error);
+  publishCommandAck(client, *commandId, error);
 }
 
 #endif
