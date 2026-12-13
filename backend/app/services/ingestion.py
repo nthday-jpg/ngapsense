@@ -46,12 +46,9 @@ def ingest_message(
                 if not isinstance(data, dict):
                     raise ValueError("Expected a telemetry object")
                 payload = TelemetryData.model_validate(data | {"device_id": device_id, "timestamp": received_at})
-                activity = {"mqtt_online": True, "last_heartbeat_at": received_at}
-                db.execute(station.values(**activity).on_conflict_do_update(
-                    index_elements=[Station.device_id], set_=activity,
-                ))
+                db.execute(station.on_conflict_do_nothing(index_elements=[Station.device_id]))
                 db.add(Telemetry(**payload.model_dump()))
-                # Keep the station and its reading ahead of the alert rule in lock order.
+                # Acquire the telemetry foreign key's station lock before the rule lock.
                 db.flush()
                 return evaluate_reading(db, device_id, payload.water_level, received_at)
 

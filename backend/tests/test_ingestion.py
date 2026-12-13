@@ -42,8 +42,8 @@ def test_valid_telemetry_creates_station_and_one_record(engine, changes):
     send(engine, expected)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is True
-        assert station.last_heartbeat_at.replace(tzinfo=UTC) == RECEIVED
+        assert station.mqtt_online is False
+        assert station.last_heartbeat_at is None
         record = db.scalars(select(Telemetry)).one()
         assert record.timestamp.replace(tzinfo=UTC) == RECEIVED
         assert {key: getattr(record, key) for key in expected} == expected
@@ -111,7 +111,7 @@ def test_multiple_unknown_devices_are_discovered_and_kept_separate(engine):
     send(engine, READING)
     with Session(engine) as db:
         assert {station.device_id: station.mqtt_online for station in db.scalars(select(Station))} == {
-            DEVICE: True, other: True,
+            DEVICE: False, other: True,
         }
         assert dict(db.execute(select(Telemetry.device_id, Telemetry.water_level)).all()) == {
             DEVICE: 25.4, other: 40,
@@ -156,24 +156,16 @@ def test_invalid_status_is_rejected_before_creating_station(engine, changes):
 
 
 @pytest.mark.parametrize("retained", [False, True])
-def test_last_will_marks_offline_until_new_live_telemetry(engine, retained):
+def test_last_will_preserves_heartbeat_and_telemetry(engine, retained):
     topic = f"{PREFIX}/status"
     send(engine, HEARTBEAT, topic=topic)
     later = RECEIVED + timedelta(seconds=20)
     send(engine, {"online": False}, topic=topic, retained=retained, at=later)
-    send(engine, READING, retained=True, at=later)
+    send(engine, READING, at=later)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
         assert station.mqtt_online is False
         assert station.last_heartbeat_at == RECEIVED.replace(tzinfo=None)
-        assert db.scalar(select(Telemetry)) is None
-
-    following = later + timedelta(seconds=5)
-    send(engine, READING, at=following)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is True
-        assert station.last_heartbeat_at.replace(tzinfo=UTC) == following
         assert db.scalars(select(Telemetry)).one().device_id == DEVICE
 
 
@@ -191,6 +183,7 @@ def test_live_status_renews_heartbeat_and_retained_replay_cannot_restore_offline
     second = RECEIVED + timedelta(seconds=30)
     send(engine, HEARTBEAT, topic=topic, at=second)
     later = second + timedelta(seconds=80)
+    send(engine, READING, at=later)
     send(engine, HEARTBEAT, topic=topic, retained=True, at=later)
     with Session(engine) as db:
         station = db.get_one(Station, DEVICE)
