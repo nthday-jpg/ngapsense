@@ -177,11 +177,11 @@ HC-SR04 cho `null` khi thiếu echo hoặc khoảng cách ngoài phạm vi. Mỗ
 mưa được tính 0.2794 mm. Giữ nút chỉ tính một lần. Firmware mô phỏng luôn gửi
 cặp số đo mưa, bằng 0 lúc khởi động chưa có lần nhấn nào.
 
-Paho tự reconnect và subscribe lại telemetry, status và ACK trong một batch. Online
-status mới gia hạn heartbeat 90 giây. Bản online retained được phát lại và
-telemetry đều giữ nguyên heartbeat. Offline status chuyển trạm sang offline ngay.
-Backend bỏ qua telemetry retained được phát lại. MQTT QoS 0 và xử lý đồng bộ
-có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
+Paho tự reconnect và subscribe lại telemetry, status và ACK trong một batch. Gói
+`status` online mới hoặc telemetry hợp lệ cập nhật `last_heartbeat_at` và giữ trạm
+online trong 90 giây. Gói `status` offline chuyển trạm sang offline ngay. Bản phát
+lại retained của telemetry hoặc `status` online không làm trạm online trở lại.
+MQTT QoS 0 có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 
 ### Mạch Wokwi
 

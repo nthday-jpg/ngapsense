@@ -50,7 +50,7 @@ def render_station_details(station: dict, stale: bool) -> None:
             connection.write(f"Trạng thái lần cuối · {'Online' if station['online'] else 'Offline'}")
         else:
             connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
-        heartbeat.write("**Heartbeat gần nhất (UTC+7)**")
+        heartbeat.write("**Tín hiệu kết nối gần nhất (UTC+7)**")
         heartbeat.caption(local_time(station["last_heartbeat_at"]))
         reading = station["reading"]
         received.write("**Số đo gần nhất (UTC+7)**")
