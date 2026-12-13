@@ -13,10 +13,8 @@
 WiFiClient netClient;
 PubSubClient mqttClient(netClient);
 
-unsigned long lastSensorRead = 0;
 unsigned long lastTelemetry = 0;
 unsigned long lastHeartbeat = 0;
-float waterLevel = WATER_LEVEL_UNAVAILABLE;
 bool bootPending = true;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
@@ -61,14 +59,10 @@ void loop() {
     }
   }
 
-  if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
-    lastSensorRead = now;
-    waterLevel = readWaterLevel();
-  }
-
   if (now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
     lastTelemetry = now;
     if (mqttConnected) {
+      const float waterLevel = readWaterLevel();
       float rainTotal;
       float rainRate;
       readRainSensor(rainTotal, rainRate);
