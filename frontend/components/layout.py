@@ -8,6 +8,7 @@ from services import api
 SECTIONS = {
     "overview": "Tổng quan",
     "stations": "Trạm quan trắc",
+    "forecast": "Dự báo mực nước",
     "history": "Dữ liệu lịch sử",
     "alerts": "Cảnh báo",
     "notifications": "Thông báo",

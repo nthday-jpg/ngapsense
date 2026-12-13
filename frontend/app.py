@@ -4,6 +4,7 @@ import streamlit as st
 
 from components.auth import render_auth
 from components.dashboard import dashboard
+from components.forecast import render_forecast
 from components.history import render_history
 from components.layout import render_extensions, render_header, render_sidebar
 from components.notifications import render_water_alert
@@ -37,6 +38,7 @@ if __name__ == "__main__":
 
     with live_panel:
         dashboard(alert_slot, selected)
+        render_forecast()
     with history_panel:
         render_history(selected)
     with notification_slot.container():

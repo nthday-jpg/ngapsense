@@ -52,6 +52,13 @@ Mở `http://localhost:8501`. Dùng một FastAPI worker cho mỗi cặp topic r
 mỗi 30 giây. **Làm mới dữ liệu** tải lại cả hai. Khi backend mất kết nối hoặc gián đoạn,
 giao diện báo lỗi và giữ snapshot thành công gần nhất nếu có.
 
+## Demo dự báo mực nước từ CSV
+
+Cài thêm thư viện bằng `uv sync --locked --group ai` rồi chạy Streamlit như trên.
+Sau khi đăng nhập, bấm **Dự báo mực nước sau 30 phút** trên dashboard. Model Random
+Forest có sẵn trong `AI/` đọc dòng đầu của `AI/flood_dataset.csv` để dự báo. Kết quả
+chỉ dùng dữ liệu mô phỏng, không phụ thuộc vào trạm đang chọn và không tạo cảnh báo.
+
 ## Tài khoản quản trị
 
 1. Trong Streamlit, chọn **Đăng ký** để tạo tài khoản đầu tiên. Nhập username từ 1 đến 64
