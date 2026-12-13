@@ -77,7 +77,7 @@ def render_forecast(device_id: str | None) -> None:
         st.subheader("Dự báo mực nước", anchor="forecast")
         st.caption("Dùng số đo của trạm đang chọn trong 65 phút gần nhất. Đầu vào thiếu được điền 0.")
         result = st.session_state.get("forecast_result")
-        if result is not None and result.device_id != device_id:
+        if result is not None and (not isinstance(result, Forecast) or result.device_id != device_id):
             st.session_state.pop("forecast_result", None)
             result = None
         clicked = st.button("Dự báo mực nước sau 30 phút", key="run_forecast", disabled=device_id is None)

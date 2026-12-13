@@ -33,6 +33,18 @@ def test_forecast_uses_selected_station_history_and_fills_missing_inputs(dashboa
     assert not app.metric
 
 
+def test_forecast_discards_legacy_csv_result(dashboard):
+    app, _, _ = dashboard
+    app.session_state["forecast_result"] = (47.90, 47.78)
+
+    app.run()
+
+    assert not app.exception
+    assert not app.metric
+    assert "forecast_result" not in app.session_state
+    assert not app.button(key="run_forecast").proto.disabled
+
+
 def test_forecast_without_history_or_station(dashboard):
     app, state, _ = dashboard
     state["history"] = []
