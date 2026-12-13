@@ -9,15 +9,17 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import Engine
 
 from app.core.config import MqttConfig
 from app.schemas.stations import CommandAction, CommandResult
-from app.services.ingestion import ingest_message
+from app.services.ingestion import MAX_PAYLOAD_BYTES, ingest_message
 from app.services.water_alerts import WaterThresholdCrossing
 
 logger = logging.getLogger(__name__)
 COMMAND_TIMEOUT_SECONDS = 3
+ACK_PAYLOAD = TypeAdapter(CommandResult)
 
 
 @dataclass
@@ -95,26 +97,17 @@ class MqttIngestion:
                 self._pending.pop(key)
 
     def _receive_ack(self, device_id: str, payload: bytes) -> None:
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            return
         try:
-            data = json.loads(payload)
-        except (ValueError, RecursionError):
+            ack = ACK_PAYLOAD.validate_json(payload)
+        except ValidationError:
             return
-        if not isinstance(data, dict):
-            return
-        command_id = data.get("command_id")
-        if not isinstance(command_id, str):
-            return
-        result = data.get("result")
-        ack: CommandResult
-        if result == "success":
-            ack = {"command_id": command_id, "result": "success"}
-        elif result == "error" and isinstance(error := data.get("error"), str):
-            ack = {"command_id": command_id, "result": "error", "error": error}
-        else:
+        if ack["result"] == "timeout" or (ack["result"] == "error" and "error" not in ack):
             return
         with self._pending_lock:
-            pending = self._pending.get((device_id, command_id))
-            if pending is not None:
+            pending = self._pending.get((device_id, ack["command_id"]))
+            if pending is not None and pending.result is None:
                 pending.result = ack
                 pending.ready.set()
 
@@ -150,20 +143,18 @@ class MqttIngestion:
     def _on_message(self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         prefix: str = f"{self.config.topic_root}/"
         device_id, _, kind = message.topic.removeprefix(prefix).partition("/")
-        if message.topic.startswith(prefix) and kind == "cmd/ack":
-            if not message.retain:
-                self._receive_ack(device_id, message.payload)
-            return
-
-        received_at: datetime = datetime.now(UTC)
         try:
+            if message.topic.startswith(prefix) and kind == "cmd/ack":
+                if not message.retain:
+                    self._receive_ack(device_id, message.payload)
+                return
             alert: WaterThresholdCrossing | None = ingest_message(
                 self.engine,
                 self.config,
                 message.topic,
                 message.payload,
                 retained=message.retain,
-                received_at=received_at,
+                received_at=datetime.now(UTC),
             )
         except Exception as error:
             # A callback failure must not terminate Paho's network thread. Avoid logging payloads or driver text.

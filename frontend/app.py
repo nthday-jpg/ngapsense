@@ -5,9 +5,9 @@ import streamlit as st
 from components.auth import render_auth
 from components.dashboard import dashboard
 from components.history import render_history
-from components.layout import render_extensions, render_sidebar
+from components.layout import render_extensions, render_header, render_sidebar
 from components.notifications import render_water_alert
-from constants import LOCAL_TIME
+from services.monitoring import update_snapshots
 
 
 if __name__ == "__main__":
@@ -18,6 +18,11 @@ if __name__ == "__main__":
         st.stop()
 
     render_sidebar()
+    update_snapshots(st.session_state, render_header())
+    stations = st.session_state.get("dashboard_data", {})
+    if st.session_state.get("selected_station") not in stations:
+        st.session_state.selected_station = next(iter(stations), None)
+    selected = st.selectbox("Trạm quan trắc", list(stations), key="selected_station", disabled=not stations)
 
     live_panel = st.container()
     history_panel = st.container()
@@ -31,12 +36,9 @@ if __name__ == "__main__":
             notification_slot = st.empty()
 
     with live_panel:
-        dashboard(alert_slot)
-    stations = st.session_state.get("dashboard_data", {})
-    station_ids = list(stations)
-    selected = st.session_state.selected_station
+        dashboard(alert_slot, selected)
     with history_panel:
-        render_history(station_ids, selected, LOCAL_TIME)
+        render_history(selected)
     with notification_slot.container():
-        render_water_alert(station_ids)
+        render_water_alert(selected)
     render_extensions(stations, selected, stale=st.session_state.dashboard_error is not None)

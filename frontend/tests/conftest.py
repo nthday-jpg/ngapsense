@@ -25,12 +25,12 @@ def sample(timestamp, water_level=None, rain_mm=None, rain_rate=None):
 
 
 READINGS = [
-    sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
     sample("06:00:06", 10.0, 0.28, 16.8),
     sample("06:00:11", rain_mm=0.56, rain_rate=16.8),
     sample("06:00:16", 11.0),
     sample("06:00:31", 12.0, 0.56, 16.8),
     sample("06:00:47", 12.0, 0.56, 16.8),
+    sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
 ]
 LATEST = sample("06:05:09", 12.0, 0.0, 0.0)
 TEST_TOKEN = "test-access-token"
@@ -65,6 +65,7 @@ def dashboard_session(api, monkeypatch):
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
         "commands": [], "command_result": {"result": "success"},
+        "chat_requests": [],
     }
     requests = []
 
@@ -110,6 +111,11 @@ def dashboard_session(api, monkeypatch):
                 body.append(station | {"reading": reading | {"device_id": device_id} if reading is not None else None})
         elif url.path == "/alerts":
             body = state["alerts"]
+        elif url.path == "/chat":
+            assert request.get_method() == "POST" and 25 < timeout <= 30
+            assert request.get_header("Content-type") == "application/json"
+            state["chat_requests"].append(json.loads(request.data))
+            body = {"answer": "Mực nước gần nhất là 12 cm.", "sql": "SELECT water_level FROM public.telemetry LIMIT 1"}
         else:
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":

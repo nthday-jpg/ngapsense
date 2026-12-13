@@ -1,6 +1,8 @@
 #ifndef WATER_SENSOR_H
 #define WATER_SENSOR_H
 
+#include <Arduino.h>
+
 #define TRIG_PIN 5
 #define ECHO_PIN 18
 
@@ -15,9 +17,7 @@ const unsigned long ECHO_TIMEOUT_US = 30000UL;
 const float MIN_VALID_DISTANCE_CM = 2.0;
 const float MAX_VALID_DISTANCE_CM = 400.0;
 
-// Negative return codes so callers can distinguish the failure reason.
-const float WATER_LEVEL_NO_ECHO = -1.0f;
-const float WATER_LEVEL_OUT_OF_RANGE = -2.0f;
+const float WATER_LEVEL_UNAVAILABLE = -1.0f;
 
 inline void setupWaterSensor() {
   pinMode(TRIG_PIN, OUTPUT);
@@ -25,8 +25,7 @@ inline void setupWaterSensor() {
   digitalWrite(TRIG_PIN, LOW);
 }
 
-// Returns the water level in cm above the bottom of the tank, or a negative
-// code if the reading failed.
+// Returns the water level above the bottom of the tank, in cm.
 inline float readWaterLevel() {
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -35,20 +34,12 @@ inline float readWaterLevel() {
   digitalWrite(TRIG_PIN, LOW);
 
   unsigned long duration = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
-  if (duration == 0) {
-    return WATER_LEVEL_NO_ECHO;
-  }
-
   float distance = (duration * SOUND_SPEED_CM_PER_US) / 2.0;
   if (distance < MIN_VALID_DISTANCE_CM || distance > MAX_VALID_DISTANCE_CM) {
-    return WATER_LEVEL_OUT_OF_RANGE;
+    return WATER_LEVEL_UNAVAILABLE;
   }
 
-  float level = TOTAL_HEIGHT - distance;
-
-  if (level < 0) return 0;
-  if (level > TOTAL_HEIGHT) return TOTAL_HEIGHT;
-  return level;
+  return max(0.0f, TOTAL_HEIGHT - distance);
 }
 
 #endif

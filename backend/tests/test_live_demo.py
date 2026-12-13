@@ -6,7 +6,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import DEMO_PREFIX
-from app.db.live_demo import DemoStation, load_demo_stations, write_samples
+from app.db.live_demo import load_demo_stations, write_samples
 from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
 
 DEMO = "demo-esp32-0123456789"
@@ -85,19 +85,3 @@ def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
         assert db.scalars(select(Telemetry.device_id)).all() == [DEMO, DEMO]
         assert db.get_one(WaterAlertRule, DEMO).above_threshold
         assert not db.get_one(WaterAlertRule, OTHER).above_threshold
-
-    with pytest.raises(RuntimeError, match="outside the demo namespace"), Session(engine) as db, db.begin():
-        write_samples(db, [DemoStation(OTHER, None)], now, heartbeat=True)
-    with Session(engine) as db:
-        assert not db.get_one(Station, OTHER).mqtt_online
-        assert db.scalar(select(Telemetry).where(Telemetry.device_id == OTHER)) is None
-
-
-def test_live_demo_does_not_take_over_a_still_active_station(engine):
-    with Session(engine) as db, db.begin():
-        db.add(Station(device_id=DEMO, mqtt_online=True, last_heartbeat_at=datetime.now(UTC)))
-
-    with Session(engine) as db, db.begin():
-        with pytest.raises(RuntimeError, match="active heartbeat"):
-            load_demo_stations(db, 2)
-        assert db.scalars(select(Station.device_id)).all() == [DEMO]

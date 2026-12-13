@@ -1,7 +1,8 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_auth
@@ -12,14 +13,7 @@ from app.schemas.telemetry import TelemetryData
 from app.services import stations as station_service
 from app.services import water_alerts
 
-router = APIRouter(
-    dependencies=[Depends(require_auth)],
-    responses={
-        401: {"description": "Bearer token missing, invalid or expired"},
-        500: {"description": "Internal server error"},
-        503: {"description": "Service unavailable"},
-    },
-)
+router = APIRouter(dependencies=[Depends(require_auth)])
 DbSession = Annotated[Session, Depends(get_db)]
 
 
@@ -33,20 +27,14 @@ def recent_alerts(db: DbSession) -> list[AlertEvent]:
     return station_service.alerts(db)
 
 
-@router.get("/stations/{device_id}/history", tags=["Stations"], responses={404: {"description": "Station not found"}})
-def history(device_id: str, start: datetime, end: datetime, db: DbSession) -> list[TelemetryData]:
-    if start.tzinfo is None or end.tzinfo is None:
-        raise HTTPException(422, "start and end must include a timezone")
+@router.get("/stations/{device_id}/history", tags=["Stations"])
+def history(device_id: str, start: AwareDatetime, end: AwareDatetime, db: DbSession) -> list[TelemetryData]:
     if not timedelta(0) <= end - start <= timedelta(hours=24):
         raise HTTPException(422, "History range must be between 0 and 24 hours")
     return station_service.history(db, device_id, start, end)
 
 
-@router.post("/stations/{device_id}/command", tags=["Stations"], responses={
-    404: {"description": "Station not found"},
-    409: {"description": "Station is offline or belongs to the live demo"},
-    503: {"description": "MQTT or database unavailable"},
-})
+@router.post("/stations/{device_id}/command", tags=["Stations"])
 def send_command(device_id: str, command: CommandRequest, request: Request, db: DbSession) -> CommandResult:
     # Release the database connection before waiting for the MQTT ACK.
     with db.begin():
@@ -58,12 +46,12 @@ def send_command(device_id: str, command: CommandRequest, request: Request, db: 
     return result
 
 
-@router.get("/stations/{device_id}/water-alert", tags=["Stations"], responses={404: {"description": "Station not found"}})
+@router.get("/stations/{device_id}/water-alert", tags=["Stations"])
 def get_water_alert(device_id: str, db: DbSession) -> dict[str, float | None]:
     return {"threshold_cm": water_alerts.get_threshold(db, device_id)}
 
 
-@router.put("/stations/{device_id}/water-alert", tags=["Stations"], responses={404: {"description": "Station not found"}})
+@router.put("/stations/{device_id}/water-alert", tags=["Stations"])
 def put_water_alert(
     device_id: str, db: DbSession, threshold_cm: Annotated[float | None, Body(embed=True, strict=True)],
 ) -> dict[str, float | None]:

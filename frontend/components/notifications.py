@@ -3,12 +3,11 @@ import streamlit as st
 from services import api
 
 
-def render_water_alert(station_ids: list[str]) -> None:
-    if not station_ids:
+def render_water_alert(device_id: str | None) -> None:
+    if device_id is None:
         st.info("Chưa có trạm để thiết lập ngưỡng cảnh báo.")
         return
 
-    device_id = st.selectbox("Trạm cảnh báo", station_ids, key="water_alert_station")
     reload_settings = st.button("Tải lại cấu hình", key="reload_water_alert")
     snapshot = st.session_state.get("water_alert_snapshot")
     if reload_settings or snapshot is None or snapshot[0] != device_id:

@@ -39,7 +39,8 @@ while i < N_RAW:
         intensity = peak_mm_h * profile * rng.uniform(0.75, 1.15, duration)
 
         # mm/hour -> mm during one 5-minute step
-        rainfall[i:i + duration] = intensity * 5 / 60
+        steps_left = min(duration, N_RAW - i)
+        rainfall[i:i + steps_left] = intensity[:steps_left] * 5 / 60
         i += duration + int(rng.integers(12, 49))  # dry period
     else:
         i += 1

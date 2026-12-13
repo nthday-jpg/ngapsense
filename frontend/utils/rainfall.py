@@ -14,7 +14,6 @@ def rainfall_buckets(
     totals: list[float | None] = [None] * (count + bool(remainder))
 
     samples = [(datetime.fromisoformat(row["timestamp"]), row["rain_mm"], row["uptime_ms"]) for row in readings]
-    samples.sort(key=lambda sample: sample[0])
     for (left, before, previous_uptime), (right, after, uptime) in pairwise(samples):
         if left < start or right > end or not timedelta(0) < right - left <= TELEMETRY_CHART_GAP:
             continue

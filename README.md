@@ -1,6 +1,6 @@
 # NgậpSense
 
-NgậpSense là đồ án giám sát mực nước và lượng mưa. ESP32 hoặc Wokwi đo bằng HC-SR04
+NgậpSense là đồ án giám sát mực nước và lượng mưa. ESP32 trong Wokwi đo bằng HC-SR04
 và mô phỏng gàu lật bằng nút nhấn. ESP32 gửi MQTT tới FastAPI, FastAPI lưu vào
 PostgreSQL, và Streamlit đọc snapshot, lịch sử và cảnh báo qua REST. Servo hoạt động
 tại chỗ qua nút nhấn, kể cả khi mất mạng. Live demo ghi trực tiếp vào PostgreSQL.
@@ -12,12 +12,13 @@ Các biến môi trường tiến trình được ưu tiên.
 
 | Biến | Giá trị |
 | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://user:password@host:5432/dbname`. Mã hóa ký tự đặc biệt trong mật khẩu theo URL. |
+| `DATABASE_URL` | `postgresql+psycopg://user:password@host:5432/dbname?sslmode=require`. Mã hóa ký tự đặc biệt trong mật khẩu theo URL. |
 | `REGISTRATION_KEY` | Bắt buộc cho xác thực. Mã bí mật cấp cho người được phép đăng ký tài khoản quản trị. |
 | `JWT_SECRET` | Bắt buộc cho xác thực. Khóa riêng của FastAPI để ký và xác minh JWT. |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | Cấu hình inference API tương thích OpenAI Chat Completions để bật chatbot. |
+| `CHATBOT_DATABASE_URL` | URL kết nối trực tiếp của role `ngapsense_chatbot`, dùng scheme `postgresql://`. |
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
-| `MQTT_DEVICE_ID` | Bộ lọc của debug listener, mặc định `esp32-01-7f3a9c`. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TO` | Tùy chọn. Điền đủ địa chỉ tài khoản Gmail, Google App Password và địa chỉ nhận để bật gửi email. |
 | `API_BASE_URL` | Địa chỉ FastAPI cho Streamlit, mặc định `http://127.0.0.1:8000`. |
 
@@ -28,10 +29,11 @@ một biến tương ứng trong `.env` ở thư mục gốc hoặc trong môi t
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Chạy PostgreSQL trước khi khởi tạo bảng. Với Supabase, dùng kết nối trực tiếp hoặc
-session pooler và cấu hình xác minh chứng chỉ trong URL. Ứng dụng đặt giới hạn
-kết nối 3 giây, đợi pool 5 giây, chạy câu SQL 5 giây và đợi khóa 2 giây.
-[Timeout cấp phiên trên Supabase](https://supabase.com/docs/guides/database/postgres/timeouts)
+Dùng URL trực tiếp của PostgreSQL trên Render. Khi chạy từ máy local, dùng hostname
+đầy đủ trong **External Database URL** cùng `sslmode=require`. Dịch vụ Render cùng
+vùng có thể dùng **Internal Database URL**. Backend giới hạn kết nối 3 giây, đợi
+pool 5 giây, mỗi câu SQL 5 giây và đợi khóa 2 giây.
+[Kết nối Render Postgres](https://render.com/docs/postgresql-creating-connecting)
 
 ```powershell
 uv sync --locked
@@ -65,6 +67,82 @@ JWT được ký bằng HS256, có hiệu lực 60 phút và được xác minh 
 JWT đã cấp vẫn có thể dùng trực tiếp tới khi hết hạn, kể cả sau khi đăng xuất hoặc xóa
 tài khoản. MVP không có thu hồi token trước hạn, refresh token hay phân quyền theo vai trò.
 
+## Chatbot truy vấn thông tin
+
+Streamlit gửi `{"message":"…"}` tới `POST /chat` cùng Bearer JWT. Mỗi câu hỏi độc lập
+với lựa chọn trạm trên dashboard. Nhập mã trạm trong câu hỏi khi cần, ví dụ **Số đo
+mực nước mới nhất của trạm esp32-01-7f3a9c là bao nhiêu?** Khi câu hỏi cần một trạm
+mà chưa có mã trạm, chatbot yêu cầu chỉ rõ.
+
+### Thiết lập trên Render
+
+1. Chạy `init_db` để tạo đủ năm bảng NgậpSense. Dùng `psql` với tài khoản quản trị
+   trên đúng database để chạy [chatbot_role.sql](backend/app/db/chatbot_role.sql).
+   Script cấp quyền đọc `stations`, `telemetry`, `alerts` và `water_alert_rules`.
+2. Kiểm tra quyền hiệu lực bằng các truy vấn metadata bên dưới, gồm cả quyền từ
+   `PUBLIC`. Rà soát các hàm tùy chỉnh mà role gọi được, đặc biệt là hàm
+   `SECURITY DEFINER` hoặc extension truy cập dịch vụ khác. Xác minh ảnh hưởng
+   với các role đang dùng trước khi thay đổi grant.
+3. Sau khi xác nhận quyền, đặt mật khẩu riêng bằng `\password ngapsense_chatbot`.
+   Dùng URL `postgresql://...` của role này cho `CHATBOT_DATABASE_URL`. Giữ hostname
+   đầy đủ và `sslmode=require` nếu dùng URL external. Đăng nhập thử bằng role riêng,
+   kiểm tra `session_user`, `current_user` và quyền đọc bốn bảng.
+4. Cấu hình demo với `LLM_BASE_URL=https://api.openai.com/v1`, `LLM_MODEL=gpt-5.4-mini`
+   và API key của bạn trong `LLM_API_KEY`. Khi thiếu cấu hình, riêng endpoint chatbot
+   trả `503`. [GPT-5.4 mini và Chat Completions](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+
+Role cần có `rolcanlogin = true`, các cờ còn lại bằng `false` và danh sách
+membership rỗng. Kết quả quyền quan hệ cần đúng bốn bảng nghiệp vụ với `can_read`
+bằng `true` và `can_write` bằng `false`. Quyền tạo đối tượng database và schema
+cần bằng `false`. Rà soát mọi hàm ngoài catalog xuất hiện ở truy vấn cuối.
+
+```sql
+SELECT rolcanlogin, rolinherit, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+FROM pg_roles WHERE rolname = 'ngapsense_chatbot';
+
+SELECT roleid::regrole FROM pg_auth_members WHERE member = 'ngapsense_chatbot'::regrole;
+
+SELECT has_database_privilege('ngapsense_chatbot', current_database(), 'CREATE') AS database_create,
+       has_schema_privilege('ngapsense_chatbot', 'public', 'CREATE') AS public_create;
+
+WITH permissions AS (
+    SELECT n.nspname, c.relname,
+           has_any_column_privilege('ngapsense_chatbot', c.oid, 'SELECT') AS can_read,
+           has_any_column_privilege('ngapsense_chatbot', c.oid, 'INSERT, UPDATE, REFERENCES') OR
+               has_table_privilege('ngapsense_chatbot', c.oid, 'DELETE, TRUNCATE, TRIGGER') AS can_write
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      AND has_schema_privilege('ngapsense_chatbot', n.oid, 'USAGE')
+)
+SELECT * FROM permissions WHERE can_read OR can_write;
+
+SELECT p.oid::regprocedure, p.prosecdef
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND has_schema_privilege('ngapsense_chatbot', n.oid, 'USAGE')
+  AND has_function_privilege('ngapsense_chatbot', p.oid, 'EXECUTE');
+```
+
+Backend xác minh role thực tế rồi chạy một câu SQL qua cursor phía PostgreSQL trong
+transaction `READ ONLY`. Mỗi câu SQL có timeout 3 giây. Kết quả tối đa 50 dòng và
+24 KiB JSON. Kết nối đóng trước lần gọi model diễn giải. Role vẫn xem được catalog
+theo quyền mặc định. Hiệu lực của `READ ONLY` với dữ liệu bên ngoài phụ thuộc các
+hàm mà role có thể thực thi.
+
+### Sử dụng và giới hạn
+
+Đăng nhập Streamlit, mở **Truy vấn thông tin** và nhập câu hỏi. Mở **SQL đã thực thi** để
+kiểm tra câu SQL và đối chiếu câu trả lời với dashboard. Model có thể chọn sai bộ lọc hoặc
+phép tính. Lượng mưa trong khoảng thời gian chỉ được suy ra khi có đủ dữ liệu counter liên
+tục. Các khoảng mất mẫu và lần khởi động lại có thể khiến kết quả thiếu.
+
+Mỗi lượt gửi câu hỏi tới inference provider bên ngoài. Sau khi SQL chạy thành công,
+backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải. Mỗi lượt có tối đa hai lần gọi,
+với timeout 10 giây mỗi lần và không tự thử lại.
+Lịch sử chỉ phục vụ hiển thị trong phiên Streamlit và được xóa khi đăng xuất. Câu hỏi sau được
+xử lý độc lập.
+
 ## MQTT
 
 Broker công cộng dùng kết nối không xác thực và chỉ phù hợp cho mô phỏng. Topic root
@@ -72,7 +150,7 @@ riêng giúp giảm trùng topic. Publisher khác vẫn có thể giả mạo st
 
 | Topic dưới `{root}/{device_id}/` | Payload và cách gửi |
 | --- | --- |
-| `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `device_id`, `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có số đo, không retain. |
+| `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có kết nối, không retain. |
 | `status` | `{"online":true}` lúc kết nối và mỗi 30 giây, retain, QoS 0. Last Will là `{"online":false}`, retain, QoS 1. |
 | `cmd` | Lệnh JSON điều khiển LED hoặc buzzer, QoS 0, `retain=false`. |
 | `cmd/ack` | Kết quả thực thi lệnh, QoS 0, `retain=false`. |
@@ -83,13 +161,12 @@ Ví dụ telemetry với nước không khả dụng và hai số đo mưa bằn
 {"water_level":null,"rain_mm":0,"rain_rate":0,"rssi":-55,"uptime_ms":120000}
 ```
 
-FastAPI tự nhận diện trạm theo topic và lấy timestamp UTC lúc nhận message. Nếu
-telemetry có `device_id`, giá trị phải khớp topic. Payload tối đa 4 KiB. Cả ba
-field đo phải có mặt. Các giá trị số phải hữu hạn, không âm, hai field mưa phải
-cùng null hoặc cùng có số, và phải có ít nhất một cảm biến cho số đo hợp lệ.
-HC-SR04 không nhận echo hoặc khoảng cách ngoài phạm vi cho `null`. Mỗi lần gàu lật
-được tính 0.2794 mm. Rain contact đóng liên tục 5 phút làm cả hai số đo mưa không
-khả dụng. Contact hở có thể trông giống thời tiết khô.
+FastAPI dùng mã trạm từ topic và timestamp UTC lúc nhận. Payload tối đa 4 KiB.
+Cả ba trường đo phải có mặt. PostgreSQL bảo đảm số đo hữu hạn, không âm, hai trường
+mưa cùng có giá trị hoặc cùng null, và bản ghi có ít nhất một số đo khả dụng.
+HC-SR04 cho `null` khi thiếu echo hoặc khoảng cách ngoài phạm vi. Mỗi lần nhấn nút
+mưa được tính 0.2794 mm. Giữ nút chỉ tính một lần. Firmware mô phỏng luôn gửi
+cặp số đo mưa, bằng 0 lúc khởi động chưa có lần nhấn nào.
 
 Paho tự reconnect và subscribe lại telemetry, status và ACK trong một batch. Online
 status mới gia hạn heartbeat 90 giây. Bản online retained được phát lại và
@@ -102,7 +179,7 @@ có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 Để thử Wokwi, đặt `DEVICE_ID` riêng cho mỗi trạm và khớp broker và root trong
 `firmware/config.h`. Chạy `uv run python firmware/bundle.py` rồi dùng
 `firmware/dist/wokwi_sketch.ino`, `firmware/diagram.json` và `firmware/libraries.txt`
-trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho lệnh và ACK.
+trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho telemetry, lệnh và ACK.
 
 | Linh kiện | GPIO và cách nối |
 | --- | --- |
@@ -113,8 +190,8 @@ trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho lệnh và ACK.
 | Piezo buzzer | Chân dương (`2`) nối GPIO 27, chân âm (`1`) nối GND. |
 
 LED và buzzer đều tắt khi khởi động. Chúng hoạt động độc lập và chỉ đổi trạng
-thái theo lệnh MQTT. Có thể xem telemetry và trạng thái của một trạm bằng
-`uv run python -u backend/mqtt_listener.py`.
+thái theo lệnh MQTT. Để xem telemetry và trạng thái của một trạm, dùng
+`mosquitto_sub -h broker.emqx.io -t 'ngapsense/esp32-01-7f3a9c/+' -v`.
 
 ### Lệnh LED và buzzer
 
@@ -213,10 +290,11 @@ API nghiệp vụ trả `401` nếu thiếu token, token không hợp lệ hoặ
 | `GET /stations/{device_id}/water-alert` | `{"threshold_cm":30}` hoặc `{"threshold_cm":null}`. |
 | `PUT /stations/{device_id}/water-alert` | Nhận và trả `{"threshold_cm":30}`. Gửi `null` để tắt ngưỡng. |
 | `POST /stations/{device_id}/command` | Nhận `{"action":"led_on"}`, `{"action":"led_off"}` hoặc `{"action":"buzzer_beep"}`. Trả kết quả được mô tả bên dưới. |
+| `POST /chat` | Nhận `{"message":"Hôm nay có bao nhiêu cảnh báo?"}`. Trả `answer` và `sql` (`null` nếu chưa chạy truy vấn thành công). |
 
 ### Điều khiển từ Streamlit
 
-Chọn trạm ESP32 đang online trong bảng **Giám sát trạm quan trắc**. Trong
+Chọn trạm ESP32 đang online trong ô **Trạm quan trắc**. Trong
 **Điều khiển thiết bị**, nhấn **Bật LED**, **Tắt LED** hoặc **Phát âm báo**.
 Buzzer phát một lần trong 500 ms. Nút điều khiển bị khóa nếu trạm offline,
 chưa chọn trạm, dashboard chưa xác minh được trạng thái kết nối hoặc trạm thuộc
@@ -233,7 +311,7 @@ kết quả FastAPI trả về. Các kết quả dưới đây dùng HTTP 200.
 | `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"timeout"}` | FastAPI chưa nhận được ACK trong 3 giây. Lệnh có thể đã chạy nếu ACK bị mất. |
 
 API trả HTTP 422 nếu request sai, 404 nếu trạm không tồn tại, 409 nếu trạm
-offline hoặc thuộc live demo, và 503 nếu MQTT hoặc database không khả dụng.
+offline hoặc thuộc live demo, 503 khi MQTT hoặc database gián đoạn, và 500 khi lưu trữ gặp lỗi nội bộ.
 Ứng dụng chỉ gửi lệnh khi người dùng nhấn nút và không tự gửi lại.
 
 ### Dữ liệu và cảnh báo
@@ -241,7 +319,9 @@ offline hoặc thuộc live demo, và 503 nếu MQTT hoặc database không kh�
 Dashboard lấy tối đa một số đo mỗi trạm bằng `LEFT JOIN LATERAL` và chỉ mục
 telemetry. Dashboard và history dùng cùng dạng bản ghi với `device_id`,
 `timestamp` và các trường đo. PostgreSQL lưu mốc thời gian có timezone. Streamlit
-gửi khoảng lịch sử theo UTC và hiển thị giờ Việt Nam. Biểu đồ nước ngắt ở số đo
+dùng cùng trạm đã chọn cho lịch sử, ngưỡng cảnh báo và điều khiển. Chọn lịch sử
+15 phút, 1 giờ, 6 giờ hoặc 24 giờ. Streamlit gửi khoảng lịch sử theo UTC và hiển thị
+giờ Việt Nam. Biểu đồ nước ngắt ở số đo
 null và khoảng trống lớn hơn 15 giây. Biểu đồ mưa cộng chênh lệch các cặp counter
 hợp lệ, bỏ qua khoảng trống và lần reset, nên tổng có thể thấp hơn lượng mưa thực.
 
@@ -284,6 +364,12 @@ PostgreSQL và chạy độc lập với broker và SMTP.
 `uv run --directory backend python -m app.db.reset_db`. Trên database development
 đã kiểm tra và đã dừng các tiến trình ghi, có thể chạy lại với `--confirm` để xóa
 dữ liệu của cả năm bảng ứng dụng, bao gồm tài khoản và ngưỡng cảnh báo.
+
+## Thử nghiệm AI tùy chọn
+
+`AI/` chứa dữ liệu tổng hợp và mô hình Random Forest thử nghiệm dự báo mực nước sau
+30 phút. Phần này chạy độc lập và chưa được nghiệm thu với telemetry của MVP.
+Dùng `uv sync --locked --group ai` khi cần các phụ thuộc của script AI.
 
 ## Kiểm thử
 

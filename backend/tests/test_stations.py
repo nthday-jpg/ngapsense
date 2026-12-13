@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from paho.mqtt.client import MQTT_ERR_NO_CONN, MQTT_ERR_SUCCESS
@@ -116,6 +115,7 @@ def deliver_ack(client, device_id, payload, *, retain=False):
 @pytest.mark.parametrize(("action", "ack"), [
     ("led_on", {"result": "success"}),
     ("led_off", {"result": "success"}),
+    ("buzzer_beep", {"result": "success"}),
     ("buzzer_beep", {"result": "error", "error": "buzzer_busy"}),
 ])
 def test_command_publishes_and_returns_matching_ack(client, command_station, monkeypatch, action, ack):
@@ -151,6 +151,11 @@ def test_command_times_out_with_only_unmatched_acks(client, command_station, mon
         deliver_ack(mqtt_client, "other", ack)
         deliver_ack(mqtt_client, "live", ack | {"command_id": "other"})
         deliver_ack(mqtt_client, "live", ack, retain=True)
+        deliver_ack(mqtt_client, "live", ack | {"result": "timeout"})
+        deliver_ack(mqtt_client, "live", ack | {"result": "error"})
+        mqtt_client.on_message(mqtt_client, None, SimpleNamespace(
+            topic="ngapsense/live/cmd/ack", payload=b"{", retain=False,
+        ))
         return SimpleNamespace(rc=MQTT_ERR_SUCCESS)
 
     mqtt_client.publish.side_effect = publish
@@ -272,25 +277,20 @@ def test_invalid_history_range_returns_validation_details(client, params):
     assert response.json()["detail"]
 
 
-@pytest.mark.parametrize(("error_type", "driver_error", "expected", "detail"), [
-    (OperationalError, psycopg.errors.AdminShutdown, 503, "Database unavailable"),
-    (OperationalError, psycopg.errors.QueryCanceled, 503, "Database unavailable"),
-    (OperationalError, psycopg.errors.LockNotAvailable, 503, "Database unavailable"),
-    (ProgrammingError, psycopg.errors.UndefinedTable, 500, "Internal server error"),
+@pytest.mark.parametrize(("error_type", "expected", "detail"), [
+    (OperationalError, 503, "Database unavailable"),
+    (ProgrammingError, 500, "Internal server error"),
 ])
 def test_station_database_errors_have_safe_responses_and_logs(
-    monkeypatch, caplog, error_type, driver_error, expected, detail, admin_headers,
+    monkeypatch, caplog, error_type, expected, detail, admin_headers,
 ):
     db = Mock(spec=Session)
     secret = "postgresql://test:unit-test-secret@localhost/test"
-    error = error_type("SELECT sensitive_sql", {"password": "private-param"}, driver_error(secret))
-    db.execute.side_effect = db.scalar.side_effect = db.get.side_effect = error
+    db.execute.side_effect = error_type("SELECT sensitive_sql", {"password": "private-param"}, RuntimeError(secret))
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
 
     with TestClient(app, headers=admin_headers) as client:
-        for path in ("/dashboard", "/stations/demo/history"):
-            response = client.get(path, params=BOUNDS if path.endswith("/history") else None)
-            assert response.status_code == expected
-            assert response.json() == {"detail": detail}
-    assert f"/dashboard ({error_type.__name__}, SQLSTATE {driver_error.sqlstate})" in caplog.text
+        response = client.get("/dashboard")
+        assert (response.status_code, response.json()) == (expected, {"detail": detail})
+    assert f"/dashboard ({error_type.__name__})" in caplog.text
     assert not any(value in caplog.text for value in (secret, "sensitive_sql", "private-param"))

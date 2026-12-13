@@ -1,5 +1,6 @@
 """Opt-in checks with a fresh PostgreSQL cluster bound to loopback."""
 
+import json
 import os
 import socket
 import subprocess
@@ -27,7 +28,10 @@ from app.db.live_demo import DEMO_LOCK, load_demo_stations, write_samples
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
+from app.services import chatbot
 from app.services.ingestion import ingest_message
+
+CHATBOT_ROLE_SQL = Path(chatbot.__file__).resolve().parents[1] / "db" / "chatbot_role.sql"
 
 
 @pytest.fixture(scope="module")
@@ -101,12 +105,122 @@ def postgres_engine(empty_postgres_engine):
     return engine
 
 
+def install_chatbot_role(engine):
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.exec_driver_sql(CHATBOT_ROLE_SQL.read_text(encoding="utf-8"), execution_options={"no_parameters": True})
+
+
+@pytest.fixture
+def chatbot_database(postgres_engine, chatbot_inference, monkeypatch):
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql("INSERT INTO public.stations (device_id) VALUES ('station-a')")
+        connection.exec_driver_sql("INSERT INTO public.users (username, password_hash) VALUES ('test-user', 'test-hash')")
+        connection.exec_driver_sql("""
+            INSERT INTO public.telemetry (device_id, timestamp, water_level, rain_mm, rain_rate)
+            SELECT 'station-a', TIMESTAMPTZ '2026-12-07 00:00:00+00' + i * INTERVAL '1 second',
+                   CASE WHEN i = 1 THEN NULL ELSE i - 2 END, 0, 0
+            FROM generate_series(1, 53) AS i
+        """)
+    install_chatbot_role(postgres_engine)
+    role_url = postgres_engine.url.set(drivername="postgresql", username="ngapsense_chatbot")
+    dsn = role_url.render_as_string(hide_password=False)
+    monkeypatch.setenv("CHATBOT_DATABASE_URL", dsn)
+    return dsn
+
+
+def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
+    chatbot_database, chatbot_inference, admin_headers, monkeypatch,
+):
+    sql = """
+        WITH readings AS (
+            SELECT t.device_id, t.water_level::numeric AS cm, t.timestamp,
+                   ROW_NUMBER() OVER (ORDER BY t.timestamp, t.id) AS position
+            FROM public.telemetry t JOIN public.stations s USING (device_id)
+            WHERE s.device_id = 'station-a'
+        )
+        SELECT device_id, cm, timestamp FROM readings ORDER BY position;
+    """.strip()
+    connections = []
+    connect = psycopg.connect
+    question = "Liệt kê số đo tại trạm station-a."
+
+    def connect_chatbot(dsn="", **options):
+        connection = connect(dsn, **options)
+        if dsn == chatbot_database:
+            connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(chatbot.psycopg, "connect", connect_chatbot)
+
+    def respond(**request):
+        content = request["messages"][-1]["content"]
+        if content == question:
+            assert "public.telemetry" in request["messages"][0]["content"]
+            return json.dumps({"sql": sql, "message": None})
+        data = json.loads(content)
+        assert len(connections) == 1 and connections[0].closed
+        assert data["question"] == question and data["sql"] == sql and data["truncated"] is True
+        assert data["columns"] == ["device_id", "cm", "timestamp"]
+        assert len(data["rows"]) == 50
+        assert data["rows"][0] == ["station-a", None, "2026-12-07 00:00:01+00:00"]
+        assert data["rows"][1] == ["station-a", "0", "2026-12-07 00:00:02+00:00"]
+        return "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước."
+
+    chatbot_inference.side_effect = respond
+    with TestClient(app, headers=admin_headers) as client:
+        response = client.post("/chat", json={"message": question})
+    assert response.status_code == 200
+    assert response.json() == {"answer": "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước.", "sql": sql}
+    assert chatbot_inference.call_count == 2
+
+
+def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
+    for sql in ("UPDATE public.stations SET mqtt_online = true", "SELECT password_hash FROM public.users"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), psycopg.connect(chatbot_database) as connection:
+            connection.execute(sql)
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction), psycopg.connect(chatbot_database) as connection:
+        connection.read_only = True
+        connection.execute("CREATE TEMP TABLE denied (id integer)")
+
+    assert chatbot._read_query(chatbot_database, "SELECT current_setting('transaction_read_only') AS mode") == (
+        ["mode"], [("on",)], False,
+    )
+
+
+def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_database, chatbot_inference, admin_headers):
+    with TestClient(app, headers=admin_headers) as client:
+        for sql in (
+            "SELECT missing_column FROM public.telemetry",
+            "SELECT 1; SELECT 2",
+            "WITH changed AS (UPDATE public.stations SET mqtt_online = true RETURNING *) SELECT * FROM changed",
+            "SELECT pg_sleep(4)",
+        ):
+            chatbot_inference.reset_mock()
+            chatbot_inference.return_value = json.dumps({"sql": sql, "message": None})
+            response = client.post("/chat", json={"message": "Mực nước?"})
+            assert response.status_code == 200 and response.json()["sql"] is None
+            assert response.json()["answer"].startswith("Truy vấn vượt quá" if "pg_sleep" in sql else "Không thực hiện")
+            assert sql not in response.text
+            assert chatbot_inference.call_count == 1
+        dashboard_response = client.get("/dashboard")
+        assert dashboard_response.status_code == 200
+        assert dashboard_response.json()[0]["device_id"] == "station-a"
+
+
+def test_chat_rejects_the_main_database_role(postgres_engine):
+    dsn = postgres_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    with pytest.raises(chatbot.HTTPException) as error:
+        chatbot._read_query(dsn, "SELECT 1")
+    assert error.value.status_code == 503
+
+
 def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):
     hash_password = password_hasher.hash
-    both_check_username = Barrier(2, timeout=10)
+    before_insert = Barrier(2, timeout=10)
 
     def synchronized_hash(password):
-        both_check_username.wait()
+        before_insert.wait()
         return hash_password(password)
 
     monkeypatch.setattr(password_hasher, "hash", synchronized_hash)
@@ -146,7 +260,7 @@ def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, ca
             # Block the telemetry insert after station creation in the ingestion transaction.
             blocker.execute(text("LOCK TABLE telemetry IN ACCESS EXCLUSIVE MODE"))
             ingest_message(postgres_engine, config, topic, payload, retained=False, received_at=datetime.now(UTC))
-            assert "SQLSTATE 55P03" in caplog.text
+            assert f"Could not process MQTT telemetry for {device}" in caplog.text
             assert blocker.scalar(select(Station).where(Station.device_id == device)) is None
         with postgres_engine.connect() as connection:
             # The dashboard returns a temporary error while the table is locked.
@@ -176,7 +290,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     with TestClient(app, headers=admin_headers) as api:
         assert api.get("/dashboard").json()[0]["device_id"] == "existing"
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
-        assert "SQLSTATE 42P01" in caplog.text and init_db.SCHEMA_INIT_COMMAND in caplog.text
+        assert "Could not process MQTT telemetry for after-upgrade" in caplog.text
         assert [station["device_id"] for station in api.get("/dashboard").json()] == ["existing"]
 
         init_db.main()

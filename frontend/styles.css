@@ -4,7 +4,7 @@
 .dashboard-nav a:hover, .dashboard-nav a:focus-visible { background: #e9ebed; }
 .st-key-dashboard_header, .st-key-station_panel, .st-key-history_panel,
 .st-key-alert_panel, .st-key-notification_panel, .st-key-query_panel,
-.st-key-forecast_panel, .st-key-control_panel, .st-key-account_panel { background: #fff; }
+.st-key-control_panel, .st-key-account_panel { background: #fff; }
 dl.dashboard-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
                     gap: 0.75rem; margin: 0 !important; padding: 0 !important; }
 .dashboard-kpi { background: #fff; border: 1px solid #d5d7da; border-radius: 0.375rem;

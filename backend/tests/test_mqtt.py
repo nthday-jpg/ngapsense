@@ -97,7 +97,7 @@ def test_message_callback_recovers_from_invalid_payload_and_unexpected_failure(m
     message = SimpleNamespace(topic="ngapsense/device-1/telemetry", retain=False, payload=b'{"private":\xff}')
     try:
         ingestion.client.on_message(ingestion.client, None, message)
-        assert "Rejected invalid MQTT" in caplog.text
+        assert "Could not process MQTT telemetry" in caplog.text
         message.payload = b'{"device_id":"device-1","water_level":0,"rain_mm":null,"rain_rate":null}'
         with monkeypatch.context() as patch:
             patch.setattr(mqtt, "ingest_message", Mock(side_effect=RuntimeError("private payload")))

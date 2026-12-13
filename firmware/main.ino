@@ -1,4 +1,3 @@
-#include <math.h>
 #include <string.h>
 
 #include "config.h"
@@ -17,8 +16,7 @@ PubSubClient mqttClient(netClient);
 unsigned long lastSensorRead = 0;
 unsigned long lastTelemetry = 0;
 unsigned long lastHeartbeat = 0;
-// Store every read attempt, including failures.
-float waterLevel = WATER_LEVEL_NO_ECHO;
+float waterLevel = WATER_LEVEL_UNAVAILABLE;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   if (strcmp(topic, TOPIC_CMD) == 0) {
@@ -50,8 +48,6 @@ void loop() {
 
   bool mqttConnected = wifiConnected && mqttClient.connected();
   unsigned long now = millis();
-  bool sensorDue = now - lastSensorRead >= SENSOR_INTERVAL_MS;
-  bool telemetryDue = now - lastTelemetry >= TELEMETRY_INTERVAL_MS;
   if (mqttConnected && !wasConnected) {
     lastHeartbeat = now;  // The retained announcement was just sent.
   }
@@ -62,54 +58,28 @@ void loop() {
     }
   }
 
-  // Consume the slot even when disconnected, both readings are invalid, or
-  // publish fails.
-  if (telemetryDue) {
-    lastTelemetry = now;
-  }
-
-  if (sensorDue) {
+  if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
     lastSensorRead = now;
     waterLevel = readWaterLevel();
   }
 
-  if (sensorDue || (telemetryDue && mqttConnected)) {
-    float rainTotal;
-    float rainRate;
-    bool rainAvailable = readRainSensor(rainTotal, rainRate);
-    now = millis();
-
-    if (sensorDue) {
-      if (rainAvailable) {
-        Serial.print("Rain: ");
-        Serial.print(rainTotal, 2);
-        Serial.print(" mm (");
-        Serial.print(rainRate, 2);
-        Serial.println(" mm/h)");
-      } else {
-        Serial.println("Rain: sensor error (contact stuck LOW)");
-      }
-
-      if (waterLevel == WATER_LEVEL_NO_ECHO) {
-        Serial.println("Water level: sensor error (no echo)");
-      } else if (waterLevel == WATER_LEVEL_OUT_OF_RANGE) {
-        Serial.println("Water level: sensor error (out of range)");
-      } else {
-        Serial.print("Water level: ");
-        Serial.print(waterLevel, 2);
-        Serial.println(" cm");
-      }
-    }
-
-    if (telemetryDue && mqttConnected) {
-      bool waterAvailable = isfinite(waterLevel) && waterLevel >= 0.0f;
-      if (!waterAvailable && !rainAvailable) {
-        Serial.println("Telemetry skipped: no valid measurements");
-      } else if (publishTelemetry(mqttClient, waterLevel, waterAvailable,
-                                  rainTotal, rainRate, rainAvailable, WiFi.RSSI(),
-                                  now)) {
-        Serial.println("Telemetry sent (QoS 0)");
-      } else {
+  if (now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetry = now;
+    if (mqttConnected) {
+      float rainTotal;
+      float rainRate;
+      readRainSensor(rainTotal, rainRate);
+      nlohmann::json telemetry = {
+          {"water_level", waterLevel == WATER_LEVEL_UNAVAILABLE
+                              ? nlohmann::json(nullptr)
+                              : nlohmann::json(waterLevel)},
+          {"rain_mm", rainTotal},
+          {"rain_rate", rainRate},
+          {"rssi", WiFi.RSSI()},
+          {"uptime_ms", millis()},
+      };
+      // PubSubClient rejects a payload that cannot fit in its packet buffer.
+      if (!mqttClient.publish(TOPIC_TELEMETRY, telemetry.dump().c_str(), false)) {
         Serial.println("Telemetry publish failed");
       }
     }

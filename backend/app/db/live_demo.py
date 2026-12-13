@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 from app.core.config import DEMO_PREFIX
 from app.db.session import get_engine
 from app.models.tables import Station, Telemetry
-from app.services.stations import HEARTBEAT_TIMEOUT
 from app.services.water_alerts import evaluate_readings
 
 DEMO_LOCK = int.from_bytes(b"NGAPDEMO", "big")
@@ -73,13 +72,6 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
         select(Station.device_id).where(Station.device_id.startswith(DEMO_PREFIX))
         .order_by(Station.device_id).limit(count)
     ).all()
-    active = db.scalar(select(Station.device_id).where(
-        Station.device_id.in_(device_ids), Station.mqtt_online,
-        Station.last_heartbeat_at > datetime.now(UTC) - HEARTBEAT_TIMEOUT,
-    ).limit(1))
-    if active is not None:
-        raise RuntimeError("Demo stations still have an active heartbeat. Stop the previous simulator or let it finish.")
-
     profiles = []
     for device_id in device_ids:
         latest = db.scalar(
@@ -95,14 +87,6 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
 
 
 def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, heartbeat: bool) -> None:
-    device_ids = [profile.device_id for profile in profiles]
-    # Check the namespace before writing and lock the station rows for the batch.
-    demo_ids = db.scalars(select(Station.device_id).where(
-        Station.device_id.in_(device_ids), Station.device_id.startswith(DEMO_PREFIX),
-    ).order_by(Station.device_id).with_for_update(key_share=True)).all()
-    if len(demo_ids) != len(device_ids):
-        raise RuntimeError("A simulator station is missing or outside the demo namespace.")
-
     rows = [profile.sample(now) for profile in profiles]
     db.execute(insert(Telemetry), rows)
     if heartbeat:
@@ -147,7 +131,7 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
             if profiles and not connection.invalidated:
                 with connection.begin():
                     connection.execute(update(Station).where(
-                        Station.device_id.in_([profile.device_id for profile in profiles]), Station.device_id.startswith(DEMO_PREFIX),
+                        Station.device_id.in_([profile.device_id for profile in profiles]),
                     ).values(mqtt_online=False))
         finally:
             if not connection.invalidated:

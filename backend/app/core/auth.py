@@ -30,10 +30,6 @@ def require_auth(credentials: Annotated[HTTPAuthorizationCredentials | None, Dep
 
     secret = auth_config().jwt_secret
     try:
-        claims = jwt.decode(credentials.credentials, secret, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]})
+        jwt.decode(credentials.credentials, secret, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]})
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid or expired token", headers=BEARER_CHALLENGE) from None
-
-    subject = claims["sub"]
-    if not (subject.isascii() and subject.isdecimal()) or subject.startswith("0"):
-        raise HTTPException(401, "Invalid or expired token", headers=BEARER_CHALLENGE)

@@ -10,6 +10,7 @@ from sqlalchemy.exc import ArgumentError
 
 ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 DEMO_PREFIX = "demo-esp32-"
+CHATBOT_ROLE = "ngapsense_chatbot"
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,14 @@ class SmtpConfig:
 class AuthConfig:
     registration_key: str = field(repr=False)
     jwt_secret: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ChatbotConfig:
+    base_url: str
+    api_key: str = field(repr=False)
+    model: str
+    database_url: str = field(repr=False)
 
 
 def _settings() -> dict[str, str]:
@@ -79,3 +88,14 @@ def get_database_url() -> URL:
     if url.drivername != "postgresql+psycopg":
         raise RuntimeError("DATABASE_URL must use postgresql+psycopg.")
     return url
+
+
+def get_chatbot_config() -> ChatbotConfig | None:
+    settings = _settings()
+    base_url = settings.get("LLM_BASE_URL", "").strip()
+    api_key = settings.get("LLM_API_KEY", "").strip()
+    model = settings.get("LLM_MODEL", "").strip()
+    database_url = settings.get("CHATBOT_DATABASE_URL", "").strip()
+    if not all((base_url, api_key, model, database_url)):
+        return None
+    return ChatbotConfig(base_url, api_key, model, database_url)

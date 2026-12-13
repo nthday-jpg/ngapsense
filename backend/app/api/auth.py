@@ -6,7 +6,7 @@ from pwdlib import PasswordHash
 from pwdlib.exceptions import HashVerificationError, UnknownHashError
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.core.auth import BEARER_CHALLENGE, auth_config, create_access_token
@@ -41,19 +41,14 @@ def register(body: Registration, config: AuthSettings, db: DbSession) -> dict[st
     if len(password) < 8:
         raise HTTPException(422, "Password must have at least 8 characters")
 
-    lookup = select(User.id).where(User.username == username)
-    if db.scalar(lookup) is not None:
-        raise HTTPException(409, "Username already exists")
-
-    db.add(User(username=username, password_hash=password_hasher.hash(password)))
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        # Another registration can commit after the initial lookup.
-        if db.scalar(lookup) is not None:
-            raise HTTPException(409, "Username already exists") from None
-        raise
+    registration = (
+        insert(User).values(username=username, password_hash=password_hasher.hash(password))
+        .on_conflict_do_nothing(index_elements=[User.username])
+        .returning(User.id)
+    )
+    with db.begin():
+        if db.scalar(registration) is None:
+            raise HTTPException(409, "Username already exists")
     return {"username": username}
 
 
@@ -61,7 +56,7 @@ def register(body: Registration, config: AuthSettings, db: DbSession) -> dict[st
 def login(body: Credentials, config: AuthSettings, db: DbSession) -> dict[str, str]:
     invalid_credentials = HTTPException(401, "Invalid username or password", headers=BEARER_CHALLENGE)
     username = body.username.strip()
-    if not username or "\x00" in username:
+    if not 1 <= len(username) <= 64 or "\x00" in username:
         raise invalid_credentials
     user = db.scalar(select(User).where(User.username == username))
     if user is None:

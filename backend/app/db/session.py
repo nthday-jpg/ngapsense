@@ -3,8 +3,7 @@
 from collections.abc import Generator
 from functools import lru_cache
 
-from psycopg import Connection
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
 from app.core.config import get_database_url
@@ -13,28 +12,13 @@ from app.core.config import get_database_url
 @lru_cache(maxsize=1)
 def get_engine() -> Engine:
     # Engine construction is lazy: no network connection until the first query.
-    engine = create_engine(
+    return create_engine(
         get_database_url(),
         pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=5,
         pool_timeout=5,
-        connect_args={"connect_timeout": 3},
+        connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000 -c lock_timeout=2000"},
         hide_parameters=True,
     )
-    event.listen(engine, "connect", _set_session_timeouts)
-    return engine
-
-
-def _set_session_timeouts(connection: Connection, _record) -> None:
-    # Session SET works with the Supabase session pooler. Apply it outside a transaction.
-    connection.autocommit = True
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("SET statement_timeout = '5s'")
-            cursor.execute("SET lock_timeout = '2s'")
-    finally:
-        connection.autocommit = False
 
 
 def get_db() -> Generator[Session, None, None]:
