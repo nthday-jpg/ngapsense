@@ -1,14 +1,21 @@
 from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_auth
 from app.db.session import get_db
 from app.mqtt import MqttIngestion
-from app.schemas.stations import AlertEvent, CommandRequest, CommandResult, StationData
+from app.schemas.stations import (
+    AlertEvent,
+    CommandRequest,
+    CommandResult,
+    StationData,
+    WaterAlertSettings,
+    WaterThresholds,
+)
 from app.schemas.telemetry import TelemetryData
 from app.services import stations as station_service
 from app.services import water_alerts
@@ -47,15 +54,12 @@ def send_command(device_id: str, command: CommandRequest, request: Request, db: 
 
 
 @router.get("/stations/{device_id}/water-alert", tags=["Stations"])
-def get_water_alert(device_id: str, db: DbSession) -> dict[str, float | None]:
-    return {"threshold_cm": water_alerts.get_threshold(db, device_id)}
+def get_water_alert(device_id: str, db: DbSession) -> WaterAlertSettings:
+    return water_alerts.get_settings(db, device_id)
 
 
 @router.put("/stations/{device_id}/water-alert", tags=["Stations"])
-def put_water_alert(
-    device_id: str, db: DbSession, threshold_cm: Annotated[float | None, Body(embed=True, strict=True)],
-) -> dict[str, float | None]:
-    if threshold_cm is not None and not 0 <= threshold_cm < float("inf"):
-        raise HTTPException(422, "threshold_cm must be finite and non-negative")
-    water_alerts.set_threshold(db, device_id, threshold_cm)
-    return {"threshold_cm": threshold_cm}
+def put_water_alert(device_id: str, db: DbSession, thresholds: WaterThresholds) -> WaterAlertSettings:
+    if not 0 < thresholds.watch_cm < thresholds.warning_cm < thresholds.danger_cm < float("inf"):
+        raise HTTPException(422, "Thresholds must be finite and satisfy 0 < watch_cm < warning_cm < danger_cm")
+    return water_alerts.set_thresholds(db, device_id, thresholds)

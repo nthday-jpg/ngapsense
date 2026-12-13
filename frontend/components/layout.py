@@ -51,12 +51,14 @@ def render_device_control(device_id: str | None, unavailable: str | None) -> Non
     st.subheader("Điều khiển thiết bị", anchor="control")
     if device_id is not None:
         st.caption(device_id)
-    led_on, led_off = st.columns(2)
-    buzzer = st.container()
+    led_on, led_off, led_blink = st.columns(3)
+    buzzer_beep, buzzer_stop = st.columns(2)
     controls = (
         (led_on, "Bật LED", "led_on", "ESP32 đã bật LED."),
         (led_off, "Tắt LED", "led_off", "ESP32 đã tắt LED."),
-        (buzzer, "Phát âm báo", "buzzer_beep", "ESP32 đã phát âm báo."),
+        (led_blink, "LED nhấp nháy", "led_blink", "ESP32 đã nhận chế độ LED nhấp nháy."),
+        (buzzer_beep, "Phát âm báo", "buzzer_beep", "ESP32 đã phát âm báo."),
+        (buzzer_stop, "Dừng âm báo", "buzzer_stop", "ESP32 đã dừng âm báo."),
     )
     for slot, label, action, success in controls:
         clicked = slot.button(label, key=action, disabled=unavailable is not None, width="stretch")

@@ -5,6 +5,7 @@ from services.api import ApiError
 from utils.formatting import local_time
 
 ALERT_LEVELS = {"watch": "🟡 Theo dõi", "warning": "🟠 Cảnh báo", "danger": "🔴 Nguy hiểm"}
+CURRENT_LEVELS = ("🟢 Bình thường", ALERT_LEVELS["watch"], ALERT_LEVELS["warning"], ALERT_LEVELS["danger"])
 
 
 def render_alerts(alerts: list[dict] | None, error: ApiError | None) -> None:

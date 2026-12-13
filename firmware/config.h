@@ -38,9 +38,11 @@
 #define SERVO_BUTTON_DEBOUNCE_MS 30UL
 
 #define ALERT_LED_PIN 32
+#define LED_BLINK_INTERVAL_MS 500UL
 #define BUZZER_PIN 27
 #define BUZZER_FREQUENCY_HZ 2000
 #define BUZZER_DURATION_MS 500UL
+#define BUZZER_PERIOD_MS 5000UL
 // Use the ESP32's second LEDC channel group, separate from the servo.
 #define BUZZER_PWM_CHANNEL 8
 #define BUZZER_PWM_RESOLUTION_BITS 8

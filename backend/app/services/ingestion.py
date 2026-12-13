@@ -12,7 +12,7 @@ from app.core.config import DEMO_PREFIX, MqttConfig
 from app.models.tables import Station, Telemetry
 from app.schemas.stations import StatusPayload
 from app.schemas.telemetry import TelemetryData
-from app.services.water_alerts import WaterThresholdCrossing, evaluate_reading
+from app.services.water_alerts import WaterAlertTransition, evaluate_readings
 
 logger = logging.getLogger(__name__)
 MAX_PAYLOAD_BYTES = 4096
@@ -21,7 +21,7 @@ MQTT_DEVICE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 def ingest_message(
     engine: Engine, config: MqttConfig, topic: str, raw_payload: bytes, *, retained: bool, received_at: datetime,
-) -> WaterThresholdCrossing | None:
+) -> WaterAlertTransition | None:
     prefix = f"{config.topic_root}/"
     device_id, _, kind = topic.removeprefix(prefix).partition("/")
     if (
@@ -48,9 +48,9 @@ def ingest_message(
                 payload = TelemetryData.model_validate(data | {"device_id": device_id, "timestamp": received_at})
                 db.execute(station.on_conflict_do_nothing(index_elements=[Station.device_id]))
                 db.add(Telemetry(**payload.model_dump()))
-                # Acquire the telemetry foreign key's station lock before the rule lock.
-                db.flush()
-                return evaluate_reading(db, device_id, payload.water_level, received_at)
+                if payload.water_level is None:
+                    return None
+                return evaluate_readings(db, {device_id: payload.water_level}, received_at).get(device_id)
 
             status = StatusPayload.model_validate_json(raw_payload)
             if status.online and retained:

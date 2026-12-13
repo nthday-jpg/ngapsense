@@ -15,7 +15,7 @@ from sqlalchemy import Engine
 from app.core.config import MqttConfig
 from app.schemas.stations import CommandAction, CommandResult
 from app.services.ingestion import MAX_PAYLOAD_BYTES, ingest_message
-from app.services.water_alerts import WaterThresholdCrossing
+from app.services.water_alerts import WaterAlertTransition
 
 logger = logging.getLogger(__name__)
 COMMAND_TIMEOUT_SECONDS = 3
@@ -33,7 +33,7 @@ class MqttIngestion:
 
     def __init__(
         self, config: MqttConfig, engine: Engine,
-        on_water_alert: Callable[[WaterThresholdCrossing], None] | None = None,
+        on_water_alert: Callable[[WaterAlertTransition], None] | None = None,
     ) -> None:
         self.config: MqttConfig = config
         self.engine: Engine = engine
@@ -81,13 +81,7 @@ class MqttIngestion:
         with self._pending_lock:
             self._pending[key] = pending
         try:
-            published = self.client.publish(
-                f"{self.config.topic_root}/{device_id}/cmd",
-                json.dumps({"command_id": command_id, "action": action}),
-                qos=0,
-                retain=False,
-            )
-            if published.rc != mqtt.MQTT_ERR_SUCCESS:
+            if not self._publish_command(device_id, {"command_id": command_id, "action": action}):
                 return None
             if pending.ready.wait(COMMAND_TIMEOUT_SECONDS) and pending.result is not None:
                 return pending.result
@@ -95,6 +89,12 @@ class MqttIngestion:
         finally:
             with self._pending_lock:
                 self._pending.pop(key)
+
+    def _publish_command(self, device_id: str, payload: dict[str, str]) -> bool:
+        published = self.client.publish(
+            f"{self.config.topic_root}/{device_id}/cmd", json.dumps(payload), qos=0, retain=False,
+        )
+        return published.rc == mqtt.MQTT_ERR_SUCCESS
 
     def _receive_ack(self, device_id: str, payload: bytes) -> None:
         if len(payload) > MAX_PAYLOAD_BYTES:
@@ -148,7 +148,7 @@ class MqttIngestion:
                 if not message.retain:
                     self._receive_ack(device_id, message.payload)
                 return
-            alert: WaterThresholdCrossing | None = ingest_message(
+            transition = ingest_message(
                 self.engine,
                 self.config,
                 message.topic,
@@ -160,8 +160,21 @@ class MqttIngestion:
             # A callback failure must not terminate Paho's network thread. Avoid logging payloads or driver text.
             logger.error("Unexpected MQTT ingestion failure (%s)", type(error).__name__)
             return
-        if alert is not None and self.on_water_alert is not None:
+        if transition is None:
+            return
+
+        # The MQTT callback cannot wait for an ACK on its own network thread.
+        try:
+            published = self._publish_command(transition.device_id, {
+                "command_id": str(uuid4()), "action": "set_alert_level", "level": transition.level,
+            })
+            if not published:
+                logger.warning("Could not publish alert level for %s", transition.device_id)
+        except Exception as error:
+            logger.error("Could not publish alert level (%s)", type(error).__name__)
+
+        if transition.crossed_threshold_cm is not None and self.on_water_alert is not None:
             try:
-                self.on_water_alert(alert)
+                self.on_water_alert(transition)
             except Exception as error:
                 logger.error("Could not dispatch water alert (%s)", type(error).__name__)

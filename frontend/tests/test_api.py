@@ -69,17 +69,19 @@ def test_history_url_encodes_station_and_sends_utc_bounds(api, monkeypatch):
     assert api.get_history("station/test #", start, end) == []
 
 
-@pytest.mark.parametrize("threshold", [0, None])
-def test_save_water_alert_uses_put_with_json(api, monkeypatch, threshold):
+def test_save_water_alert_uses_put_with_json(api, monkeypatch):
+    thresholds = {"watch_cm": 15, "warning_cm": 32.5, "danger_cm": 46}
+    saved = thresholds | {"current_level": 1}
+
     def open_url(request, *, timeout):
         assert request.full_url.endswith("/stations/station-1/water-alert")
         assert request.get_method() == "PUT"
         assert request.get_header("Content-type") == "application/json"
-        assert json.loads(request.data) == {"threshold_cm": threshold}
-        return BytesIO(json.dumps({"threshold_cm": threshold}).encode())
+        assert json.loads(request.data) == thresholds
+        return BytesIO(json.dumps(saved).encode())
 
     monkeypatch.setattr(api, "urlopen", open_url)
-    assert api.save_water_alert("station-1", threshold) == {"threshold_cm": threshold}
+    assert api.save_water_alert("station-1", **thresholds) == saved
 
 
 @pytest.mark.parametrize(("failure", "code"), [

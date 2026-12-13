@@ -15,6 +15,7 @@
 #include "config.h"
 #include "led_control.h"
 #include "buzzer_control.h"
+#include "servo_control.h"
 
 constexpr size_t MAX_COMMAND_PAYLOAD_SIZE = 256;
 constexpr size_t MAX_COMMAND_ID_SIZE = 64;
@@ -56,6 +57,14 @@ inline void publishBuzzerAckIfFinished(PubSubClient &client) {
   buzzerCommandId.clear();
 }
 
+inline void interruptBuzzerCommand(PubSubClient &client) {
+  publishBuzzerAckIfFinished(client);
+  if (!buzzerCommandId.empty()) {
+    publishCommandAck(client, buzzerCommandId, "buzzer_interrupted");
+    buzzerCommandId.clear();
+  }
+}
+
 inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
                               unsigned int length) {
   // The parser can treat a raw NUL as end of input even with a bounded range.
@@ -76,19 +85,38 @@ inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
   // Only exact JSON strings match these actions. A missing field is null.
   const nlohmann::json &action = command["action"];
   const char *error = nullptr;
-  if (action == "led_on" || action == "led_off") {
-    const bool on = action == "led_on";
-    setLed(on);
-    Serial.println(on ? "LED on" : "LED off");
+  if (action == "led_on") {
+    setLedMode(LedMode::On);
+  } else if (action == "led_off") {
+    setLedMode(LedMode::Off);
+  } else if (action == "led_blink") {
+    setLedMode(LedMode::Blink);
   } else if (action == "buzzer_beep") {
-    publishBuzzerAckIfFinished(client);
-    if (!buzzerCommandId.empty()) {
-      error = "buzzer_busy";
-    } else if (startBuzzer()) {
+    interruptBuzzerCommand(client);
+    if (setBuzzerMode(BuzzerMode::OneShot)) {
       buzzerCommandId = *commandId;
       return;
-    } else {
+    }
+    error = "buzzer_unavailable";
+  } else if (action == "buzzer_stop") {
+    interruptBuzzerCommand(client);
+    if (!setBuzzerMode(BuzzerMode::Off)) {
       error = "buzzer_unavailable";
+    }
+  } else if (action == "set_alert_level") {
+    const nlohmann::json &level = command["level"];
+    const bool danger = level == "danger";
+    if (danger || level == "warning" || level == "watch" || level == "normal") {
+      setLedMode(level == "normal" ? LedMode::Off : level == "watch" ? LedMode::On : LedMode::Blink);
+      interruptBuzzerCommand(client);
+      if (!setBuzzerMode(danger ? BuzzerMode::Periodic : BuzzerMode::Off)) {
+        error = "buzzer_unavailable";
+      }
+      if (danger) {
+        requestServoOpen();
+      }
+    } else {
+      error = "invalid_level";
     }
   } else {
     error = "invalid_action";

@@ -116,5 +116,7 @@ def get_water_alert(device_id: str) -> dict:
     return get_json(station_path(device_id, "water-alert"))
 
 
-def save_water_alert(device_id: str, threshold_cm: float | None) -> dict:
-    return get_json(station_path(device_id, "water-alert"), method="PUT", body={"threshold_cm": threshold_cm})
+def save_water_alert(device_id: str, watch_cm: float, warning_cm: float, danger_cm: float) -> dict:
+    return get_json(station_path(device_id, "water-alert"), method="PUT", body={
+        "watch_cm": watch_cm, "warning_cm": warning_cm, "danger_cm": danger_cm,
+    })

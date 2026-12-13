@@ -159,7 +159,9 @@ def test_station_selector_updates_overview_history_and_control(dashboard):
 @pytest.mark.parametrize(("action", "result", "level", "message"), [
     ("led_on", "success", "success", "ESP32 đã bật LED."),
     ("led_off", "success", "success", "ESP32 đã tắt LED."),
+    ("led_blink", "success", "success", "ESP32 đã nhận chế độ LED nhấp nháy."),
     ("buzzer_beep", "success", "success", "ESP32 đã phát âm báo."),
+    ("buzzer_stop", "success", "success", "ESP32 đã dừng âm báo."),
     ("buzzer_beep", "error", "error", "Thiết bị không thể thực thi lệnh."),
     ("led_on", "timeout", "warning", "Chưa nhận được xác nhận từ thiết bị."),
     ("led_on", "unavailable", "error", "Không thể gửi lệnh hoặc xác minh kết quả."),
@@ -172,7 +174,7 @@ def test_command_button_reports_result_and_never_resends(dashboard, action, resu
     else:
         state["command_result"] = {"result": result}
         if result == "error":
-            state["command_result"]["error"] = "buzzer_busy"
+            state["command_result"]["error"] = "buzzer_interrupted"
 
     app.run()
     assert not app.button(key=action).proto.disabled
@@ -191,7 +193,7 @@ def test_control_disables_for_demo_and_rechecks_live_station_status(dashboard):
     app, state, _ = dashboard
     state["stations"] = [{"device_id": "demo-esp32-1", "online": True, "last_heartbeat_at": None}]
     app.run()
-    assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "buzzer_beep"))
+    assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "led_blink", "buzzer_beep", "buzzer_stop"))
     assert any("Trạm live demo không nhận lệnh" in caption.value for caption in app.caption)
 
     state["stations"][0]["device_id"] = "station-1"

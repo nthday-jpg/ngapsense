@@ -288,17 +288,18 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     topic = "ngapsense/after-upgrade/telemetry"
     payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
     with TestClient(app, headers=admin_headers) as api:
-        assert api.get("/dashboard").json()[0]["device_id"] == "existing"
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert "Could not process MQTT telemetry for after-upgrade" in caplog.text
-        assert [station["device_id"] for station in api.get("/dashboard").json()] == ["existing"]
 
         init_db.main()
         init_db.main()
         assert "water_alert_rules" in inspect(engine).get_table_names()
-        assert api.get("/dashboard").json()[0]["reading"]["water_level"] == 11
+        stations = api.get("/dashboard").json()
+        assert [(station["device_id"], station["reading"]["water_level"], station["current_level"]) for station in stations] == [
+            ("existing", 11, 0),
+        ]
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
-        assert [station["reading"]["water_level"] for station in api.get("/dashboard").json()] == [12, 11]
+        assert [station["current_level"] for station in api.get("/dashboard").json()] == [1, 0]
 
 
 def test_init_creates_current_station_columns(empty_postgres_engine):
@@ -391,7 +392,10 @@ def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine, mo
         db.add(user)
         db.flush()
         user_id = user.id
-        db.add_all([WaterAlertRule(device_id=profile.device_id, threshold_cm=0) for profile in profiles])
+        db.add_all([
+            WaterAlertRule(device_id=profile.device_id, watch_cm=1, warning_cm=100, danger_cm=200)
+            for profile in profiles
+        ])
         db.execute(text("CREATE TABLE unrelated (id integer PRIMARY KEY)"))
         db.execute(text("INSERT INTO unrelated VALUES (9)"))
     with Session(engine) as db, db.begin():

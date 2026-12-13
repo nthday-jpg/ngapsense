@@ -7,6 +7,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import DEMO_PREFIX, MqttConfig
+from app.core.enums import AlertLevel
 from app.models.tables import Alert, Base, Station, Telemetry
 from app.services.ingestion import MAX_PAYLOAD_BYTES, ingest_message
 
@@ -33,11 +34,13 @@ def send(engine, payload, *, topic=f"{PREFIX}/telemetry", retained=False, at=REC
     ingest_message(engine, SETTINGS, topic, raw, retained=retained, received_at=at)
 
 
-@pytest.mark.parametrize("changes", [
-    {}, {"water_level": None}, {"rain_mm": None, "rain_rate": None},
-    {"water_level": 0, "rain_mm": 0, "rain_rate": 0},
+@pytest.mark.parametrize(("changes", "expected_alert"), [
+    ({}, AlertLevel.WATCH),
+    ({"water_level": None}, None),
+    ({"rain_mm": None, "rain_rate": None}, AlertLevel.WATCH),
+    ({"water_level": 0, "rain_mm": 0, "rain_rate": 0}, None),
 ])
-def test_valid_telemetry_creates_station_and_one_record(engine, changes):
+def test_valid_telemetry_creates_station_and_one_record(engine, changes, expected_alert):
     expected = READING | changes
     send(engine, expected)
     with Session(engine) as db:
@@ -47,7 +50,7 @@ def test_valid_telemetry_creates_station_and_one_record(engine, changes):
         record = db.scalars(select(Telemetry)).one()
         assert record.timestamp.replace(tzinfo=UTC) == RECEIVED
         assert {key: getattr(record, key) for key in expected} == expected
-        assert db.scalar(select(Alert)) is None
+        assert db.scalar(select(Alert.level)) == expected_alert
 
 
 @pytest.mark.parametrize("changes", [

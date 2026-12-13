@@ -6,21 +6,25 @@ from queue import Empty, Full, Queue
 from threading import Event, Thread
 
 from app.core.config import SmtpConfig
-from app.services.water_alerts import WaterThresholdCrossing
+from app.core.enums import AlertLevel
+from app.services.water_alerts import WaterAlertTransition
 
 logger = logging.getLogger(__name__)
 SMTP_TIMEOUT = 5
+LEVEL_LABELS = {AlertLevel.WATCH: "Theo dõi", AlertLevel.WARNING: "Cảnh báo", AlertLevel.DANGER: "Nguy hiểm"}
 
 
-def send_alert(config: SmtpConfig, alert: WaterThresholdCrossing) -> None:
+def send_alert(config: SmtpConfig, alert: WaterAlertTransition) -> None:
+    level = LEVEL_LABELS[alert.level]
     message = EmailMessage()
-    message["Subject"] = "NgậpSense: Mực nước vượt ngưỡng"
+    message["Subject"] = f"NgậpSense: {level}"
     message["From"] = config.username
     message["To"] = config.recipient
     message.set_content(
         f"Trạm: {alert.device_id}\n"
+        f"Mức cảnh báo: {level}\n"
         f"Mực nước: {alert.water_level_cm:g} cm\n"
-        f"Ngưỡng cảnh báo: {alert.threshold_cm:g} cm\n"
+        f"Ngưỡng tương ứng: {alert.crossed_threshold_cm:g} cm\n"
         f"Thời điểm nhận số đo (UTC): {alert.timestamp.isoformat()}\n"
     )
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT) as smtp:
@@ -34,7 +38,7 @@ class EmailAlerts:
 
     def __init__(self, config: SmtpConfig) -> None:
         self.config = config
-        self._pending: Queue[WaterThresholdCrossing] = Queue(maxsize=100)
+        self._pending: Queue[WaterAlertTransition] = Queue(maxsize=100)
         self._stop = Event()
         self._worker = Thread(target=self._run, name="smtp-alerts", daemon=True)
 
@@ -45,7 +49,7 @@ class EmailAlerts:
         self._stop.set()
         self._worker.join(timeout=SMTP_TIMEOUT)
 
-    def enqueue(self, alert: WaterThresholdCrossing) -> None:
+    def enqueue(self, alert: WaterAlertTransition) -> None:
         try:
             self._pending.put_nowait(alert)
         except Full:

@@ -48,6 +48,8 @@ void loop() {
 
   bool mqttConnected = wifiConnected && mqttClient.connected();
   unsigned long now = millis();
+  updateLed(now);
+  updateBuzzer(now);
   if (mqttConnected && !wasConnected) {
     lastHeartbeat = now;  // The retained announcement was just sent.
   }

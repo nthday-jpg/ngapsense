@@ -2,8 +2,9 @@
 
 NgậpSense là đồ án giám sát mực nước và lượng mưa. ESP32 trong Wokwi đo bằng HC-SR04
 và mô phỏng gàu lật bằng nút nhấn. ESP32 gửi MQTT tới FastAPI, FastAPI lưu vào
-PostgreSQL, và Streamlit đọc snapshot, lịch sử và cảnh báo qua REST. Servo hoạt động
-tại chỗ qua nút nhấn, kể cả khi mất mạng. Live demo ghi trực tiếp vào PostgreSQL.
+PostgreSQL, và Streamlit đọc snapshot, lịch sử và cảnh báo qua REST. Khi trạm đổi
+mức cảnh báo, FastAPI gửi chế độ điều khiển mới tới ESP32. Nút servo tại chỗ
+hoạt động kể cả khi mất mạng. Live demo ghi trực tiếp vào PostgreSQL.
 
 ## Cấu hình và chạy
 
@@ -161,7 +162,7 @@ riêng giúp giảm trùng topic. Publisher khác vẫn có thể giả mạo st
 | --- | --- |
 | `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có kết nối, không retain. |
 | `status` | `{"online":true}` lúc kết nối và mỗi 30 giây, retain, QoS 0. Last Will là `{"online":false}`, retain, QoS 1. |
-| `cmd` | Lệnh JSON điều khiển LED hoặc buzzer, QoS 0, `retain=false`. |
+| `cmd` | Lệnh JSON thủ công hoặc đặt mức cảnh báo, QoS 0, `retain=false`. |
 | `cmd/ack` | Kết quả thực thi lệnh, QoS 0, `retain=false`. |
 
 Ví dụ telemetry với nước không khả dụng và hai số đo mưa bằng 0.
@@ -186,7 +187,7 @@ có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 ### Mạch Wokwi
 
 Để thử Wokwi, đặt `DEVICE_ID` riêng cho mỗi trạm và khớp broker và root trong
-`firmware/config.h`. Chạy `uv run python firmware/bundle.py` rồi dùng
+`firmware/config.h`. Chạy `uv run --locked python firmware/bundle.py` rồi dùng
 `firmware/dist/wokwi_sketch.ino`, `firmware/diagram.json` và `firmware/libraries.txt`
 trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho telemetry, lệnh và ACK.
 
@@ -202,12 +203,12 @@ LED và buzzer đều tắt khi khởi động. Chúng hoạt động độc l�
 thái theo lệnh MQTT. Để xem telemetry và trạng thái của một trạm, dùng
 `mosquitto_sub -h broker.emqx.io -t 'ngapsense/esp32-01-7f3a9c/+' -v`.
 
-### Lệnh LED và buzzer
+### Lệnh điều khiển
 
 Publisher gửi vào `ngapsense/{device_id}/cmd` với QoS 0 và `retain=false`. Payload là một
 đối tượng JSON UTF-8 tối đa 256 byte. Dùng UUID riêng làm `command_id` cho mỗi
 lệnh để đối chiếu ACK. Firmware chấp nhận ID là chuỗi dài 1–64 byte sau khi
-giải mã JSON. `action` phải là một trong ba chuỗi dưới đây.
+giải mã JSON.
 
 ```json
 {"command_id":"550e8400-e29b-41d4-a716-446655440000","action":"led_on"}
@@ -217,7 +218,20 @@ giải mã JSON. `action` phải là một trong ba chuỗi dưới đây.
 | --- | --- |
 | `led_on` | Bật LED, ACK sau khi đặt GPIO 32 ở mức cao. |
 | `led_off` | Tắt LED, ACK sau khi đặt GPIO 32 ở mức thấp. |
+| `led_blink` | Chuyển LED sang nhấp nháy, bật 500 ms rồi tắt 500 ms. |
 | `buzzer_beep` | Phát âm 2 kHz trong 500 ms, ACK sau khi buzzer đã tắt. |
+| `buzzer_stop` | Dừng beep hiện tại và hủy chế độ phát định kỳ. |
+
+Mỗi lần chuyển mức gửi một lệnh tự động trên cùng topic. Trường `level` nhận
+`normal`, `watch`, `warning` hoặc `danger`.
+
+```json
+{"command_id":"550e8400-e29b-41d4-a716-446655440002","action":"set_alert_level","level":"danger"}
+```
+
+Firmware áp dụng chế độ trong bảng [Dữ liệu và cảnh báo](#dữ-liệu-và-cảnh-báo).
+Backend phát lệnh tự động sau commit và tiếp tục xử lý MQTT ngay. Cơ chế chờ ACK
+chỉ áp dụng cho lệnh thủ công.
 
 Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
 
@@ -231,8 +245,9 @@ Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
 
 | Mã `error` | Ý nghĩa |
 | --- | --- |
-| `invalid_action` | `action` thiếu, sai kiểu hoặc khác ba chuỗi được hỗ trợ. |
-| `buzzer_busy` | Một lần phát âm đang diễn ra. |
+| `invalid_action` | `action` thiếu, sai kiểu hoặc không được hỗ trợ. |
+| `invalid_level` | `set_alert_level` thiếu `level` hoặc nhận giá trị không hợp lệ. |
+| `buzzer_interrupted` | Một beep thủ công đang chạy bị lệnh mới thay thế. |
 | `buzzer_unavailable` | Firmware không thể khởi tạo, bật hoặc tắt PWM cho buzzer. |
 
 Firmware bỏ qua payload quá dài, JSON hỏng, JSON không phải đối tượng và lệnh có
@@ -252,11 +267,12 @@ Trong terminal PowerShell thứ hai, chạy lần lượt các lệnh dưới đ
 
 ```powershell
 $topic = 'ngapsense/esp32-01-7f3a9c/cmd'
-foreach ($action in 'led_on', 'buzzer_beep', 'led_off', 'unknown_action') {
+foreach ($action in 'led_on', 'led_blink', 'led_off', 'buzzer_beep', 'buzzer_stop', 'unknown_action') {
     $commandId = [guid]::NewGuid().ToString()
     Write-Host "$action $commandId"
     @{command_id = $commandId; action = $action} | ConvertTo-Json -Compress |
         mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+    Start-Sleep -Seconds 1
 }
 ```
 
@@ -264,6 +280,26 @@ Quan sát LED bật rồi tắt, buzzer phát khoảng 500 ms và mỗi ACK kh�
 `unknown_action` trả `invalid_action`. Gửi JSON thiếu dấu `}` để kiểm tra thiết
 bị giữ nguyên trạng thái và không gửi ACK. Nhấn **S** khi buzzer đang phát để
 kiểm tra servo hoạt động độc lập.
+
+### Thử cảnh báo tự động trên Wokwi
+
+Dùng database thử nghiệm, FastAPI và Streamlit kết nối cùng broker/root với
+firmware. Chọn trạm Wokwi trên dashboard và giữ ba ngưỡng mặc định.
+Mực nước xấp xỉ 100 cm trừ khoảng cách cài trên HC-SR04. Đợi ít nhất một bản
+telemetry sau mỗi lần đổi khoảng cách và đối chiếu mực nước dashboard.
+
+1. Chỉnh khoảng cách 95 → 85 → 65 cm để lần lượt thấy Normal, Watch và Warning.
+   Ở Warning, LED nhấp nháy. Bấm **Tắt LED**, rồi chỉnh khoảng cách về 60 cm và
+   kiểm tra LED vẫn tắt trong Warning.
+2. Chỉnh về 50 cm để vào Danger. Kiểm tra LED nhấp nháy trở lại, servo mở và
+   buzzer phát 500 ms mỗi 5 giây. Bấm **Dừng âm báo** khi buzzer đang phát, rồi
+   giữ mực nước ở Danger thêm ít nhất 5 giây để kiểm tra buzzer vẫn im. Nhấn
+   nút **S** để kiểm tra servo có thể đóng rồi mở lại.
+3. Chỉnh lại 65 cm rồi 95 cm để về Warning và Normal. Kiểm tra buzzer tắt, LED
+   lần lượt nhấp nháy rồi tắt, servo giữ vị trí và bảng cảnh báo chỉ ghi ba lần tăng mức.
+4. Từ Normal, chỉnh trực tiếp về 50 cm. Kiểm tra chỉ có thêm một sự kiện Danger
+   và một bản tin `set_alert_level` với `level: "danger"` trên topic `cmd`.
+   Chỉnh lại 65 cm và kiểm tra tại Warning buzzer không phát thêm sau 5 giây.
 
 ## REST và lưu trữ
 
@@ -293,19 +329,19 @@ API nghiệp vụ trả `401` nếu thiếu token, token không hợp lệ hoặ
 
 | Endpoint | Kết quả |
 | --- | --- |
-| `GET /dashboard` | Array trạm theo device ID. Mỗi trạm có `device_id`, `online`, `last_heartbeat_at` và `reading` hoặc `null`. |
+| `GET /dashboard` | Array trạm theo device ID. Mỗi trạm có `device_id`, `online`, `last_heartbeat_at`, `current_level` và `reading` (bản ghi hoặc `null`). |
 | `GET /alerts` | Array tối đa 100 sự kiện toàn hệ thống, mới nhất trước. |
 | `GET /stations/{device_id}/history` | Array telemetry theo timestamp và ID tăng dần. `start` và `end` có timezone, lấy cả hai đầu mút, tối đa 24 giờ. |
-| `GET /stations/{device_id}/water-alert` | `{"threshold_cm":30}` hoặc `{"threshold_cm":null}`. |
-| `PUT /stations/{device_id}/water-alert` | Nhận và trả `{"threshold_cm":30}`. Gửi `null` để tắt ngưỡng. |
-| `POST /stations/{device_id}/command` | Nhận `{"action":"led_on"}`, `{"action":"led_off"}` hoặc `{"action":"buzzer_beep"}`. Trả kết quả được mô tả bên dưới. |
+| `GET /stations/{device_id}/water-alert` | Trả ngưỡng đang áp dụng, ví dụ `{"watch_cm":10,"warning_cm":30,"danger_cm":45,"current_level":0}`. |
+| `PUT /stations/{device_id}/water-alert` | Nhận `{"watch_cm":10,"warning_cm":30,"danger_cm":45}` và trả cấu hình với `current_level`. Ngưỡng có hiệu lực khi đánh giá mẫu nước hợp lệ tiếp theo. |
+| `POST /stations/{device_id}/command` | Nhận JSON có `action` là `led_on`, `led_off`, `led_blink`, `buzzer_beep` hoặc `buzzer_stop`. |
 | `POST /chat` | Nhận `{"message":"Hôm nay có bao nhiêu cảnh báo?"}`. Trả `answer` và `sql` (`null` nếu chưa chạy truy vấn thành công). |
 
 ### Điều khiển từ Streamlit
 
 Chọn trạm ESP32 đang online trong ô **Trạm quan trắc**. Trong
-**Điều khiển thiết bị**, nhấn **Bật LED**, **Tắt LED** hoặc **Phát âm báo**.
-Buzzer phát một lần trong 500 ms. Nút điều khiển bị khóa nếu trạm offline,
+**Điều khiển thiết bị**, dùng **Bật LED**, **Tắt LED**, **LED nhấp nháy**,
+**Phát âm báo** hoặc **Dừng âm báo**. Nút điều khiển bị khóa nếu trạm offline,
 chưa chọn trạm, dashboard chưa xác minh được trạng thái kết nối hoặc trạm thuộc
 live demo. Live demo ghi thẳng vào PostgreSQL nên không nhận lệnh MQTT.
 
@@ -316,12 +352,14 @@ kết quả FastAPI trả về. Các kết quả dưới đây dùng HTTP 200.
 | Response mẫu | Ý nghĩa |
 | --- | --- |
 | `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"success"}` | ESP32 xác nhận đã thực thi lệnh. |
-| `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"error","error":"buzzer_busy"}` | ESP32 xác nhận lỗi và trả mã lỗi. |
+| `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"error","error":"buzzer_interrupted"}` | ESP32 báo beep bị lệnh khác thay thế. |
 | `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"timeout"}` | FastAPI chưa nhận được ACK trong 3 giây. Lệnh có thể đã chạy nếu ACK bị mất. |
 
 API trả HTTP 422 nếu request sai, 404 nếu trạm không tồn tại, 409 nếu trạm
 offline hoặc thuộc live demo, 503 khi MQTT hoặc database gián đoạn, và 500 khi lưu trữ gặp lỗi nội bộ.
-Ứng dụng chỉ gửi lệnh khi người dùng nhấn nút và không tự gửi lại.
+Lệnh thủ công chỉ thay chế độ của thiết bị tương ứng. Chế độ đó có hiệu lực đến
+khi có lệnh mới cho thiết bị hoặc trạm chuyển mức cảnh báo. Dashboard hiển thị
+mức đã lưu của trạm và kết quả ACK cho thao tác thủ công.
 
 ### Dữ liệu và cảnh báo
 
@@ -339,23 +377,72 @@ hợp lệ, bỏ qua khoảng trống và lần reset, nên tổng có thể th�
 | `stations` | `device_id`, `mqtt_online`, `last_heartbeat_at` |
 | `telemetry` | `id`, `device_id`, `timestamp`, `water_level`, `rain_mm`, `rain_rate`, `rssi`, `uptime_ms` |
 | `alerts` | `id`, `device_id`, `level`, `water_level`, `timestamp` |
-| `water_alert_rules` | `device_id`, `threshold_cm`, `above_threshold` |
+| `water_alert_rules` | `device_id`, `watch_cm`, `warning_cm`, `danger_cm`, `current_level` |
 | `users` | `id`, `username`, `password_hash` |
 
 `init_db` dùng `create_all()` để tạo bảng thiếu. Các cột metadata nullable trong
 schema PostgreSQL cũ có thể giữ nguyên. Ứng dụng đọc và ghi qua các cột trong
 bảng trên. FastAPI startup không chạy DDL.
 
-Một cảnh báo được ghi khi mực nước chuyển sang cao hơn ngưỡng. Số đo bằng hoặc
-dưới ngưỡng mở lại điều kiện cảnh báo. Số đo null giữ nguyên điều kiện. Đổi ngưỡng
-mở lại điều kiện, tắt ngưỡng giữ lịch sử sự kiện. Mẫu đo dao động quanh ngưỡng có
-thể tạo nhiều cảnh báo.
+Mỗi trạm mặc định dùng 10, 30 và 45 cm. Trong **Trung tâm thông báo**, chọn ba
+giá trị hữu hạn thỏa `0 < watch_cm < warning_cm < danger_cm` rồi lưu.
+**Khôi phục mặc định** lưu lại bộ ngưỡng 10/30/45 cm cho trạm đã chọn.
 
-Telemetry, trạng thái ngưỡng và sự kiện commit trong cùng transaction. Sau
-commit, cảnh báo MQTT có thể được chuyển cho worker gửi Gmail qua STARTTLS
-`smtp.gmail.com:587` với xác minh chứng chỉ. Người gửi là `SMTP_USERNAME`.
-Queue email giới hạn, nằm trong bộ nhớ. Email có thể thất bại hoặc mất khi
-tiến trình dừng. PostgreSQL giữ lịch sử cảnh báo.
+| `current_level` | Mực nước | LED | Buzzer | Servo |
+| --- | --- | --- | --- | --- |
+| 0 · Normal | Dưới Watch | Tắt | Tắt | Giữ nguyên |
+| 1 · Watch | Từ Watch đến dưới Warning | Sáng liên tục | Tắt | Giữ nguyên |
+| 2 · Warning | Từ Warning đến dưới Danger | Nhấp nháy | Tắt | Giữ nguyên |
+| 3 · Danger | Từ Danger trở lên | Nhấp nháy | 500 ms mỗi 5 giây | Mở |
+
+Telemetry và mức hiện tại commit trong cùng transaction, kèm một sự kiện ở mức
+đích khi mức tăng. Mẫu null giữ nguyên mức. Sau commit, mỗi lần đổi mức gửi một
+lệnh, kể cả khi giảm mức. Email worker chỉ nhận sự kiện tăng mức. Email ghi mã trạm,
+mức, mực nước, ngưỡng tương ứng và thời điểm, qua Gmail STARTTLS
+`smtp.gmail.com:587` với xác minh chứng chỉ.
+
+MVP dùng QoS 0 và chỉ gửi lệnh tại thời điểm chuyển mức. Mất kết nối hoặc khởi
+động lại ESP32 có thể khiến thiết bị và mức đã lưu lệch nhau đến lần chuyển
+mức tiếp theo hoặc một thao tác thủ công. Số đo dao động qua ngưỡng có thể tạo
+nhiều lần đổi mức. Queue email nằm trong bộ nhớ và có thể mất khi tiến trình dừng.
+
+### Migration PostgreSQL trên Render
+
+Áp dụng một lần cho database đã có `water_alert_rules` với `threshold_cm` và
+`above_threshold`. Với database mới, dùng `init_db` để tạo schema hiện tại.
+
+1. Sao lưu database. Tạm dừng FastAPI và live demo dùng schema cũ, rồi kết nối
+   database Render bằng tài khoản có quyền sửa bảng. Từ máy local, dùng
+   **External Database URL** dạng `postgresql://…?sslmode=require`.
+2. Chạy transaction sau trong phiên `psql` đã kết nối đúng database.
+
+   ```sql
+   BEGIN;
+
+   ALTER TABLE public.water_alert_rules
+       DROP COLUMN threshold_cm,
+       DROP COLUMN above_threshold,
+       ADD COLUMN watch_cm double precision NOT NULL DEFAULT 10,
+       ADD COLUMN warning_cm double precision NOT NULL DEFAULT 30,
+       ADD COLUMN danger_cm double precision NOT NULL DEFAULT 45,
+       ADD COLUMN current_level integer NOT NULL DEFAULT 0,
+       ADD CONSTRAINT ck_water_alert_rules_thresholds CHECK (
+           0 < watch_cm AND watch_cm < warning_cm AND warning_cm < danger_cm
+           AND COALESCE(danger_cm - danger_cm, -1) = 0
+       ),
+       ADD CONSTRAINT ck_water_alert_rules_current_level CHECK (current_level BETWEEN 0 AND 3);
+
+   COMMIT;
+   ```
+
+3. Kiểm tra bảng có `watch_cm`, `warning_cm`, `danger_cm`, `current_level`.
+   Sau đó triển khai backend, Streamlit và nạp bundle firmware mới trước khi
+   tiếp tục gửi telemetry.
+
+Migration thay toàn bộ cấu hình ngưỡng đơn cũ bằng 10/30/45 cm và đặt các rule
+đã có về Normal. Telemetry, tài khoản và lịch sử trong `alerts` được giữ lại.
+Số đo hợp lệ tiếp theo đánh giá mức mới và có thể tạo một sự kiện ngay nếu đạt
+ngưỡng Watch trở lên. `create_all()` chỉ tạo bảng thiếu.
 
 ## Live demo và reset development
 
@@ -366,7 +453,7 @@ uv run --directory backend python -m app.db.live_demo --stations 3 --seconds 30
 Demo mặc định tạo hoặc tái sử dụng 12 trạm có tiền tố dành riêng `demo-esp32-`.
 MQTT từ namespace này bị bỏ qua. Demo ghi mỗi 5 giây, gia hạn heartbeat mỗi
 30 giây và đánh dấu các trạm đang mô phỏng offline khi dừng. Advisory lock
-giới hạn một simulator trên mỗi database. Demo tạo sự kiện vượt ngưỡng trong
+giới hạn một simulator trên mỗi database. Demo tạo sự kiện khi tăng mức trong
 PostgreSQL và chạy độc lập với broker và SMTP.
 
 Để xem database và số dòng trước khi reset, chạy

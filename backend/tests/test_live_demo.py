@@ -56,11 +56,15 @@ def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
     with Session(engine) as db, db.begin():
         db.add(Station(device_id=DEMO))
         db.add(Station(device_id=OTHER))
-        db.add_all([
-            WaterAlertRule(device_id=DEMO, threshold_cm=0),
-            WaterAlertRule(device_id=OTHER, threshold_cm=0),
-        ])
+        db.add(WaterAlertRule(device_id=OTHER))
         profiles = load_demo_stations(db, 1)
+        readings = iter([10, 10, 30, 45, 35])
+        sample = profiles[0].sample
+
+        def sample_with_water(time):
+            return sample(time) | {"water_level": next(readings)}
+
+        profiles[0].sample = sample_with_water
 
     def fail_alert_insert(*_args):
         raise OperationalError(None, None, RuntimeError("simulated alert write failure"))
@@ -74,14 +78,16 @@ def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
 
     with Session(engine) as db:
         assert db.scalar(select(Telemetry)) is None
-        assert not db.get_one(WaterAlertRule, DEMO).above_threshold
+        assert db.get(WaterAlertRule, DEMO) is None
         assert not db.get_one(Station, DEMO).mqtt_online
 
-    for tick in range(2):
+    for tick in range(4):
         with Session(engine) as db, db.begin():
             write_samples(db, profiles, now + timedelta(seconds=5 * tick), heartbeat=True)
     with Session(engine) as db:
-        assert db.scalars(select(Alert.device_id)).all() == [DEMO]
-        assert db.scalars(select(Telemetry.device_id)).all() == [DEMO, DEMO]
-        assert db.get_one(WaterAlertRule, DEMO).above_threshold
-        assert not db.get_one(WaterAlertRule, OTHER).above_threshold
+        assert [(alert.device_id, alert.level) for alert in db.scalars(select(Alert).order_by(Alert.id))] == [
+            (DEMO, "watch"), (DEMO, "warning"), (DEMO, "danger"),
+        ]
+        assert db.scalars(select(Telemetry.device_id)).all() == [DEMO] * 4
+        assert db.get_one(WaterAlertRule, DEMO).current_level == 2
+        assert db.get_one(WaterAlertRule, OTHER).current_level == 0

@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import streamlit as st
 
-from components.alerts import render_alerts
+from components.alerts import CURRENT_LEVELS, render_alerts
 from components.layout import control_unavailable_reason
 from components.overview import render_overview
 from components.stations import render_station_details, render_station_table
@@ -42,6 +42,8 @@ def dashboard(alert_slot, selected: str | None) -> None:
     with st.container(border=True, key="station_panel"):
         render_station_table(stations, now, stale=error is not None)
         if station is not None:
+            level_label = "Mức cảnh báo gần nhất" if error else "Mức cảnh báo hiện tại"
+            st.write(f"**{level_label}** · {station['device_id']} · {CURRENT_LEVELS[station['current_level']]}")
             render_station_details(station, stale=error is not None)
 
     with alert_slot.container():

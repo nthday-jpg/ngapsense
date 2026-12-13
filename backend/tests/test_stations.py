@@ -116,7 +116,9 @@ def deliver_ack(client, device_id, payload, *, retain=False):
     ("led_on", {"result": "success"}),
     ("led_off", {"result": "success"}),
     ("buzzer_beep", {"result": "success"}),
-    ("buzzer_beep", {"result": "error", "error": "buzzer_busy"}),
+    ("led_blink", {"result": "success"}),
+    ("buzzer_stop", {"result": "success"}),
+    ("buzzer_beep", {"result": "error", "error": "buzzer_interrupted"}),
 ])
 def test_command_publishes_and_returns_matching_ack(client, command_station, monkeypatch, action, ack):
     mqtt_client = command_station.client

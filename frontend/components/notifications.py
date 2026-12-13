@@ -20,18 +20,23 @@ def render_water_alert(device_id: str | None) -> None:
     else:
         settings = snapshot[1]
 
-    saved = settings["threshold_cm"]
     with st.form(f"water_alert_form_{device_id}"):
-        enabled = st.checkbox("Bật ngưỡng cảnh báo", value=saved is not None)
-        threshold = st.number_input("Ngưỡng mực nước (cm)", min_value=0.0, value=saved if saved is not None else 30.0)
+        watch = st.number_input("Ngưỡng theo dõi (cm)", value=float(settings["watch_cm"]))
+        warning = st.number_input("Ngưỡng cảnh báo (cm)", value=float(settings["warning_cm"]))
+        danger = st.number_input("Ngưỡng nguy hiểm (cm)", value=float(settings["danger_cm"]))
         submit = st.form_submit_button("Lưu ngưỡng")
-    if submit:
+        restore = st.form_submit_button("Khôi phục mặc định")
+    if submit or restore:
+        thresholds = (10.0, 30.0, 45.0) if restore else (watch, warning, danger)
         try:
-            settings = api.save_water_alert(device_id, threshold if enabled else None)
+            settings = api.save_water_alert(device_id, *thresholds)
             st.session_state.water_alert_snapshot = (device_id, settings)
-            saved = settings["threshold_cm"]
-            st.success("Đã lưu ngưỡng cảnh báo." if saved is not None else "Đã tắt ngưỡng cảnh báo.")
+            if restore:
+                st.rerun()
+            st.success("Đã lưu ngưỡng cảnh báo.")
         except api.ApiError as error:
             st.error(f"Không lưu được ngưỡng cảnh báo. {error.user_message}")
 
-    st.caption(f"Ngưỡng đang áp dụng: {saved:g} cm." if saved is not None else "Chưa bật ngưỡng cho trạm này.")
+    st.caption(
+        f"Đang áp dụng {settings['watch_cm']:g} cm, {settings['warning_cm']:g} cm và {settings['danger_cm']:g} cm."
+    )

@@ -16,6 +16,10 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.core.enums import AlertLevel
 
+DEFAULT_WATCH_CM = 10.0
+DEFAULT_WARNING_CM = 30.0
+DEFAULT_DANGER_CM = 45.0
+
 
 def _measurement_check(column: str, name: str, *, nullable: bool = False) -> CheckConstraint:
     # Subtracting a finite number from itself yields zero. NaN and infinities
@@ -80,11 +84,20 @@ class Alert(Base):
 
 class WaterAlertRule(Base):
     __tablename__ = "water_alert_rules"
-    __table_args__ = (_measurement_check("threshold_cm", "ck_water_alert_rules_threshold"),)
+    __table_args__ = (
+        CheckConstraint(
+            "0 < watch_cm AND watch_cm < warning_cm AND warning_cm < danger_cm "
+            "AND COALESCE(danger_cm - danger_cm, -1) = 0",
+            name="ck_water_alert_rules_thresholds",
+        ),
+        CheckConstraint("current_level BETWEEN 0 AND 3", name="ck_water_alert_rules_current_level"),
+    )
 
     device_id: Mapped[str] = mapped_column(ForeignKey("stations.device_id", ondelete="CASCADE"), primary_key=True)
-    threshold_cm: Mapped[float] = mapped_column(Double)
-    above_threshold: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    watch_cm: Mapped[float] = mapped_column(Double, server_default=str(DEFAULT_WATCH_CM))
+    warning_cm: Mapped[float] = mapped_column(Double, server_default=str(DEFAULT_WARNING_CM))
+    danger_cm: Mapped[float] = mapped_column(Double, server_default=str(DEFAULT_DANGER_CM))
+    current_level: Mapped[int] = mapped_column(server_default="0")
 
 
 class User(Base):

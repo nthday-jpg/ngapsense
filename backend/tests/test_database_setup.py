@@ -124,23 +124,25 @@ def test_init_upgrades_unified_schema_and_preserves_telemetry(monkeypatch, tmp_p
         engine.dispose()
 
 
-def test_water_alert_rule_requires_station_and_defaults_to_below_threshold(engine):
+def test_water_alert_rule_requires_station_and_defaults_to_normal(engine):
     with Session(engine) as db, db.begin():
         with pytest.raises(IntegrityError, match="FOREIGN KEY"), db.begin_nested():
-            db.add(WaterAlertRule(device_id="missing", threshold_cm=20))
+            db.add(WaterAlertRule(device_id="missing"))
         db.add(Station(device_id="real-01"))
         db.flush()
-        rule = WaterAlertRule(device_id="real-01", threshold_cm=0)
+        rule = WaterAlertRule(device_id="real-01")
         db.add(rule)
         db.flush()
-        assert rule.threshold_cm == 0
-        assert rule.above_threshold is False
+        assert (rule.watch_cm, rule.warning_cm, rule.danger_cm, rule.current_level) == (10, 30, 45, 0)
 
 
-@pytest.mark.parametrize("invalid", [-1.0, float("nan"), float("inf"), float("-inf")])
-def test_water_alert_rule_rejects_invalid_threshold(engine, invalid):
+@pytest.mark.parametrize("invalid", [
+    {"watch_cm": -1}, {"warning_cm": 10}, {"danger_cm": 29},
+    {"danger_cm": float("nan")}, {"danger_cm": float("inf")}, {"current_level": 4},
+])
+def test_water_alert_rule_rejects_invalid_settings(engine, invalid):
     with Session(engine) as db, db.begin():
         db.add(Station(device_id="real-01"))
         db.flush()
         with pytest.raises(IntegrityError), db.begin_nested():
-            db.add(WaterAlertRule(device_id="real-01", threshold_cm=invalid))
+            db.add(WaterAlertRule(device_id="real-01", **invalid))

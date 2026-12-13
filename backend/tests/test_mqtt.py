@@ -11,10 +11,11 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app import mqtt
+from app.core.enums import AlertLevel
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Base, Telemetry
-from app.services.water_alerts import WaterThresholdCrossing
+from app.services.water_alerts import WaterAlertTransition
 
 REAL_CLIENT = mqtt.mqtt.Client
 
@@ -112,7 +113,7 @@ def test_message_callback_recovers_from_invalid_payload_and_unexpected_failure(m
 
 
 def test_notification_failure_leaves_next_message_able_to_dispatch(monkeypatch, caplog):
-    crossing = WaterThresholdCrossing("device-1", 20, 10, datetime.now(UTC))
+    crossing = WaterAlertTransition("device-1", AlertLevel.WATCH, 20, datetime.now(UTC), 10)
     ingest = Mock(side_effect=[crossing, None, crossing])
     dispatch = Mock(side_effect=[RuntimeError("private notification"), None])
     monkeypatch.setattr(mqtt, "ingest_message", ingest)

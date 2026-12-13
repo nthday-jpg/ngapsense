@@ -83,7 +83,7 @@ def test_every_business_route_requires_a_token():
                 "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z",
             }}),
             ("GET", "/stations/esp32/water-alert", {}),
-            ("PUT", "/stations/esp32/water-alert", {"json": {"threshold_cm": 30}}),
+            ("PUT", "/stations/esp32/water-alert", {"json": {"watch_cm": 10, "warning_cm": 30, "danger_cm": 45}}),
             ("POST", "/stations/esp32/command", {"json": {"action": "led_on"}}),
         ):
             response = client.request(method, path, **kwargs)

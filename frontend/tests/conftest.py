@@ -109,7 +109,9 @@ def dashboard_session(api, monkeypatch):
             for station in state["stations"]:
                 device_id = station["device_id"]
                 reading = state["latest_by_device"].get(device_id, state["latest"])
-                body.append(station | {"reading": reading | {"device_id": device_id} if reading is not None else None})
+                body.append({"current_level": 0} | station | {
+                    "reading": reading | {"device_id": device_id} if reading is not None else None,
+                })
         elif url.path == "/alerts":
             body = state["alerts"]
         elif url.path == "/chat":
@@ -121,8 +123,9 @@ def dashboard_session(api, monkeypatch):
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":
                 if request.get_method() == "PUT":
-                    state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
-                body = {"threshold_cm": state["water_alerts"].get(device)}
+                    state["water_alerts"][device] = json.loads(request.data)
+                defaults = {"watch_cm": 10, "warning_cm": 30, "danger_cm": 45}
+                body = state["water_alerts"].get(device, defaults) | {"current_level": 0}
             elif endpoint == "command":
                 assert request.get_method() == "POST" and timeout > 3
                 assert request.get_header("Content-type") == "application/json"

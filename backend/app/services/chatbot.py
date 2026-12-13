@@ -22,11 +22,12 @@ Use only these tables and columns:
   rain_mm double precision, rain_rate double precision, rssi integer, uptime_ms bigint).
 - public.alerts(id integer primary key, device_id varchar, level varchar, water_level double precision,
   timestamp timestamptz).
-- public.water_alert_rules(device_id varchar primary key, threshold_cm double precision, above_threshold boolean).
+- public.water_alert_rules(device_id varchar primary key, watch_cm double precision, warning_cm double precision,
+  danger_cm double precision, current_level integer).
 Join other tables to stations on device_id.
 
 Business rules:
-- water_level and threshold_cm are in cm. rssi is in dBm and uptime_ms is milliseconds since boot.
+- water_level and the three water thresholds are in cm. rssi is in dBm and uptime_ms is milliseconds since boot.
 - rain_mm is cumulative mm since the ESP32 booted. Never use SUM(rain_mm). rain_rate is mm/h over 60 seconds.
   For an interval, use increments between consecutive same-device samples with counters present, at most
   15 seconds apart, without counter or uptime resets. Gaps and interval boundaries can leave rainfall
@@ -36,10 +37,13 @@ Business rules:
   Sensor measurements, RSSI, and uptime can be NULL. Keep missing data distinct from zero.
 - A station is online only when mqtt_online IS TRUE and last_heartbeat_at is non-null and strictly newer than
   now() - interval '{int(HEARTBEAT_TIMEOUT.total_seconds())} seconds'. All other stations are offline.
-- A water alert is stored on crossing strictly above the configured threshold. Repeated readings above it do
-  not create more alerts. Alert level can be watch, warning, or danger. New water alerts have level 'warning'.
-  A missing rule means no threshold is configured.
-  above_threshold is the current rule's recorded threshold state, not an alert count or historical threshold.
+- Each station has three thresholds. A missing rule uses watch_cm=10, warning_cm=30 and danger_cm=45,
+  with current_level=0. Use a LEFT JOIN and COALESCE to include stations without a rule.
+- current_level records the last evaluated water level category: 0 normal (below watch_cm), 1 watch
+  (watch_cm to below warning_cm), 2 warning (warning_cm to below danger_cm), 3 danger (at or above danger_cm).
+  A null water reading leaves the category unchanged.
+- A water alert event is stored only when the category increases. A jump stores only the destination level
+  (watch, warning, or danger). Repeated readings in the same category and decreases create no events.
 - Timestamps are stored in UTC. Use Asia/Ho_Chi_Minh (UTC+7) for calendar dates such as today and yesterday.
 - Device IDs beginning with {DEMO_PREFIX} identify stations with simulated data.
 

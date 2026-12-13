@@ -2,6 +2,7 @@
 #define SERVO_CONTROL_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <ESP32Servo.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -9,6 +10,11 @@
 #include "config.h"
 
 static Servo localServo;
+static std::atomic<bool> servoOpenRequested{false};
+
+inline void requestServoOpen() {
+  servoOpenRequested.store(true);
+}
 
 static void runServoControl(void *) {
   // Require a release before accepting a press if the button is held at boot.
@@ -19,6 +25,11 @@ static void runServoControl(void *) {
   const TickType_t pollTicks = pdMS_TO_TICKS(5);
 
   for (;;) {
+    // The servo task owns the position used by both MQTT and the button.
+    if (servoOpenRequested.exchange(false) && !open) {
+      open = true;
+      localServo.write(SERVO_OPEN_ANGLE);
+    }
     bool pressed = digitalRead(SERVO_BUTTON_PIN) == LOW;
     unsigned long now = millis();
     if (pressed != lastPressed) {

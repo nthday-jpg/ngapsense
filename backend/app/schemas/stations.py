@@ -12,13 +12,26 @@ class StationData(BaseModel):
     online: bool
     last_heartbeat_at: datetime | None
     reading: TelemetryData | None
+    current_level: int
 
 
 class StatusPayload(BaseModel):
     online: StrictBool
 
 
-CommandAction = Literal["led_on", "led_off", "buzzer_beep"]
+class WaterThresholds(BaseModel):
+    watch_cm: float
+    warning_cm: float
+    danger_cm: float
+
+
+class WaterAlertSettings(WaterThresholds):
+    model_config = ConfigDict(from_attributes=True)
+
+    current_level: int = 0
+
+
+CommandAction = Literal["led_on", "led_off", "led_blink", "buzzer_beep", "buzzer_stop"]
 
 
 class CommandRequest(BaseModel):

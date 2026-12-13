@@ -1,12 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import and_, select, true
+from sqlalchemy import and_, func, select, true
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import DEMO_PREFIX
-from app.models.tables import Alert, Station, Telemetry
+from app.models.tables import Alert, Station, Telemetry, WaterAlertRule
 from app.schemas.stations import AlertEvent, StationData
 from app.schemas.telemetry import TelemetryData
 
@@ -39,13 +39,18 @@ def dashboard(db: Session) -> list[StationData]:
         .correlate(Station)
         .lateral()
     ))
-    query = select(Station, _online(), latest).outerjoin(latest, true()).order_by(Station.device_id)
+    query = (
+        select(Station, _online(), latest, func.coalesce(WaterAlertRule.current_level, 0))
+        .outerjoin_from(Station, latest, true())
+        .outerjoin_from(Station, WaterAlertRule, WaterAlertRule.device_id == Station.device_id)
+        .order_by(Station.device_id)
+    )
     return [
         StationData(
             device_id=station.device_id, online=is_online,
-            last_heartbeat_at=station.last_heartbeat_at, reading=reading,
+            last_heartbeat_at=station.last_heartbeat_at, reading=reading, current_level=current_level,
         )
-        for station, is_online, reading in db.execute(query)
+        for station, is_online, reading, current_level in db.execute(query)
     ]
 
 
