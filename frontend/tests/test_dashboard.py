@@ -47,6 +47,7 @@ def test_no_stations(dashboard):
     assert [url.path for url in requests] == ["/dashboard", "/alerts"]
     assert any("Chưa có trạm quan trắc" in notice.value for notice in app.info)
     assert overview(app, "strong") == ["—", "—", "0", "0 / 0", "0"]
+    assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "buzzer_beep"))
     assert not app.exception
 
 
@@ -173,16 +174,71 @@ def test_overview_filters_and_table_selection(dashboard):
     )
     app._run(widgets)
     assert app.selectbox(key="history_station").value == "station-2"
+    assert next(widget for widget in app.selectbox if widget.label == "Trạm điều khiển").value == "station-2"
+    assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "buzzer_beep"))
     assert app.expander[0].label == "Chi tiết trạm · station-2"
     assert overview(app, "strong")[:2] == ["—", f"{table['Mưa tích lũy (mm)']:.2f} mm"]
     assert [url.path for url in requests] == ["/stations/station-2/history"]
     assert not app.exception
 
 
+@pytest.mark.parametrize(("action", "result", "level", "message"), [
+    ("led_on", "success", "success", "ESP32 đã bật LED."),
+    ("led_off", "success", "success", "ESP32 đã tắt LED."),
+    ("buzzer_beep", "success", "success", "ESP32 đã phát âm báo."),
+    ("buzzer_beep", "error", "error", "Thiết bị không thể thực thi lệnh."),
+    ("led_on", "timeout", "warning", "Chưa nhận được xác nhận từ thiết bị."),
+    ("led_on", "unavailable", "error", "Không thể gửi lệnh hoặc xác minh kết quả."),
+])
+def test_command_button_reports_result_and_never_resends(dashboard, action, result, level, message):
+    app, state, requests = dashboard
+    command_path = "/stations/station-1/command"
+    if result == "unavailable":
+        state["http_errors"][command_path] = 503
+    else:
+        state["command_result"] = {"result": result}
+        if result == "error":
+            state["command_result"]["error"] = "buzzer_busy"
+
+    app.run()
+    assert not app.button(key=action).proto.disabled
+    app.button(key=action).click().run()
+    assert any(node.value == message for node in getattr(app, level))
+    if result != "unavailable":
+        assert state["commands"] == [("station-1", action)]
+
+    state["clock"] += 5
+    app.run().button(key="refresh_live").click().run()
+    assert [url.path for url in requests].count(command_path) == 1
+    assert not app.exception
+
+
+def test_control_disables_for_demo_and_rechecks_live_station_status(dashboard):
+    app, state, _ = dashboard
+    state["stations"] = [{"device_id": "demo-esp32-1", "online": True, "last_heartbeat_at": None}]
+    app.run()
+    assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "buzzer_beep"))
+    assert any("Trạm live demo không nhận lệnh" in caption.value for caption in app.caption)
+
+    state["stations"][0]["device_id"] = "station-1"
+    state["clock"] += 5
+    app.run()
+    assert not app.button(key="led_on").proto.disabled
+    state["stations"][0]["online"] = False
+    state["clock"] += 5
+    app.run()
+    assert app.button(key="led_on").proto.disabled
+    state["stations"][0]["online"] = True
+    state["clock"] += 5
+    app.run()
+    assert not app.button(key="led_on").proto.disabled
+    assert not app.exception
+
+
 def test_placeholders_do_not_offer_actions(dashboard):
     app, _, _ = dashboard
     app.run()
-    assert all(widget.proto.disabled for widget in app.toggle)
+    assert not app.toggle
     assert all(widget.proto.disabled for widget in app.selectbox if widget.label in (
         "Trạm dự báo", "Khoảng dự báo", "Trạm điều khiển",
     ))

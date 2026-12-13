@@ -85,6 +85,10 @@ def get_history(device_id: str, start: datetime, end: datetime) -> list[dict]:
     return get_json(f"{station_path(device_id, 'history')}?{query}", list)
 
 
+def send_command(device_id: str, action: str) -> dict:
+    return get_json(station_path(device_id, "command"), dict, method="POST", body={"action": action})
+
+
 def get_water_alert(device_id: str) -> dict:
     return get_json(station_path(device_id, "water-alert"), dict)
 

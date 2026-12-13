@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, StrictBool
 
@@ -15,6 +16,21 @@ class StationData(BaseModel):
 
 class StatusPayload(BaseModel):
     online: StrictBool
+
+
+CommandAction = Literal["led_on", "led_off", "buzzer_beep"]
+
+
+class CommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: CommandAction
+
+
+class CommandResult(TypedDict):
+    command_id: str
+    result: Literal["success", "error", "timeout"]
+    error: NotRequired[str]
 
 
 class AlertEvent(BaseModel):

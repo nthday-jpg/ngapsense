@@ -3,7 +3,9 @@ from datetime import UTC, datetime, timedelta
 from fastapi import HTTPException
 from sqlalchemy import and_, select, true
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.core.config import DEMO_PREFIX
 from app.models.tables import Alert, Station, Telemetry
 from app.schemas.stations import AlertEvent, StationData
 from app.schemas.telemetry import TelemetryData
@@ -12,9 +14,22 @@ HEARTBEAT_TIMEOUT = timedelta(seconds=90)
 RECENT_ALERT_LIMIT = 100
 
 
-def dashboard(db: Session) -> list[StationData]:
+def _online() -> ColumnElement[bool]:
     cutoff = datetime.now(UTC) - HEARTBEAT_TIMEOUT
-    online = and_(Station.mqtt_online, Station.last_heartbeat_at.is_not(None), Station.last_heartbeat_at > cutoff)
+    return and_(Station.mqtt_online, Station.last_heartbeat_at.is_not(None), Station.last_heartbeat_at > cutoff)
+
+
+def require_commandable_station(db: Session, device_id: str) -> None:
+    online: bool | None = db.scalar(select(_online()).where(Station.device_id == device_id))
+    if online is None:
+        raise HTTPException(404, "Station not found")
+    if device_id.startswith(DEMO_PREFIX):
+        raise HTTPException(409, "Live demo stations do not accept commands")
+    if not online:
+        raise HTTPException(409, "Station is offline")
+
+
+def dashboard(db: Session) -> list[StationData]:
     # LATERAL keeps the indexed top-one lookup inside the join, including stations without readings.
     latest = aliased(Telemetry, (
         select(Telemetry)
@@ -24,7 +39,7 @@ def dashboard(db: Session) -> list[StationData]:
         .correlate(Station)
         .lateral()
     ))
-    query = select(Station, online, latest).outerjoin(latest, true()).order_by(Station.device_id)
+    query = select(Station, _online(), latest).outerjoin(latest, true()).order_by(Station.device_id)
     return [
         StationData(
             device_id=station.device_id, online=is_online,

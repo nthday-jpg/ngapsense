@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
     config = get_mqtt_config()
     smtp_config = get_smtp_config()
     # Construct clients at startup without waiting for PostgreSQL or the MQTT broker.
@@ -35,6 +35,7 @@ async def lifespan(_app: FastAPI):
         ingestion = MqttIngestion(config, engine, on_water_alert=on_water_alert)
         cleanup.callback(ingestion.stop)
         ingestion.start()
+        app.state.mqtt_ingestion = ingestion
         yield
 
 

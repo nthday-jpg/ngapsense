@@ -1,6 +1,9 @@
+import json
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import Event, Lock
 from uuid import uuid4
 
 import paho.mqtt.client as mqtt
@@ -9,14 +12,22 @@ from paho.mqtt.reasoncodes import ReasonCode
 from sqlalchemy import Engine
 
 from app.core.config import MqttConfig
+from app.schemas.stations import CommandAction, CommandResult
 from app.services.ingestion import ingest_message
 from app.services.water_alerts import WaterThresholdCrossing
 
 logger = logging.getLogger(__name__)
+COMMAND_TIMEOUT_SECONDS = 3
+
+
+@dataclass
+class PendingCommand:
+    ready: Event
+    result: CommandResult | None = None
 
 
 class MqttIngestion:
-    """Subscribe and forward incoming messages to the ingestion service."""
+    """Ingest sensor messages and exchange commands on the same MQTT connection."""
 
     def __init__(
         self, config: MqttConfig, engine: Engine,
@@ -28,7 +39,10 @@ class MqttIngestion:
         self._subscriptions: list[tuple[str, int]] = [
             (f"{config.topic_root}/+/telemetry", 0),
             (f"{config.topic_root}/+/status", 1),
+            (f"{config.topic_root}/+/cmd/ack", 0),
         ]
+        self._pending: dict[tuple[str, str], PendingCommand] = {}
+        self._pending_lock = Lock()
 
         self.client: mqtt.Client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
@@ -53,6 +67,56 @@ class MqttIngestion:
             # The first disconnect may race an in-progress asynchronous socket connect.
             if self.client.socket() is not None:
                 self.client.disconnect()
+
+    def send_command(self, device_id: str, action: CommandAction) -> CommandResult | None:
+        """Return None when the MQTT client cannot publish the command."""
+        if not self.client.is_connected():
+            return None
+
+        command_id: str = str(uuid4())
+        key: tuple[str, str] = (device_id, command_id)
+        pending = PendingCommand(Event())
+        with self._pending_lock:
+            self._pending[key] = pending
+        try:
+            published = self.client.publish(
+                f"{self.config.topic_root}/{device_id}/cmd",
+                json.dumps({"command_id": command_id, "action": action}),
+                qos=0,
+                retain=False,
+            )
+            if published.rc != mqtt.MQTT_ERR_SUCCESS:
+                return None
+            if pending.ready.wait(COMMAND_TIMEOUT_SECONDS) and pending.result is not None:
+                return pending.result
+            return {"command_id": command_id, "result": "timeout"}
+        finally:
+            with self._pending_lock:
+                self._pending.pop(key)
+
+    def _receive_ack(self, device_id: str, payload: bytes) -> None:
+        try:
+            data = json.loads(payload)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(data, dict):
+            return
+        command_id = data.get("command_id")
+        if not isinstance(command_id, str):
+            return
+        result = data.get("result")
+        ack: CommandResult
+        if result == "success":
+            ack = {"command_id": command_id, "result": "success"}
+        elif result == "error" and isinstance(error := data.get("error"), str):
+            ack = {"command_id": command_id, "result": "error", "error": error}
+        else:
+            return
+        with self._pending_lock:
+            pending = self._pending.get((device_id, command_id))
+            if pending is not None:
+                pending.result = ack
+                pending.ready.set()
 
     def _on_connect(
         self,
@@ -84,6 +148,13 @@ class MqttIngestion:
         logger.warning("Could not reach MQTT broker; reconnect will be attempted")
 
     def _on_message(self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
+        prefix: str = f"{self.config.topic_root}/"
+        device_id, _, kind = message.topic.removeprefix(prefix).partition("/")
+        if message.topic.startswith(prefix) and kind == "cmd/ack":
+            if not message.retain:
+                self._receive_ack(device_id, message.payload)
+            return
+
         received_at: datetime = datetime.now(UTC)
         try:
             alert: WaterThresholdCrossing | None = ingest_message(
