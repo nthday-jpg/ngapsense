@@ -15,6 +15,8 @@ Các biến môi trường tiến trình được ưu tiên.
 | `DATABASE_URL` | `postgresql+psycopg://user:password@host:5432/dbname`. Mã hóa ký tự đặc biệt trong mật khẩu theo URL. |
 | `REGISTRATION_KEY` | Bắt buộc cho xác thực. Mã bí mật cấp cho người được phép đăng ký tài khoản quản trị. |
 | `JWT_SECRET` | Bắt buộc cho xác thực. Khóa riêng của FastAPI để ký và xác minh JWT. |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | Cấu hình inference API tương thích OpenAI Chat Completions để bật chatbot. |
+| `CHATBOT_DATABASE_URL` | URL PostgreSQL riêng của role `ngapsense_chatbot`, dùng driver `postgresql+psycopg`. |
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
 | `MQTT_DEVICE_ID` | Bộ lọc của debug listener, mặc định `esp32-01-7f3a9c`. |
@@ -64,6 +66,55 @@ giao diện báo lỗi và giữ snapshot thành công gần nhất nếu có.
 JWT được ký bằng HS256, có hiệu lực 60 phút và được xác minh theo cơ chế stateless.
 JWT đã cấp vẫn có thể dùng trực tiếp tới khi hết hạn, kể cả sau khi đăng xuất hoặc xóa
 tài khoản. MVP không có thu hồi token trước hạn, refresh token hay phân quyền theo vai trò.
+
+## Chatbot truy vấn thông tin
+
+Streamlit gửi câu hỏi và mã trạm đang chọn tới `POST /chat` cùng Bearer JWT. FastAPI gọi
+model để tạo SQL, chạy một truy vấn đọc trên PostgreSQL, đóng kết nối rồi gọi model
+diễn giải kết quả. Chatbot đọc trạng thái trạm, telemetry mực nước và mưa, sự kiện
+cảnh báo và ngưỡng cảnh báo. Các câu hỏi có thể lọc, thống kê hoặc so sánh theo trạm
+và thời gian.
+
+### Thiết lập trên Supabase
+
+1. Sau khi chạy `init_db`, chạy [chatbot_role.sql](backend/app/db/chatbot_role.sql) bằng tài khoản
+   quản trị trong Supabase SQL Editor. Script cấp `SELECT` trên `stations`, `telemetry`, `alerts`,
+   `water_alert_rules` và thêm policy đọc cho role đó ở các bảng đã bật RLS.
+2. Nếu script báo quyền dư, rà soát quyền hiện hành trước khi cấp mật khẩu. Kiểm tra quyền
+   trực tiếp, membership của role và các grant cho `PUBLIC`. Với bảng hoặc hàm do dự án quản lý,
+   cấp quyền cần giữ cho đúng role đang sử dụng trước khi thu hồi grant rộng từ `PUBLIC`.
+   Nếu schema do Supabase quản lý vẫn mở quyền cho `PUBLIC` (ví dụ `net` khi bật `pg_net`),
+   chỉ bật chatbot trên cấu hình vượt qua kiểm tra. Chạy lại script sau khi thay đổi ACL,
+   extension hoặc RLS. [Quyền mặc định của custom role trên Supabase](https://supabase.com/kb/troubleshooting/custom-role-inherits-privileges-that-were-not-explicitly-granted-ddaa1c)
+3. Đặt mật khẩu riêng cho role qua kết nối quản trị, ví dụ dùng `\password ngapsense_chatbot`
+   trong `psql`. Sao chép URL từ **Connect**, dùng `ngapsense_chatbot` cho kết nối trực tiếp
+   hoặc `ngapsense_chatbot.<project-ref>` cho session pooler cổng `5432`. Thay scheme bằng
+   `postgresql+psycopg`, dùng mật khẩu mới đã mã hóa URL và giữ cấu hình xác minh TLS.
+   Điền URL vào `CHATBOT_DATABASE_URL`. [Kết nối PostgreSQL trên Supabase](https://supabase.com/docs/guides/database/connecting-to-postgres)
+4. Điền base URL của provider (thường kết thúc bằng `/v1`), API key và model vào `LLM_BASE_URL`,
+   `LLM_API_KEY` và `LLM_MODEL`. Chọn model Chat Completions hỗ trợ `max_completion_tokens`.
+   Nếu model không nhận tham số `temperature`, đặt `LLM_TEMPERATURE_ZERO=false` để bỏ tham số đó.
+   Model sinh JSON theo prompt và FastAPI kiểm tra bằng Pydantic. Khi thiếu cấu hình, riêng
+   chatbot trả `503`.
+
+FastAPI kiểm tra tên role thực tế rồi chỉ chạy SQL sinh ra trong transaction `READ ONLY`.
+Cursor phía PostgreSQL nhận một câu truy vấn, với `statement_timeout` 3 giây. Tối đa 50 dòng
+được gửi tới model. Các mặc định Supabase dành cho `PUBLIC` vẫn áp dụng khi đăng nhập
+trực tiếp, gồm quyền xem catalog và tạo bảng tạm. Luồng chatbot chỉ dùng cursor đọc trong
+transaction `READ ONLY`, rồi rollback và đóng kết nối.
+
+### Sử dụng và giới hạn
+
+Đăng nhập Streamlit, mở **Truy vấn thông tin** và nhập câu hỏi. Mở **SQL đã thực thi** để
+kiểm tra câu SQL và đối chiếu câu trả lời với dashboard. Model có thể chọn sai bộ lọc hoặc
+phép tính. Lượng mưa trong khoảng thời gian chỉ được suy ra khi có đủ dữ liệu counter liên
+tục. Các khoảng mất mẫu và lần khởi động lại có thể khiến kết quả thiếu.
+
+Mỗi lượt gửi câu hỏi và mã trạm tới inference provider bên ngoài. Sau khi SQL chạy thành công,
+backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải. Mỗi lượt có tối đa hai lần gọi,
+với timeout 10 giây mỗi lần và không tự thử lại.
+Lịch sử chỉ phục vụ hiển thị trong phiên Streamlit và được xóa khi đăng xuất. Câu hỏi sau được
+xử lý độc lập.
 
 ## MQTT
 
@@ -213,6 +264,7 @@ API nghiệp vụ trả `401` nếu thiếu token, token không hợp lệ hoặ
 | `GET /stations/{device_id}/water-alert` | `{"threshold_cm":30}` hoặc `{"threshold_cm":null}`. |
 | `PUT /stations/{device_id}/water-alert` | Nhận và trả `{"threshold_cm":30}`. Gửi `null` để tắt ngưỡng. |
 | `POST /stations/{device_id}/command` | Nhận `{"action":"led_on"}`, `{"action":"led_off"}` hoặc `{"action":"buzzer_beep"}`. Trả kết quả được mô tả bên dưới. |
+| `POST /chat` | Nhận `{"message":"Hôm nay có bao nhiêu cảnh báo?","device_id":null}`. Trả `answer` và `sql` (`null` nếu chưa chạy truy vấn thành công). |
 
 ### Điều khiển từ Streamlit
 

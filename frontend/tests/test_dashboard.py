@@ -235,12 +235,9 @@ def test_control_disables_for_demo_and_rechecks_live_station_status(dashboard):
     assert not app.exception
 
 
-def test_placeholders_do_not_offer_actions(dashboard):
+def test_forecast_and_control_selectors_are_disabled(dashboard):
     app, _, _ = dashboard
     app.run()
     assert not app.toggle
-    assert all(widget.proto.disabled for widget in app.selectbox if widget.label in (
-        "Trạm dự báo", "Khoảng dự báo", "Trạm điều khiển",
-    ))
-    assert next(widget for widget in app.text_input if widget.label.startswith("Câu hỏi")).proto.disabled
-    assert next(button for button in app.button if button.label == "Truy vấn").proto.disabled
+    disabled = {widget.label for widget in app.selectbox if widget.proto.disabled}
+    assert {"Trạm dự báo", "Khoảng dự báo", "Trạm điều khiển"} <= disabled

@@ -2,6 +2,7 @@ from html import escape
 
 import streamlit as st
 
+from components.chatbot import render_chatbot
 from services import api
 
 SECTIONS = {
@@ -96,9 +97,4 @@ def render_extensions(stations: dict, selected: str | None, *, stale: bool) -> N
             st.subheader("Tài khoản", anchor="accounts")
             st.button("Đăng xuất", key="logout", on_click=api.clear_session)
 
-    with st.container(border=True, key="query_panel"):
-        st.subheader("Truy vấn thông tin", anchor="query")
-        prompt, action = st.columns([4, 1], vertical_alignment="bottom")
-        prompt.text_input("Câu hỏi hoặc yêu cầu tra cứu", disabled=True)
-        action.button("Truy vấn", disabled=True, width="stretch")
-        st.caption("Chưa tích hợp dịch vụ truy vấn.")
+    render_chatbot(selected)

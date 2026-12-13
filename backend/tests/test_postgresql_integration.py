@@ -1,5 +1,6 @@
 """Opt-in checks with a fresh PostgreSQL cluster bound to loopback."""
 
+import json
 import os
 import socket
 import subprocess
@@ -27,7 +28,10 @@ from app.db.live_demo import DEMO_LOCK, load_demo_stations, write_samples
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
+from app.services import chatbot
 from app.services.ingestion import ingest_message
+
+CHATBOT_ROLE_SQL = Path(chatbot.__file__).resolve().parents[1] / "db" / "chatbot_role.sql"
 
 
 @pytest.fixture(scope="module")
@@ -99,6 +103,129 @@ def postgres_engine(empty_postgres_engine):
     engine = empty_postgres_engine
     Base.metadata.create_all(engine)
     return engine
+
+
+def install_chatbot_role(engine):
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.exec_driver_sql(CHATBOT_ROLE_SQL.read_text(encoding="utf-8"), execution_options={"no_parameters": True})
+
+
+@pytest.fixture
+def chatbot_database(postgres_engine, chatbot_inference, monkeypatch):
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE public.stations ENABLE ROW LEVEL SECURITY")
+        connection.exec_driver_sql("INSERT INTO public.stations (device_id) VALUES ('station-a')")
+        connection.exec_driver_sql("INSERT INTO public.users (username, password_hash) VALUES ('test-user', 'test-hash')")
+        connection.exec_driver_sql("""
+            INSERT INTO public.telemetry (device_id, timestamp, water_level, rain_mm, rain_rate)
+            SELECT 'station-a', TIMESTAMPTZ '2026-12-07 00:00:00+00' + i * INTERVAL '1 second',
+                   CASE WHEN i = 1 THEN NULL ELSE i - 2 END, 0, 0
+            FROM generate_series(1, 53) AS i
+        """)
+    install_chatbot_role(postgres_engine)
+    role_url = postgres_engine.url.set(username="ngapsense_chatbot")
+    monkeypatch.setenv("CHATBOT_DATABASE_URL", role_url.render_as_string(hide_password=False))
+    return role_url
+
+
+def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
+    chatbot_database, chatbot_inference, admin_headers,
+):
+    sql = """
+        WITH readings AS (
+            SELECT t.device_id, t.water_level::numeric AS cm, t.timestamp,
+                   ROW_NUMBER() OVER (ORDER BY t.timestamp, t.id) AS position
+            FROM public.telemetry t JOIN public.stations s USING (device_id)
+            WHERE s.device_id = 'station-a'
+        )
+        SELECT device_id, cm, timestamp FROM readings ORDER BY position;
+    """.strip()
+    engine = chatbot._chatbot_engine(chatbot_database)
+    closed = []
+    event.listen(engine, "close", lambda *_: closed.append(True))
+    question = "Liệt kê số đo tại trạm này."
+
+    def respond(**request):
+        data = json.loads(request["messages"][-1]["content"])
+        if "sql" not in data:
+            assert data == {"question": question, "device_id": "station-a"}
+            assert "public.telemetry" in request["messages"][0]["content"]
+            return json.dumps({"sql": sql, "message": None})
+        assert closed == [True]
+        assert data["question"] == question and data["sql"] == sql and data["truncated"] is True
+        assert data["columns"] == ["device_id", "cm", "timestamp"]
+        assert len(data["rows"]) == 50
+        assert data["rows"][0] == ["station-a", None, "2026-12-07 00:00:01+00:00"]
+        assert data["rows"][1] == ["station-a", "0", "2026-12-07 00:00:02+00:00"]
+        return "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước."
+
+    chatbot_inference.side_effect = respond
+    with TestClient(app, headers=admin_headers) as client:
+        response = client.post("/chat", json={"message": question, "device_id": "station-a"})
+    assert response.status_code == 200
+    assert response.json() == {"answer": "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước.", "sql": sql}
+    assert chatbot_inference.call_count == 2
+
+
+def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
+    engine = chatbot._chatbot_engine(chatbot_database)
+    operations = {
+        "UPDATE public.stations SET mqtt_online = true": psycopg.errors.InsufficientPrivilege,
+        "SELECT password_hash FROM public.users": psycopg.errors.InsufficientPrivilege,
+        "CREATE TABLE public.denied (id integer)": psycopg.errors.InsufficientPrivilege,
+        "CREATE ROLE denied": psycopg.errors.InsufficientPrivilege,
+    }
+    for sql, error in operations.items():
+        with pytest.raises(DBAPIError) as denied, engine.connect() as connection:
+            connection.exec_driver_sql(sql)
+        assert isinstance(denied.value.orig, error)
+
+    with pytest.raises(DBAPIError) as denied, engine.begin() as connection:
+        connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+        connection.exec_driver_sql("CREATE TEMP TABLE denied (id integer)")
+    assert isinstance(denied.value.orig, psycopg.errors.ReadOnlySqlTransaction)
+
+    assert chatbot._read_query(chatbot_database, "SELECT current_setting('transaction_read_only') AS mode") == (
+        ["mode"], [("on",)], False,
+    )
+
+
+def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_database, chatbot_inference, admin_headers):
+    with TestClient(app, headers=admin_headers) as client:
+        for sql in (
+            "SELECT missing_column FROM public.telemetry",
+            "SELECT 1; SELECT 2",
+            "WITH changed AS (UPDATE public.stations SET mqtt_online = true RETURNING *) SELECT * FROM changed",
+            "SELECT pg_sleep(4)",
+        ):
+            chatbot_inference.reset_mock()
+            chatbot_inference.return_value = json.dumps({"sql": sql, "message": None})
+            response = client.post("/chat", json={"message": "Mực nước?"})
+            assert response.status_code == 200 and response.json()["sql"] is None
+            assert response.json()["answer"].startswith("Truy vấn vượt quá" if "pg_sleep" in sql else "Không thực hiện")
+            assert sql not in response.text
+            assert chatbot_inference.call_count == 1
+        dashboard_response = client.get("/dashboard")
+        assert dashboard_response.status_code == 200
+        assert dashboard_response.json()[0]["device_id"] == "station-a"
+
+
+def test_chat_role_setup_rejects_public_grants_and_membership(postgres_engine):
+    install_chatbot_role(postgres_engine)
+    for grant, revoke, expected in (
+        ("GRANT SELECT (username) ON public.users TO PUBLIC",
+         "REVOKE SELECT (username) ON public.users FROM PUBLIC", "unexpected privileges on users"),
+        ("CREATE FUNCTION public.private_value() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+         "DROP FUNCTION public.private_value()", "can execute private_value"),
+        ("GRANT pg_read_all_data TO ngapsense_chatbot", "REVOKE pg_read_all_data FROM ngapsense_chatbot", "memberships"),
+    ):
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(grant)
+        with pytest.raises(DBAPIError, match=expected):
+            install_chatbot_role(postgres_engine)
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(revoke)
+    install_chatbot_role(postgres_engine)
 
 
 def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):

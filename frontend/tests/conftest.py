@@ -65,6 +65,7 @@ def dashboard_session(api, monkeypatch):
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
         "commands": [], "command_result": {"result": "success"},
+        "chat_requests": [],
     }
     requests = []
 
@@ -110,6 +111,11 @@ def dashboard_session(api, monkeypatch):
                 body.append(station | {"reading": reading | {"device_id": device_id} if reading is not None else None})
         elif url.path == "/alerts":
             body = state["alerts"]
+        elif url.path == "/chat":
+            assert request.get_method() == "POST" and 25 < timeout <= 30
+            assert request.get_header("Content-type") == "application/json"
+            state["chat_requests"].append(json.loads(request.data))
+            body = {"answer": "Mực nước gần nhất là 12 cm.", "sql": "SELECT water_level FROM public.telemetry LIMIT 1"}
         else:
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":

@@ -38,13 +38,13 @@ class ApiError(Exception):
 
 
 def clear_session() -> None:
-    # The current session owns both the credentials and all monitoring snapshots.
+    # The current session owns the credentials, monitoring snapshots and chat history.
     st.session_state.clear()
 
 
 def get_json[Response: (dict, list)](
     path: str, response_type: type[Response], *, method: str = "GET", body: dict | None = None,
-    authenticated: bool = True,
+    authenticated: bool = True, timeout: float = TIMEOUT_SECONDS,
 ) -> Response:
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -61,7 +61,7 @@ def get_json[Response: (dict, list)](
             raise ApiError("url")
         if token:
             request.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urlopen(request, timeout=timeout) as response:
             try:
                 result = json.load(response)
             except (json.JSONDecodeError, UnicodeError, RecursionError):
@@ -122,6 +122,14 @@ def get_history(device_id: str, start: datetime, end: datetime) -> list[dict]:
 
 def send_command(device_id: str, action: str) -> dict:
     return get_json(station_path(device_id, "command"), dict, method="POST", body={"action": action})
+
+
+def send_chat(message: str, device_id: str | None) -> dict:
+    response = get_json("/chat", dict, method="POST", body={"message": message, "device_id": device_id}, timeout=30)
+    sql = response.get("sql")
+    if not isinstance(response.get("answer"), str) or (sql is not None and not isinstance(sql, str)):
+        raise ApiError("response")
+    return response
 
 
 def get_water_alert(device_id: str) -> dict:

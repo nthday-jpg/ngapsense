@@ -10,6 +10,7 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError, SQL
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.auth import router as auth_router
+from app.api.chatbot import router as chatbot_router
 from app.api.stations import router as stations_router
 from app.core.config import get_mqtt_config, get_smtp_config
 from app.db.session import get_engine
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="NgậpSense", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(stations_router)
+app.include_router(chatbot_router)
 
 
 @app.exception_handler(RequestValidationError)

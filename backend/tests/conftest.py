@@ -1,13 +1,16 @@
 import smtplib
 import socket
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from openai import omit
 
 from app import mqtt
 from app.core import config
 from app.core.auth import create_access_token
 from app.db import session
+from app.services import chatbot
 
 JWT_SECRET = "test-jwt-secret-for-ngapsense-automated-local-tests-and-fixtures-only"
 REGISTRATION_KEY = "test-registration-key-for-ngapsense"
@@ -21,7 +24,7 @@ def isolated_database_config(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     monkeypatch.setenv("REGISTRATION_KEY", REGISTRATION_KEY)
     for name in tuple(config.os.environ):
-        if name.startswith(("MQTT_", "SMTP_")):
+        if name.startswith(("MQTT_", "SMTP_", "LLM_", "CHATBOT_")):
             monkeypatch.delenv(name)
     client = Mock()
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
@@ -48,3 +51,33 @@ def admin_headers():
 @pytest.fixture
 def registration_key():
     return REGISTRATION_KEY
+
+
+@pytest.fixture
+def chatbot_inference(monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://inference.example.invalid/v1")
+    monkeypatch.setenv("LLM_API_KEY", "fixture-llm-key")
+    monkeypatch.setenv("LLM_MODEL", "fixture-model")
+    monkeypatch.setenv("CHATBOT_DATABASE_URL", "postgresql+psycopg://ngapsense_chatbot@127.0.0.1/test")
+    infer = Mock()
+    original_client = chatbot.OpenAI
+
+    def mock_client(**options):
+        assert options["timeout"] == 10 and options["max_retries"] == 0
+        assert options["http_client"].follow_redirects is False
+        client = original_client(**options)
+
+        def complete(**request):
+            expected_temperature = omit if config.os.environ.get("LLM_TEMPERATURE_ZERO") == "false" else 0
+            assert request["temperature"] == expected_temperature and request["stream"] is False
+            assert request["model"] == "fixture-model" and request["max_completion_tokens"] > 0
+            content = infer(**request)
+            return SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop", message=SimpleNamespace(content=content),
+            )])
+
+        client.chat.completions.create = complete
+        return client
+
+    monkeypatch.setattr(chatbot, "OpenAI", mock_client)
+    return infer
