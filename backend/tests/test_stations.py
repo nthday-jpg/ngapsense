@@ -82,13 +82,13 @@ def station_db():
 
 
 @pytest.fixture
-def client(monkeypatch, station_db):
+def client(monkeypatch, station_db, admin_headers):
     def override_db():
         with station_db() as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
-    with TestClient(app) as http:
+    with TestClient(app, headers=admin_headers) as http:
         yield http
 
 
@@ -279,7 +279,7 @@ def test_invalid_history_range_returns_validation_details(client, params):
     (ProgrammingError, psycopg.errors.UndefinedTable, 500, "Internal server error"),
 ])
 def test_station_database_errors_have_safe_responses_and_logs(
-    monkeypatch, caplog, error_type, driver_error, expected, detail,
+    monkeypatch, caplog, error_type, driver_error, expected, detail, admin_headers,
 ):
     db = Mock(spec=Session)
     secret = "postgresql://test:unit-test-secret@localhost/test"
@@ -287,7 +287,7 @@ def test_station_database_errors_have_safe_responses_and_logs(
     db.execute.side_effect = db.scalar.side_effect = db.get.side_effect = error
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=admin_headers) as client:
         for path in ("/dashboard", "/stations/demo/history"):
             response = client.get(path, params=BOUNDS if path.endswith("/history") else None)
             assert response.status_code == expected

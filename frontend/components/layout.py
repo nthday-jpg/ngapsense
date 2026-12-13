@@ -23,7 +23,7 @@ def render_header():
         title.subheader("NGAP Sense", anchor=False)
         refresh_now = refresh.button("Làm mới dữ liệu", key="refresh_live", width="stretch")
         account.markdown("**Quản trị viên**")
-        account.caption("Chưa tích hợp đăng nhập")
+        account.text(st.session_state.username)
     return refresh_now, connection
 
 
@@ -94,8 +94,7 @@ def render_extensions(stations: dict, selected: str | None, *, stale: bool) -> N
             render_device_control(station_ids, index, control_unavailable_reason(stations.get(selected), stale))
         with account.container(border=True, key="account_panel"):
             st.subheader("Tài khoản", anchor="accounts")
-            st.write("Khu vực dành cho quản trị viên.")
-            st.caption("Chưa triển khai đăng nhập và đăng xuất.")
+            st.button("Đăng xuất", key="logout", on_click=api.clear_session)
 
     with st.container(border=True, key="query_panel"):
         st.subheader("Truy vấn thông tin", anchor="query")

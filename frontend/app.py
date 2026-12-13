@@ -2,6 +2,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from components.auth import render_auth
 from components.dashboard import dashboard
 from components.history import render_history
 from components.layout import render_extensions, render_sidebar
@@ -12,6 +13,10 @@ from constants import LOCAL_TIME
 if __name__ == "__main__":
     st.set_page_config(page_title="NGAP Sense", layout="wide")
     st.html(Path(__file__).with_name("styles.css"))
+    if not st.session_state.get("access_token"):
+        render_auth()
+        st.stop()
+
     render_sidebar()
 
     live_panel = st.container()

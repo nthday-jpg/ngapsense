@@ -55,7 +55,7 @@ def live_api(monkeypatch):
     return engine, publish
 
 
-def test_email_delivery_follows_committed_crossings(live_api, monkeypatch):
+def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin_headers):
     engine, publish = live_api
     mailer = MagicMock()
     smtp = mailer.return_value.__enter__.return_value
@@ -70,7 +70,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch):
     smtp.send_message.side_effect = observe_committed
     monkeypatch.setattr(email_alerts.smtplib, "SMTP", mailer)
 
-    with TestClient(main.app) as api:
+    with TestClient(main.app, headers=admin_headers) as api:
         assert api.get(PATH).status_code == 404
         publish(10)
         assert api.get(PATH).json() == {"threshold_cm": None}
@@ -109,13 +109,13 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch):
     assert mailer.return_value.__exit__.call_count == 2
 
 
-def test_bad_settings_and_rollback_do_not_send_mail(live_api, monkeypatch):
+def test_bad_settings_and_rollback_do_not_send_mail(live_api, monkeypatch, admin_headers):
     engine, publish = live_api
     now = datetime.now(UTC)
     bounds = {"start": now - timedelta(minutes=1), "end": now + timedelta(minutes=1)}
     enqueue = Mock()
     monkeypatch.setattr(email_alerts.EmailAlerts, "enqueue", enqueue)
-    with TestClient(main.app) as api:
+    with TestClient(main.app, headers=admin_headers) as api:
         publish(10)
         for body in ('{}', '{"threshold_cm": -1}', '{"threshold_cm": true}', '{"threshold_cm": 1e309}'):
             response = api.put(PATH, content=body, headers={"Content-Type": "application/json"})
@@ -137,13 +137,13 @@ def test_bad_settings_and_rollback_do_not_send_mail(live_api, monkeypatch):
         enqueue.assert_called_once()
 
 
-def test_crossings_are_stored_without_smtp_and_threshold_changes_reset_latch(live_api, monkeypatch):
+def test_crossings_are_stored_without_smtp_and_threshold_changes_reset_latch(live_api, monkeypatch, admin_headers):
     _, publish = live_api
     for key in ("SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_TO"):
         monkeypatch.delenv(key)
     worker = Mock()
     monkeypatch.setattr(main, "EmailAlerts", worker)
-    with TestClient(main.app) as api:
+    with TestClient(main.app, headers=admin_headers) as api:
         publish(10)
         assert api.put(PATH, json={"threshold_cm": 30}).json() == {"threshold_cm": 30}
         publish(40)
@@ -154,9 +154,9 @@ def test_crossings_are_stored_without_smtp_and_threshold_changes_reset_latch(liv
     worker.assert_not_called()
 
 
-def test_water_oscillating_around_threshold_creates_one_event_per_crossing(live_api):
+def test_water_oscillating_around_threshold_creates_one_event_per_crossing(live_api, admin_headers):
     _, publish = live_api
-    with TestClient(main.app) as api:
+    with TestClient(main.app, headers=admin_headers) as api:
         publish(29.99)
         api.put(PATH, json={"threshold_cm": 30})
         for level in (30.01, 30.02, 30.0, 30.01, 29.99, 30.02, 30.03):
@@ -165,7 +165,7 @@ def test_water_oscillating_around_threshold_creates_one_event_per_crossing(live_
         assert [item["water_level"] for item in alerts] == [30.02, 30.01, 30.01]
 
 
-def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog):
+def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog, admin_headers):
     _, publish = live_api
     sent = Event()
     delivery = Mock(side_effect=[OSError("private SMTP reply"), None])
@@ -175,7 +175,7 @@ def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monk
         sent.set()
 
     monkeypatch.setattr(email_alerts, "send_alert", deliver)
-    with TestClient(main.app) as api:
+    with TestClient(main.app, headers=admin_headers) as api:
         publish(10)
         assert api.put(PATH, json={"threshold_cm": 30}).status_code == 200
         publish(35)

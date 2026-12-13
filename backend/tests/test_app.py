@@ -29,7 +29,7 @@ def test_missing_config_fails_startup_clearly(monkeypatch):
             pass
 
 
-def test_pool_timeout_returns_503():
+def test_pool_timeout_returns_503(admin_headers):
     db = Mock(spec=Session)
     db.execute.side_effect = PoolTimeoutError("pool timeout")
 
@@ -38,7 +38,7 @@ def test_pool_timeout_returns_503():
 
     app.dependency_overrides[get_db] = override_db
     try:
-        with TestClient(app) as client:
+        with TestClient(app, headers=admin_headers) as client:
             response = client.get("/dashboard")
             assert response.status_code == 503
             assert response.json() == {"detail": "Database unavailable"}
@@ -46,7 +46,7 @@ def test_pool_timeout_returns_503():
         app.dependency_overrides.clear()
 
 
-def test_real_driver_connection_refused_keeps_api_alive(monkeypatch, caplog):
+def test_real_driver_connection_refused_keeps_api_alive(monkeypatch, caplog, admin_headers):
     # Reserve a local port without listening so no running database can be contacted.
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
@@ -55,7 +55,7 @@ def test_real_driver_connection_refused_keeps_api_alive(monkeypatch, caplog):
             "DATABASE_URL",
             f"postgresql+psycopg://test:unit-test-secret@127.0.0.1:{port}/test",
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers=admin_headers) as client:
             for _ in range(2):
                 response = client.get("/dashboard")
                 assert response.status_code == 503
