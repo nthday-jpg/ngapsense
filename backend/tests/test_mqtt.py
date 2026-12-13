@@ -46,7 +46,9 @@ def test_one_client_subscribes_on_each_connect_and_stops_before_disposing_db(mon
 
         client.on_connect(client, None, None, 5, None)
         client.subscribe.assert_not_called()
-        topics = [("lab/ngapsense/+/telemetry", 0), ("lab/ngapsense/+/status", 1)]
+        topics = [
+            ("lab/ngapsense/+/telemetry", 0), ("lab/ngapsense/+/status", 1), ("lab/ngapsense/+/cmd/ack", 0),
+        ]
         client.on_connect(client, None, None, 0, None)
         client.on_connect(client, None, None, 0, None)
         assert client.subscribe.call_args_list == [call(topics), call(topics)]

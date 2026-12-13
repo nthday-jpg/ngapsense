@@ -1,5 +1,6 @@
 import os
 import re
+import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -22,10 +23,6 @@ def process_file(file_path, processed_files):
     processed_files.add(file_path)
     output_lines = []
     
-    if not os.path.exists(file_path):
-        print(f"File not found: {file_path}")
-        return ""
-
     with open(file_path, "r", encoding="utf-8") as f:
         for line in f:
             system_match = SYSTEM_INCLUDE_REGEX.match(line)
@@ -53,7 +50,6 @@ def process_file(file_path, processed_files):
     return "".join(output_lines)
 
 def bundle():
-    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     system_includes.clear()
     processed = set()
     bundled_code = process_file(ENTRY_FILE, processed)
@@ -66,8 +62,13 @@ def bundle():
     if bundled_code and not bundled_code.endswith("\n"):
         bundled_code += "\n"
     
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write(bundled_code)
+    output_dir = os.path.dirname(OUTPUT_FILE)
+    os.makedirs(output_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
+        temp_output = os.path.join(temp_dir, os.path.basename(OUTPUT_FILE))
+        with open(temp_output, "w", encoding="utf-8") as f:
+            f.write(bundled_code)
+        os.replace(temp_output, OUTPUT_FILE)
         
     print(f"Successfully bundled code into {OUTPUT_FILE}")
 

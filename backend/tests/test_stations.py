@@ -1,15 +1,21 @@
+import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import UUID
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from paho.mqtt.client import MQTT_ERR_NO_CONN, MQTT_ERR_SUCCESS
 from sqlalchemy import DateTime, create_engine
 from sqlalchemy.dialects.sqlite import DATETIME
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app import mqtt
+from app.core.config import DEMO_PREFIX
 from app.core.enums import AlertLevel
 from app.db.session import get_db
 from app.main import app
@@ -84,6 +90,103 @@ def client(monkeypatch, station_db):
     monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
     with TestClient(app) as http:
         yield http
+
+
+@pytest.fixture
+def command_station(station_db, client):
+    now = datetime.now(UTC)
+    with station_db.begin() as db:
+        live = db.get_one(Station, "live")
+        live.mqtt_online = True
+        live.last_heartbeat_at = now
+        db.add_all([
+            Station(device_id="expired", mqtt_online=True, last_heartbeat_at=now - timedelta(seconds=90)),
+            Station(device_id="disconnected", mqtt_online=False, last_heartbeat_at=now),
+            Station(device_id=f"{DEMO_PREFIX}1", mqtt_online=True, last_heartbeat_at=now),
+        ])
+    return app.state.mqtt_ingestion
+
+
+def deliver_ack(client, device_id, payload, *, retain=False):
+    client.on_message(client, None, SimpleNamespace(
+        topic=f"ngapsense/{device_id}/cmd/ack", payload=json.dumps(payload).encode(), retain=retain,
+    ))
+
+
+@pytest.mark.parametrize(("action", "ack"), [
+    ("led_on", {"result": "success"}),
+    ("led_off", {"result": "success"}),
+    ("buzzer_beep", {"result": "error", "error": "buzzer_busy"}),
+])
+def test_command_publishes_and_returns_matching_ack(client, command_station, monkeypatch, action, ack):
+    mqtt_client = command_station.client
+    mqtt_client.is_connected.return_value = True
+    ingest = Mock()
+    monkeypatch.setattr(mqtt, "ingest_message", ingest)
+
+    def publish(topic, payload, *, qos, retain):
+        assert topic == "ngapsense/live/cmd" and qos == 0 and retain is False
+        command = json.loads(payload)
+        assert command == {"command_id": command["command_id"], "action": action}
+        assert UUID(command["command_id"]).version == 4
+        deliver_ack(mqtt_client, "live", {"command_id": command["command_id"], **ack})
+        return SimpleNamespace(rc=MQTT_ERR_SUCCESS)
+
+    mqtt_client.publish.side_effect = publish
+    response = client.post("/stations/live/command", json={"action": action})
+    assert response.status_code == 200
+    command_id = json.loads(mqtt_client.publish.call_args.args[1])["command_id"]
+    assert response.json() == {"command_id": command_id, **ack}
+    assert not command_station._pending
+    ingest.assert_not_called()
+
+
+def test_command_times_out_with_only_unmatched_acks(client, command_station, monkeypatch):
+    mqtt_client = command_station.client
+    mqtt_client.is_connected.return_value = True
+    monkeypatch.setattr(mqtt, "COMMAND_TIMEOUT_SECONDS", 0.01)
+
+    def publish(topic, payload, *, qos, retain):
+        ack = {"command_id": json.loads(payload)["command_id"], "result": "success"}
+        deliver_ack(mqtt_client, "other", ack)
+        deliver_ack(mqtt_client, "live", ack | {"command_id": "other"})
+        deliver_ack(mqtt_client, "live", ack, retain=True)
+        return SimpleNamespace(rc=MQTT_ERR_SUCCESS)
+
+    mqtt_client.publish.side_effect = publish
+    response = client.post("/stations/live/command", json={"action": "led_on"})
+    assert response.status_code == 200
+    command_id = json.loads(mqtt_client.publish.call_args.args[1])["command_id"]
+    assert response.json() == {"command_id": command_id, "result": "timeout"}
+    deliver_ack(mqtt_client, "live", {"command_id": command_id, "result": "success"})
+    assert not command_station._pending
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_command_handles_mqtt_unavailable(client, command_station, connected):
+    mqtt_client = command_station.client
+    mqtt_client.is_connected.return_value = connected
+    mqtt_client.publish.return_value = SimpleNamespace(rc=MQTT_ERR_NO_CONN)
+
+    response = client.post("/stations/live/command", json={"action": "buzzer_beep"})
+    assert (response.status_code, response.json()) == (503, {"detail": "MQTT unavailable"})
+    assert mqtt_client.publish.call_count == int(connected)
+    assert not command_station._pending
+
+
+@pytest.mark.parametrize(("device", "payload", "status"), [
+    ("unknown", {"action": "led_on"}, 404),
+    ("empty", {"action": "led_on"}, 409),
+    ("expired", {"action": "led_on"}, 409),
+    ("disconnected", {"action": "led_on"}, 409),
+    (f"{DEMO_PREFIX}1", {"action": "led_on"}, 409),
+    ("live", {"action": "servo_open"}, 422),
+    ("live", {"action": "led_on", "command_id": "custom"}, 422),
+])
+def test_invalid_or_ineligible_commands_are_not_published(client, command_station, device, payload, status):
+    response = client.post(f"/stations/{device}/command", json=payload)
+    assert response.status_code == status
+    command_station.client.publish.assert_not_called()
 
 
 def test_recent_alerts_are_global_limited_and_ordered(client, station_db):

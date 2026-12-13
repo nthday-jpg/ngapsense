@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import streamlit as st
 
 from components.alerts import render_alerts
-from components.layout import render_header
+from components.layout import control_unavailable_reason, render_header
 from components.overview import render_overview
 from components.stations import render_station_details, render_station_table
 from constants import LIVE_POLL_INTERVAL
@@ -15,21 +15,27 @@ from utils.formatting import local_time
 def dashboard(alert_slot) -> None:
     state = st.session_state
     refresh, connection = render_header()
-    previous_ids = tuple(state.get("dashboard_data", {}))
+    previous_stations = state.get("dashboard_data", {})
+    selected = state.get("selected_station")
+    previous_control = control_unavailable_reason(previous_stations.get(selected), state.get("dashboard_error") is not None)
     update_snapshots(state, refresh)
 
     stations = state.get("dashboard_data")
     station_ids = tuple(stations or {})
-    selected = state.get("selected_station")
     if selected not in station_ids:
         selected = next(iter(station_ids), None)
+    station = stations.get(selected) if stations else None
+    error = state.dashboard_error
     state.selected_station = selected
-    if state.get("history_station") != selected or station_ids != previous_ids:
+    if (
+        state.get("history_station") != selected
+        or station_ids != tuple(previous_stations)
+        or previous_control != control_unavailable_reason(station, error is not None)
+    ):
         state.history_station = selected
-        # History, notifications and placeholders are outside this fragment.
+        # Refresh panels outside this fragment when their station or controls change.
         st.rerun()
 
-    error = state.dashboard_error
     if error is None:
         connection.write(":green[● Đã kết nối backend]")
     else:
@@ -38,7 +44,6 @@ def dashboard(alert_slot) -> None:
         if stations is not None:
             st.caption(f"Đang hiển thị dữ liệu lần cuối lúc {local_time(state.dashboard_updated_at)} (UTC+7).")
 
-    station = stations.get(selected) if stations else None
     alerts = state.get("alerts_data")
     now = datetime.now(UTC)
     render_overview(stations, station, alerts, now, stale=error is not None)

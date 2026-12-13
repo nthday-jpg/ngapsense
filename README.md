@@ -51,7 +51,8 @@ REST của đồ án cũng chưa xác thực.
 | --- | --- |
 | `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `device_id`, `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có số đo, không retain. |
 | `status` | `{"online":true}` lúc kết nối và mỗi 30 giây, retain, QoS 0. Last Will là `{"online":false}`, retain, QoS 1. |
-| `cmd`, `cmd/ack` | Firmware ghi log lệnh đến và trả `{"result":"received"}`. ACK xác nhận đã nhận lệnh. |
+| `cmd` | Lệnh JSON điều khiển LED hoặc buzzer, QoS 0, `retain=false`. |
+| `cmd/ack` | Kết quả thực thi lệnh, QoS 0, `retain=false`. |
 
 Ví dụ telemetry với nước không khả dụng và hai số đo mưa bằng 0.
 
@@ -67,17 +68,93 @@ HC-SR04 không nhận echo hoặc khoảng cách ngoài phạm vi cho `null`. M�
 được tính 0.2794 mm. Rain contact đóng liên tục 5 phút làm cả hai số đo mưa không
 khả dụng. Contact hở có thể trông giống thời tiết khô.
 
-Paho tự reconnect và subscribe lại telemetry và status trong một batch. Online
+Paho tự reconnect và subscribe lại telemetry, status và ACK trong một batch. Online
 status mới gia hạn heartbeat 90 giây. Bản online retained được phát lại và
 telemetry đều giữ nguyên heartbeat. Offline status chuyển trạm sang offline ngay.
 Backend bỏ qua telemetry retained được phát lại. MQTT QoS 0 và xử lý đồng bộ
 có thể làm mất mẫu khi kết nối hoặc database gián đoạn.
 
+### Mạch Wokwi
+
 Để thử Wokwi, đặt `DEVICE_ID` riêng cho mỗi trạm và khớp broker và root trong
 `firmware/config.h`. Chạy `uv run python firmware/bundle.py` rồi dùng
 `firmware/dist/wokwi_sketch.ino`, `firmware/diagram.json` và `firmware/libraries.txt`
-trong dự án ESP32 Wokwi. Đổi khoảng cách HC-SR04, nhấn **R** cho mưa hoặc **S**
-cho servo. Có thể xem MQTT của một trạm bằng `uv run python -u backend/mqtt_listener.py`.
+trong dự án ESP32 Wokwi. Firmware dùng `nlohmann-json` cho lệnh và ACK.
+
+| Linh kiện | GPIO và cách nối |
+| --- | --- |
+| HC-SR04 | TRIG GPIO 5, ECHO GPIO 18. Chỉnh khoảng cách để đổi mực nước. |
+| Nút mô phỏng gàu lật | GPIO 23, nhấn **R**. |
+| Servo và nút điều khiển | PWM GPIO 25, nút GPIO 26, nhấn **S**. |
+| LED cảnh báo đỏ | GPIO 32 qua điện trở 220 Ω tới anode, cathode nối GND. |
+| Piezo buzzer | Chân dương (`2`) nối GPIO 27, chân âm (`1`) nối GND. |
+
+LED và buzzer đều tắt khi khởi động. Chúng hoạt động độc lập và chỉ đổi trạng
+thái theo lệnh MQTT. Có thể xem telemetry và trạng thái của một trạm bằng
+`uv run python -u backend/mqtt_listener.py`.
+
+### Lệnh LED và buzzer
+
+Publisher gửi vào `ngapsense/{device_id}/cmd` với QoS 0 và `retain=false`. Payload là một
+đối tượng JSON UTF-8 tối đa 256 byte. Dùng UUID riêng làm `command_id` cho mỗi
+lệnh để đối chiếu ACK. Firmware chấp nhận ID là chuỗi dài 1–64 byte sau khi
+giải mã JSON. `action` phải là một trong ba chuỗi dưới đây.
+
+```json
+{"command_id":"550e8400-e29b-41d4-a716-446655440000","action":"led_on"}
+```
+
+| `action` | Thao tác và thời điểm ACK `success` |
+| --- | --- |
+| `led_on` | Bật LED, ACK sau khi đặt GPIO 32 ở mức cao. |
+| `led_off` | Tắt LED, ACK sau khi đặt GPIO 32 ở mức thấp. |
+| `buzzer_beep` | Phát âm 2 kHz trong 500 ms, ACK sau khi buzzer đã tắt. |
+
+Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
+
+```json
+{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"success"}
+```
+
+```json
+{"command_id":"550e8400-e29b-41d4-a716-446655440001","result":"error","error":"invalid_action"}
+```
+
+| Mã `error` | Ý nghĩa |
+| --- | --- |
+| `invalid_action` | `action` thiếu, sai kiểu hoặc khác ba chuỗi được hỗ trợ. |
+| `buzzer_busy` | Một lần phát âm đang diễn ra. |
+| `buzzer_unavailable` | Firmware không thể khởi tạo, bật hoặc tắt PWM cho buzzer. |
+
+Firmware bỏ qua payload quá dài, JSON hỏng, JSON không phải đối tượng và lệnh có
+`command_id` không hợp lệ. Lệnh và ACK đều dùng QoS 0 nên có thể mất khi kết nối gián đoạn.
+
+### Thử lệnh bằng MQTT client
+
+Khởi động Wokwi và đợi Serial Monitor báo đã kết nối MQTT. Mở terminal thứ nhất
+để nghe ACK. Thay `esp32-01-7f3a9c` bằng `DEVICE_ID` của mô phỏng nếu đã đổi.
+
+```powershell
+mosquitto_sub -h broker.emqx.io -p 1883 -t 'ngapsense/esp32-01-7f3a9c/cmd/ack' -q 0 -v
+```
+
+Trong terminal PowerShell thứ hai, chạy lần lượt các lệnh dưới đây. Các lệnh
+`mosquitto_pub` dùng `retain=false` mặc định vì không có tùy chọn `-r`.
+
+```powershell
+$topic = 'ngapsense/esp32-01-7f3a9c/cmd'
+foreach ($action in 'led_on', 'buzzer_beep', 'led_off', 'unknown_action') {
+    $commandId = [guid]::NewGuid().ToString()
+    Write-Host "$action $commandId"
+    @{command_id = $commandId; action = $action} | ConvertTo-Json -Compress |
+        mosquitto_pub -h broker.emqx.io -p 1883 -t $topic -q 0 -s
+}
+```
+
+Quan sát LED bật rồi tắt, buzzer phát khoảng 500 ms và mỗi ACK khớp ID vừa in.
+`unknown_action` trả `invalid_action`. Gửi JSON thiếu dấu `}` để kiểm tra thiết
+bị giữ nguyên trạng thái và không gửi ACK. Nhấn **S** khi buzzer đang phát để
+kiểm tra servo hoạt động độc lập.
 
 ## REST và lưu trữ
 
@@ -90,6 +167,32 @@ OpenAPI ở `/docs`.
 | `GET /stations/{device_id}/history` | Array telemetry theo timestamp và ID tăng dần. `start` và `end` có timezone, lấy cả hai đầu mút, tối đa 24 giờ. |
 | `GET /stations/{device_id}/water-alert` | `{"threshold_cm":30}` hoặc `{"threshold_cm":null}`. |
 | `PUT /stations/{device_id}/water-alert` | Nhận và trả `{"threshold_cm":30}`. Gửi `null` để tắt ngưỡng. |
+| `POST /stations/{device_id}/command` | Nhận `{"action":"led_on"}`, `{"action":"led_off"}` hoặc `{"action":"buzzer_beep"}`. Trả kết quả được mô tả bên dưới. |
+
+### Điều khiển từ Streamlit
+
+Chọn trạm ESP32 đang online trong bảng **Giám sát trạm quan trắc**. Trong
+**Điều khiển thiết bị**, nhấn **Bật LED**, **Tắt LED** hoặc **Phát âm báo**.
+Buzzer phát một lần trong 500 ms. Nút điều khiển bị khóa nếu trạm offline,
+chưa chọn trạm, dashboard chưa xác minh được trạng thái kết nối hoặc trạm thuộc
+live demo. Live demo ghi thẳng vào PostgreSQL nên không nhận lệnh MQTT.
+
+Streamlit gọi FastAPI. FastAPI tạo UUID, gửi lệnh qua MQTT broker tới ESP32,
+rồi đợi tối đa 3 giây để đối chiếu ACK theo mã trạm và UUID. Streamlit hiển thị
+kết quả FastAPI trả về. Các kết quả dưới đây dùng HTTP 200.
+
+| Response mẫu | Ý nghĩa |
+| --- | --- |
+| `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"success"}` | ESP32 xác nhận đã thực thi lệnh. |
+| `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"error","error":"buzzer_busy"}` | ESP32 xác nhận lỗi và trả mã lỗi. |
+| `{"command_id":"550e8400-e29b-41d4-a716-446655440000","result":"timeout"}` | FastAPI chưa nhận được ACK trong 3 giây. Lệnh có thể đã chạy nếu ACK bị mất. |
+
+API trả HTTP 422 nếu request sai, 404 nếu trạm không tồn tại, 409 nếu trạm
+offline hoặc thuộc live demo, và 503 nếu MQTT hoặc database không khả dụng.
+Ứng dụng chỉ gửi lệnh khi người dùng nhấn nút và không tự gửi lại. Authentication
+chưa được triển khai.
+
+### Dữ liệu và cảnh báo
 
 Dashboard lấy tối đa một số đo mỗi trạm bằng `LEFT JOIN LATERAL` và chỉ mục
 telemetry. Dashboard và history dùng cùng dạng bản ghi với `device_id`,

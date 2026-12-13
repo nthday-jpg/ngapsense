@@ -55,12 +55,15 @@ inline bool ensureMqtt(PubSubClient &client) {
     return false;
   }
 
+  if (!client.subscribe(TOPIC_CMD)) {
+    Serial.println(" command subscription request failed");
+    client.disconnect();
+    return false;
+  }
+
   Serial.println(" connected");
   if (!client.publish(TOPIC_STATUS, ONLINE_STATUS, true)) {
     Serial.println("MQTT online announcement failed");
-  }
-  if (!client.subscribe(TOPIC_CMD)) {
-    Serial.println("MQTT command subscription request failed");
   }
   return true;
 }

@@ -63,6 +63,7 @@ def dashboard(api, monkeypatch):
         "stations": snapshots, "clock": 100, "history": READINGS, "latest": LATEST,
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
+        "commands": [], "command_result": {"result": "success"},
     }
     requests = []
 
@@ -98,6 +99,13 @@ def dashboard(api, monkeypatch):
                 if request.get_method() == "PUT":
                     state["water_alerts"][device] = json.loads(request.data)["threshold_cm"]
                 body = {"threshold_cm": state["water_alerts"].get(device)}
+            elif endpoint == "command":
+                assert request.get_method() == "POST" and timeout > 3
+                assert request.get_header("Content-type") == "application/json"
+                payload = json.loads(request.data)
+                assert set(payload) == {"action"}
+                state["commands"].append((device, payload["action"]))
+                body = {"command_id": "test-command", **state["command_result"]}
             elif endpoint == "history":
                 params = parse_qs(url.query)
                 start, end = (datetime.fromisoformat(params[key][0]) for key in ("start", "end"))

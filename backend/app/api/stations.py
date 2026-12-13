@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.schemas.stations import AlertEvent, StationData
+from app.mqtt import MqttIngestion
+from app.schemas.stations import AlertEvent, CommandRequest, CommandResult, StationData
 from app.schemas.telemetry import TelemetryData
 from app.services import stations as station_service
 from app.services import water_alerts
@@ -33,6 +34,22 @@ def history(device_id: str, start: datetime, end: datetime, db: DbSession) -> li
     if not timedelta(0) <= end - start <= timedelta(hours=24):
         raise HTTPException(422, "History range must be between 0 and 24 hours")
     return station_service.history(db, device_id, start, end)
+
+
+@router.post("/stations/{device_id}/command", tags=["Stations"], responses={
+    404: {"description": "Station not found"},
+    409: {"description": "Station is offline or belongs to the live demo"},
+    503: {"description": "MQTT or database unavailable"},
+})
+def send_command(device_id: str, command: CommandRequest, request: Request, db: DbSession) -> CommandResult:
+    # Release the database connection before waiting for the MQTT ACK.
+    with db.begin():
+        station_service.require_commandable_station(db, device_id)
+    ingestion: MqttIngestion = request.app.state.mqtt_ingestion
+    result = ingestion.send_command(device_id, command.action)
+    if result is None:
+        raise HTTPException(503, "MQTT unavailable")
+    return result
 
 
 @router.get("/stations/{device_id}/water-alert", tags=["Stations"], responses={404: {"description": "Station not found"}})

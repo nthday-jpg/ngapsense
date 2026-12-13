@@ -15,7 +15,7 @@
 #define MQTT_RETRY_INTERVAL_MS 5000UL
 #define MQTT_TCP_CONNECT_TIMEOUT_MS 1500UL
 #define MQTT_SOCKET_TIMEOUT_S 2
-#define MQTT_PACKET_BUFFER_SIZE 320
+#define MQTT_PACKET_BUFFER_SIZE 512
 
 // Change this to a unique value. Topics on a public broker are visible to
 // everyone, so a unique device ID avoids collisions with other projects.
@@ -36,5 +36,13 @@
 #define SERVO_CLOSED_ANGLE 0
 #define SERVO_OPEN_ANGLE 180
 #define SERVO_BUTTON_DEBOUNCE_MS 30UL
+
+#define ALERT_LED_PIN 32
+#define BUZZER_PIN 27
+#define BUZZER_FREQUENCY_HZ 2000
+#define BUZZER_DURATION_MS 500UL
+// Use the ESP32's second LEDC channel group, separate from the servo.
+#define BUZZER_PWM_CHANNEL 8
+#define BUZZER_PWM_RESOLUTION_BITS 8
 
 #endif

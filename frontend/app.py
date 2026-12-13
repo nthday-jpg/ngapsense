@@ -27,10 +27,11 @@ if __name__ == "__main__":
 
     with live_panel:
         dashboard(alert_slot)
-    station_ids = list(st.session_state.get("dashboard_data", {}))
+    stations = st.session_state.get("dashboard_data", {})
+    station_ids = list(stations)
     selected = st.session_state.selected_station
     with history_panel:
         render_history(station_ids, selected, LOCAL_TIME)
     with notification_slot.container():
         render_water_alert(station_ids)
-    render_extensions(station_ids, selected)
+    render_extensions(stations, selected, stale=st.session_state.dashboard_error is not None)
