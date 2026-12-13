@@ -1,22 +1,64 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
 import pytest
 
 
-def test_csv_forecast_runs_without_a_station(dashboard):
+def test_forecast_uses_selected_station_history_and_fills_missing_inputs(dashboard, monkeypatch):
     pytest.importorskip("joblib")
     pytest.importorskip("sklearn")
+    from components import forecast
 
-    app, state, requests = dashboard
-    state["stations"] = []
+    bundle = forecast.load_forecast_model()
+    model = Mock(wraps=bundle["model"])
+    monkeypatch.setattr(forecast, "load_forecast_model", lambda: bundle | {"model": model})
+    app, _, requests = dashboard
     app.run()
-    assert not app.metric
     requests.clear()
 
     app.button(key="run_forecast").click().run()
     assert not app.exception
-    assert not requests
-    assert any("Demo trên dữ liệu mô phỏng" in item.value for item in app.caption)
-    assert app.metric[0].value == "47.78 cm"
-    assert app.session_state["forecast_result"][0] == pytest.approx(47.904)
+    assert [url.path for url in requests] == ["/stations/station-1/history"]
+    result = app.session_state["forecast_result"]
+    assert result.current == 12
+    inputs = model.predict.call_args.args[0].iloc[0]
+    assert inputs["water_level_cm"] == 12
+    assert inputs[["water_level_lag_30m", "rainfall_mm_60m", "tide_level_cm", "drainage_restricted"]].eq(0).all()
+    assert result.target_time == datetime(2026, 12, 7, 6, 31, 8, tzinfo=UTC)
+    assert app.metric[0].value.endswith(" cm")
 
     app.run()
-    assert app.metric[0].value == "47.78 cm"
+    assert app.metric
+    app.selectbox(key="selected_station").select("station-2").run()
+    assert not app.metric
+
+
+def test_forecast_without_history_or_station(dashboard):
+    app, state, _ = dashboard
+    state["history"] = []
+    app.run().button(key="run_forecast").click().run()
+    assert not app.metric
+    assert any("chưa có số đo trong 65 phút" in item.value for item in app.info)
+
+    state["stations"] = []
+    state["clock"] += 5
+    app.run()
+    assert app.button(key="run_forecast").proto.disabled
+
+
+def test_features_use_timed_windows_and_skip_counter_resets(api):
+    from components.forecast import station_features
+
+    end = datetime(2026, 12, 7, 6, 10, tzinfo=UTC)
+    readings = [
+        {"timestamp": (end - timedelta(minutes=65) + timedelta(seconds=5 * i)).isoformat(),
+         "water_level": i, "rain_mm": i / 100, "uptime_ms": i * 5000}
+        for i in range(781)
+    ]
+    features = station_features(readings, end)
+    assert features["water_level_lag_30m"] == 420
+    assert features["water_level_change_5m"] == 60
+    assert features["rainfall_mm_60m"] == pytest.approx(7.2)
+
+    readings[-1].update(rain_mm=0, uptime_ms=0)
+    assert "rainfall_mm_5m" not in station_features(readings, end)

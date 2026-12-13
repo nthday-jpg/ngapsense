@@ -38,7 +38,7 @@ if __name__ == "__main__":
 
     with live_panel:
         dashboard(alert_slot, selected)
-        render_forecast()
+        render_forecast(selected)
     with history_panel:
         render_history(selected)
     with notification_slot.container():

@@ -53,7 +53,7 @@ def api(monkeypatch):
 
 @pytest.fixture
 def dashboard_session(api, monkeypatch):
-    from components import dashboard, history
+    from components import dashboard, forecast, history
     from services import monitoring
 
     snapshots = [
@@ -76,6 +76,7 @@ def dashboard_session(api, monkeypatch):
 
     monkeypatch.setattr(history, "datetime", Clock)
     monkeypatch.setattr(dashboard, "datetime", Clock)
+    monkeypatch.setattr(forecast, "datetime", Clock)
     monkeypatch.setattr(monitoring, "datetime", Clock)
     monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
 
