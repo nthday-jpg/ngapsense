@@ -5,8 +5,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.session import get_engine
 from app.models.tables import Base
 
-SCHEMA_INIT_COMMAND = "uv run --directory backend python -m app.db.init_db"
-
 
 def main() -> None:
     try:

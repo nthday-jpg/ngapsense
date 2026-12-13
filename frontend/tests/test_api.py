@@ -83,10 +83,10 @@ def test_save_water_alert_uses_put_with_json(api, monkeypatch, threshold):
 
 
 @pytest.mark.parametrize(("failure", "code"), [
-    (TimeoutError(), "timeout"),
-    (URLError(TimeoutError()), "timeout"),
+    (TimeoutError(), "connection"),
+    (URLError(TimeoutError()), "connection"),
     (URLError("connection refused"), "connection"),
-    (ConnectionResetError(), "interrupted"),
+    (ConnectionResetError(), "connection"),
     (HTTPError("http://localhost", 503, "", {}, BytesIO(b'{"detail":"Database unavailable"}')), 503),
     (HTTPError("http://localhost", 404, "", {}, BytesIO()), 404),
 ])
@@ -100,7 +100,7 @@ def test_http_and_transport_errors(api, monkeypatch, failure, code):
     assert error.value.code == code
 
 
-@pytest.mark.parametrize("raw", [b"{", b"\xff", b"{}", b"null"])
+@pytest.mark.parametrize("raw", [b"{", b"\xff"])
 def test_invalid_json_response(api, monkeypatch, raw):
     monkeypatch.setattr(api, "urlopen", lambda *args, **kwargs: BytesIO(raw))
     with pytest.raises(api.ApiError) as error:

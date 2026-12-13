@@ -1,12 +1,11 @@
 import logging
 from contextlib import ExitStack, asynccontextmanager
 
-import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.auth import router as auth_router
@@ -60,26 +59,8 @@ async def validation_error(request: Request, error: RequestValidationError) -> J
 
 @app.exception_handler(SQLAlchemyError)
 async def database_error(request: Request, error: SQLAlchemyError) -> JSONResponse:
-    route = request.scope["route"].path
-    sqlstate = None
-    unavailable = isinstance(error, (PoolTimeoutError, DisconnectionError))
-    if isinstance(error, DBAPIError):
-        sqlstate = error.orig.sqlstate if isinstance(error.orig, psycopg.Error) else None
-        unavailable |= error.connection_invalidated
-        if sqlstate:
-            unavailable |= sqlstate.startswith("08") or sqlstate in {
-                "53300", "55P03", "57014", "57P01", "57P02", "57P03",
-            }
-        elif isinstance(error, OperationalError) and error.statement is None:
-            # libpq connection setup failures can lack a SQLSTATE.
-            unavailable |= isinstance(error.orig, psycopg.OperationalError)
-
     # Exception messages and tracebacks can include connection details or SQL parameters.
-    logger.log(
-        logging.WARNING if unavailable else logging.ERROR,
-        "Database error on %s %s (%s, SQLSTATE %s)",
-        request.method, route, type(error).__name__, sqlstate or "-",
-    )
-    if unavailable:
+    logger.warning("Database error on %s %s (%s)", request.method, request.scope["route"].path, type(error).__name__)
+    if isinstance(error, (OperationalError, PoolTimeoutError)):
         return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})

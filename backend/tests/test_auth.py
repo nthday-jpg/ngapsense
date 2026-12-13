@@ -102,7 +102,7 @@ def test_rest_rejects_invalid_token_signatures_algorithms_and_claims():
         jwt.encode(claims | {"exp": future - timedelta(minutes=10)}, secret, algorithm="HS256"),
         jwt.encode({"sub": "1"}, secret, algorithm="HS256"),
         jwt.encode({"exp": future}, secret, algorithm="HS256"),
-        jwt.encode(claims | {"sub": "admin"}, secret, algorithm="HS256"),
+        jwt.encode(claims | {"sub": 1}, secret, algorithm="HS256"),
     )
     with TestClient(app) as client:
         for token in tokens:

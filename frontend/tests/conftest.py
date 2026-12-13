@@ -25,12 +25,12 @@ def sample(timestamp, water_level=None, rain_mm=None, rain_rate=None):
 
 
 READINGS = [
-    sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
     sample("06:00:06", 10.0, 0.28, 16.8),
     sample("06:00:11", rain_mm=0.56, rain_rate=16.8),
     sample("06:00:16", 11.0),
     sample("06:00:31", 12.0, 0.56, 16.8),
     sample("06:00:47", 12.0, 0.56, 16.8),
+    sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
 ]
 LATEST = sample("06:05:09", 12.0, 0.0, 0.0)
 TEST_TOKEN = "test-access-token"

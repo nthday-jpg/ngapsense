@@ -7,9 +7,9 @@ def test_water_alert_form_saves_per_station_and_can_disable(dashboard):
     assert state["water_alerts"] == {"station-1": 42.5}
     assert any("42.5 cm" in node.value for node in app.caption)
 
-    app.selectbox(key="water_alert_station").select("station-2").run()
+    app.selectbox(key="selected_station").select("station-2").run()
     assert not app.checkbox[0].value
-    app.selectbox(key="water_alert_station").select("station-1").run()
+    app.selectbox(key="selected_station").select("station-1").run()
     assert app.checkbox[0].value
     app.checkbox[0].uncheck()
     next(button for button in app.button if button.label == "Lưu ngưỡng").click().run()

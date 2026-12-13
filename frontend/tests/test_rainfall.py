@@ -8,10 +8,10 @@ START = datetime(2026, 12, 7, 6, tzinfo=UTC)
 def test_buckets_assign_increment_at_end_keep_observed_zero_and_clip_range(api, sample_reading):
     from utils.rainfall import rainfall_buckets
 
-    # The first pair ends on a boundary, and the second ends inside the final partial bucket.
+    # The first pair ends on a boundary. The next two samples straddle the final partial bucket.
     readings = [
-        sample_reading("06:03:02", rain_mm=10.5), sample_reading("06:00:50", rain_mm=10),
-        sample_reading("06:01:00", rain_mm=10.5), sample_reading("06:02:58", rain_mm=10.5),
+        sample_reading("06:00:50", rain_mm=10), sample_reading("06:01:00", rain_mm=10.5),
+        sample_reading("06:02:58", rain_mm=10.5), sample_reading("06:03:02", rain_mm=10.5),
         sample_reading("06:03:08", rain_mm=11),
     ]
     assert rainfall_buckets(readings, START, START + timedelta(minutes=3, seconds=5)) == (

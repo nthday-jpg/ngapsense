@@ -3,7 +3,6 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from sqlalchemy.engine import URL, make_url
@@ -39,8 +38,7 @@ class ChatbotConfig:
     base_url: str
     api_key: str = field(repr=False)
     model: str
-    database_url: URL = field(repr=False)
-    temperature_zero: bool = True
+    database_url: str = field(repr=False)
 
 
 def _settings() -> dict[str, str]:
@@ -100,19 +98,4 @@ def get_chatbot_config() -> ChatbotConfig | None:
     database_url = settings.get("CHATBOT_DATABASE_URL", "").strip()
     if not all((base_url, api_key, model, database_url)):
         return None
-    try:
-        inference_url = urlsplit(base_url)
-        port = inference_url.port
-        url = make_url(database_url)
-    except (ArgumentError, ValueError):
-        return None
-    if (
-        inference_url.scheme not in {"http", "https"} or not inference_url.hostname
-        or inference_url.username is not None or port == 0
-    ):
-        return None
-    # Supavisor session connections append the project ref to the login name.
-    if url.drivername != "postgresql+psycopg" or (url.username or "").split(".", 1)[0] != CHATBOT_ROLE:
-        return None
-    temperature_zero = settings.get("LLM_TEMPERATURE_ZERO", "true").strip().lower() != "false"
-    return ChatbotConfig(base_url, api_key, model, url, temperature_zero)
+    return ChatbotConfig(base_url, api_key, model, database_url)

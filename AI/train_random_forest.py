@@ -22,6 +22,7 @@ from model_utils import load_model, save_model
 DATA_PATH = Path(__file__).with_name("flood_dataset.csv")
 RANDOM_SEED = 42
 TEST_RATIO = 0.2
+HORIZON_STEPS = 6
 
 FEATURE_COLS = [
     "water_level_cm",
@@ -59,10 +60,11 @@ def main():
     X["drainage_restricted"] = (df["drainage_status"] == "restricted").astype(int)
     y = df["water_level_future_30m"]
 
-    # Chronological split: first 80% for training, last 20% for testing.
+    # Leave six rows before the test period so training targets precede it.
     split = int(len(df) * (1 - TEST_RATIO))
-    X_train, X_test = X.iloc[:split], X.iloc[split:]
-    y_train, y_test = y.iloc[:split], y.iloc[split:]
+    train_end = split - HORIZON_STEPS
+    X_train, X_test = X.iloc[:train_end], X.iloc[split:]
+    y_train, y_test = y.iloc[:train_end], y.iloc[split:]
 
     model = RandomForestRegressor(
         n_estimators=200,
@@ -77,7 +79,7 @@ def main():
     pred_baseline = X_test["water_level_cm"].to_numpy()
 
     print("=" * 70)
-    print("KẾT QUẢ DỰ BÁO (80% đầu train, 20% cuối test)")
+    print("KẾT QUẢ DỰ BÁO (20% cuối để test, cách tập train 30 phút)")
     print("=" * 70)
     print(f"Train: {len(X_train)} dòng | Test: {len(X_test)} dòng")
     mae_rf, _ = evaluate("Random Forest", y_test, pred_rf)

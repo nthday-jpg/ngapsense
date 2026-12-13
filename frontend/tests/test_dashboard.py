@@ -1,4 +1,3 @@
-import json
 from datetime import UTC, datetime, timedelta
 from xml.etree import ElementTree
 
@@ -17,8 +16,8 @@ def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
     assert [url.path for url in requests[:2]] == batch
 
     requests.clear()
-    app.selectbox(key="history_station").select("station-2").run()
-    assert [url.path for url in requests] == ["/stations/station-2/history"]
+    app.selectbox(key="selected_station").select("station-2").run()
+    assert [url.path for url in requests] == ["/stations/station-2/history", "/stations/station-2/water-alert"]
 
     requests.clear()
     state["clock"] += 4
@@ -36,7 +35,7 @@ def test_dashboard_polling_and_manual_refresh_preserve_selection(dashboard):
     requests.clear()
     app.button(key="refresh_live").click().run()
     assert [url.path for url in requests] == batch
-    assert app.selectbox(key="history_station").value == "station-2"
+    assert app.selectbox(key="selected_station").value == "station-2"
     assert not app.exception
 
 
@@ -63,14 +62,14 @@ def test_first_request_failure_has_no_snapshot_until_recovery(dashboard):
     state["clock"] += 5
     app.run()
     assert overview(app, "strong")[2:4] == ["2", "1 / 2"]
-    assert app.selectbox(key="history_station").value == "station-1"
+    assert app.selectbox(key="selected_station").value == "station-1"
     assert not app.exception
 
 
 @pytest.mark.parametrize("failure", ["connection", "http"])
 def test_snapshot_failure_and_recovery_keep_selection_and_last_online_state(dashboard, failure):
     app, state, requests = dashboard
-    app.run().selectbox(key="history_station").select("station-2").run()
+    app.run().selectbox(key="selected_station").select("station-2").run()
     if failure == "connection":
         state["unavailable"] = True
     else:
@@ -82,7 +81,7 @@ def test_snapshot_failure_and_recovery_keep_selection_and_last_online_state(dash
     assert any("Đang hiển thị dữ liệu lần cuối" in message.value for message in app.caption)
     assert overview(app, "strong")[2:4] == ["2", "1 / 2"]
     assert app.dataframe[0].value.iloc[0]["Kết nối"] == "Lần cuối: Online"
-    assert app.selectbox(key="history_station").value == "station-2"
+    assert app.selectbox(key="selected_station").value == "station-2"
 
     state["unavailable"] = False
     state["http_errors"].clear()
@@ -91,7 +90,7 @@ def test_snapshot_failure_and_recovery_keep_selection_and_last_online_state(dash
     app.run()
     assert overview(app, "strong")[3] == "2 / 2"
     assert not any("Dashboard chưa cập nhật được" in message.value for message in app.warning)
-    assert app.selectbox(key="history_station").value == "station-2"
+    assert app.selectbox(key="selected_station").value == "station-2"
     assert not app.exception
 
 
@@ -111,13 +110,12 @@ def test_alert_failure_keeps_global_alert_snapshot(dashboard):
 
 def test_membership_changes_update_history_and_form_options(dashboard):
     app, state, _ = dashboard
-    app.run().selectbox(key="history_station").select("station-2").run()
+    app.run().selectbox(key="selected_station").select("station-2").run()
     state["stations"][:] = [state["stations"][0]]
     state["clock"] += 5
     app.run()
-    assert app.selectbox(key="history_station").options == ["station-1"]
-    assert app.selectbox(key="history_station").value == "station-1"
-    assert app.selectbox(key="water_alert_station").options == ["station-1"]
+    assert app.selectbox(key="selected_station").options == ["station-1"]
+    assert app.selectbox(key="selected_station").value == "station-1"
     assert not app.exception
 
 
@@ -142,43 +140,19 @@ def test_station_details_show_rssi_and_time_from_latest_telemetry(dashboard):
     assert not app.exception
 
 
-def test_overview_filters_and_table_selection(dashboard):
-    from streamlit.proto.WidgetStates_pb2 import WidgetStates
-
+def test_station_selector_updates_overview_history_and_control(dashboard):
     app, state, requests = dashboard
-    state["latest_by_device"]["station-2"] = state["history"][0]
-    state["alerts"] = [
-        state["latest"] | {"level": "warning", "device_id": "station-1"},
-        state["history"][1] | {"level": "watch", "device_id": "station-2"},
-    ]
+    state["latest_by_device"]["station-2"] = state["history"][-1]
     app.run()
-    assert overview(app, "strong") == ["12.00 cm", "0.00 mm", "2", "1 / 2", "2"]
-    assert list(app.dataframe[1].value["Mã trạm"]) == ["station-1", "station-2"]
+    assert overview(app, "strong") == ["12.00 cm", "0.00 mm", "2", "1 / 2", "0"]
+    assert list(app.dataframe[0].value["Mã trạm"]) == ["station-1", "station-2"]
 
     requests.clear()
-    app.text_input(key="station_search").input(" STATION-2 ").run()
-    assert list(app.dataframe[0].value["Mã trạm"]) == ["station-2"]
-    app.selectbox(key="station_filter").select("Online").run()
-    assert any("Hiển thị 0 / 2" in caption.value for caption in app.caption)
-    app.selectbox(key="station_filter").select("Offline").run()
-    table = app.dataframe[0].value.iloc[0]
-    assert table["Mưa tích lũy (mm)"] == 0
-    assert table["Cường độ mưa (mm/h)"] == 0
-    assert table["Cập nhật telemetry"].endswith("Dữ liệu đã cũ")
-    assert not requests
-
-    # AppTest has no dataframe row setter. Send the same row-selection state as the grid.
-    widgets = WidgetStates()
-    widgets.widgets.add(
-        id=app.dataframe[0].proto.id, string_value=json.dumps({"selection": {"rows": [0]}}),
-    )
-    app._run(widgets)
-    assert app.selectbox(key="history_station").value == "station-2"
-    assert next(widget for widget in app.selectbox if widget.label == "Trạm điều khiển").value == "station-2"
+    app.selectbox(key="selected_station").select("station-2").run()
     assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "buzzer_beep"))
     assert app.expander[0].label == "Chi tiết trạm · station-2"
-    assert overview(app, "strong")[:2] == ["—", f"{table['Mưa tích lũy (mm)']:.2f} mm"]
-    assert [url.path for url in requests] == ["/stations/station-2/history"]
+    assert overview(app, "strong")[:2] == ["—", "0.00 mm"]
+    assert [url.path for url in requests] == ["/stations/station-2/history", "/stations/station-2/water-alert"]
     assert not app.exception
 
 
@@ -233,11 +207,3 @@ def test_control_disables_for_demo_and_rechecks_live_station_status(dashboard):
     app.run()
     assert not app.button(key="led_on").proto.disabled
     assert not app.exception
-
-
-def test_forecast_and_control_selectors_are_disabled(dashboard):
-    app, _, _ = dashboard
-    app.run()
-    assert not app.toggle
-    disabled = {widget.label for widget in app.selectbox if widget.proto.disabled}
-    assert {"Trạm dự báo", "Khoảng dự báo", "Trạm điều khiển"} <= disabled

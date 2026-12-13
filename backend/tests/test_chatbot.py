@@ -34,26 +34,10 @@ def test_missing_sql_or_bad_inference_stops_without_query(output, message, admin
         response = client.post("/chat", json={"message": " Câu hỏi? "})
     assert response.status_code == 200 and response.json()["sql"] is None
     first_message = chatbot_inference.call_args.kwargs["messages"][-1]["content"]
-    assert json.loads(first_message) == {"question": "Câu hỏi?", "device_id": None}
+    assert first_message == "Câu hỏi?"
     assert chatbot_inference.call_count == 1
     if message:
         assert response.json()["answer"] == message
-
-
-def test_invalid_database_url_skips_inference(admin_headers, chatbot_inference, monkeypatch):
-    monkeypatch.setenv("CHATBOT_DATABASE_URL", "postgresql+psycopg://postgres@127.0.0.1/postgres")
-    with TestClient(app, headers=admin_headers) as client:
-        assert client.post("/chat", json={"message": "Mưa?"}).status_code == 503
-    chatbot_inference.assert_not_called()
-
-
-def test_chat_supports_models_without_temperature(admin_headers, chatbot_inference, monkeypatch):
-    monkeypatch.setenv("LLM_TEMPERATURE_ZERO", "false")
-    chatbot_inference.return_value = '{"sql":null,"message":"Thiếu dữ liệu."}'
-    with TestClient(app, headers=admin_headers) as client:
-        response = client.post("/chat", json={"message": "Mưa?"})
-    assert response.json() == {"answer": "Thiếu dữ liệu.", "sql": None}
-    chatbot_inference.assert_called_once()
 
 
 def test_chat_returns_safe_failure_when_inference_is_unavailable(admin_headers, chatbot_inference):
@@ -65,6 +49,16 @@ def test_chat_returns_safe_failure_when_inference_is_unavailable(admin_headers, 
     assert response.status_code == 200 and response.json()["sql"] is None
     assert "private inference failure" not in response.text
     assert chatbot_inference.call_count == 1
+
+
+def test_invalid_inference_url_fails_only_chat(admin_headers, chatbot_inference, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://inference.example.invalid:invalid/v1")
+    with TestClient(app, headers=admin_headers) as client:
+        response = client.post("/chat", json={"message": "Mưa?"})
+        assert response.status_code == 503
+        assert "example.invalid" not in response.text
+        assert client.get("/openapi.json").status_code == 200
+    chatbot_inference.assert_not_called()
 
 
 def test_chat_returns_query_results_when_second_inference_fails(admin_headers, chatbot_inference, monkeypatch):
@@ -79,3 +73,25 @@ def test_chat_returns_query_results_when_second_inference_fails(admin_headers, c
     assert response.status_code == 200 and response.json()["sql"] == sql
     answer = response.json()["answer"]
     assert "water_level" in answer and "0" in answer and chatbot_inference.call_count == 2
+
+
+def test_chat_bounds_large_results_for_inference_and_fallback(admin_headers, chatbot_inference, monkeypatch):
+    sql = "SELECT water_level FROM public.telemetry"
+    oversize = "mưa" * chatbot.RESULT_BYTES
+    monkeypatch.setattr(chatbot, "_read_query", lambda *_: (["water_level"], [(0,), (oversize,)], False))
+
+    def complete(**request):
+        content = request["messages"][-1]["content"]
+        if content == "Mưa?":
+            return json.dumps({"sql": sql, "message": None})
+        result = json.loads(content)
+        assert result["rows"] == [[0]] and result["truncated"] is True
+        assert len(content.encode()) < chatbot.RESULT_BYTES
+        raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+
+    chatbot_inference.side_effect = complete
+    with TestClient(app, headers=admin_headers) as client:
+        response = client.post("/chat", json={"message": "Mưa?"})
+    assert "truncated" in response.json()["answer"]
+    assert oversize not in response.text
+    assert chatbot_inference.call_count == 2

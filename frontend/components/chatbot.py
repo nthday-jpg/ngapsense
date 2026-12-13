@@ -14,12 +14,12 @@ def _render_message(role: str, content: str, sql: str | None = None) -> None:
                 st.code(sql, language="sql")
 
 
-def render_chatbot(device_id: str | None) -> None:
+def render_chatbot() -> None:
     with st.container(border=True, key="query_panel"):
         st.subheader("Truy vấn thông tin với chatbot", anchor="query")
         with st.expander("Câu hỏi mẫu"):
             st.markdown("""
-- Mực nước trạm này hiện tại bao nhiêu?
+- Số đo mực nước mới nhất ở trạm esp32-01-7f3a9c là bao nhiêu?
 - Trạm nào có mực nước cao nhất trong 2 giờ qua?
 - Hôm nay có bao nhiêu cảnh báo?
 - Có những trạm nào đang offline?
@@ -40,10 +40,10 @@ def render_chatbot(device_id: str | None) -> None:
                 _render_message("user", question)
                 with st.spinner("Đang truy vấn dữ liệu…"):
                     try:
-                        response = api.send_chat(question, device_id)
+                        response = api.send_chat(question)
                     except api.ApiError as error:
                         detail = "Chatbot chưa khả dụng." if error.code == 503 else error.user_message
-                        response = {"answer": detail}
-                reply = {"role": "assistant", "content": response["answer"], "sql": response.get("sql")}
+                        response = {"answer": detail, "sql": None}
+                reply = {"role": "assistant", "content": response["answer"], "sql": response["sql"]}
                 history.append(reply)
                 _render_message(**reply)

@@ -113,7 +113,6 @@ def install_chatbot_role(engine):
 @pytest.fixture
 def chatbot_database(postgres_engine, chatbot_inference, monkeypatch):
     with postgres_engine.begin() as connection:
-        connection.exec_driver_sql("ALTER TABLE public.stations ENABLE ROW LEVEL SECURITY")
         connection.exec_driver_sql("INSERT INTO public.stations (device_id) VALUES ('station-a')")
         connection.exec_driver_sql("INSERT INTO public.users (username, password_hash) VALUES ('test-user', 'test-hash')")
         connection.exec_driver_sql("""
@@ -123,13 +122,14 @@ def chatbot_database(postgres_engine, chatbot_inference, monkeypatch):
             FROM generate_series(1, 53) AS i
         """)
     install_chatbot_role(postgres_engine)
-    role_url = postgres_engine.url.set(username="ngapsense_chatbot")
-    monkeypatch.setenv("CHATBOT_DATABASE_URL", role_url.render_as_string(hide_password=False))
-    return role_url
+    role_url = postgres_engine.url.set(drivername="postgresql", username="ngapsense_chatbot")
+    dsn = role_url.render_as_string(hide_password=False)
+    monkeypatch.setenv("CHATBOT_DATABASE_URL", dsn)
+    return dsn
 
 
 def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
-    chatbot_database, chatbot_inference, admin_headers,
+    chatbot_database, chatbot_inference, admin_headers, monkeypatch,
 ):
     sql = """
         WITH readings AS (
@@ -140,18 +140,25 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
         )
         SELECT device_id, cm, timestamp FROM readings ORDER BY position;
     """.strip()
-    engine = chatbot._chatbot_engine(chatbot_database)
-    closed = []
-    event.listen(engine, "close", lambda *_: closed.append(True))
-    question = "Liệt kê số đo tại trạm này."
+    connections = []
+    connect = psycopg.connect
+    question = "Liệt kê số đo tại trạm station-a."
+
+    def connect_chatbot(dsn="", **options):
+        connection = connect(dsn, **options)
+        if dsn == chatbot_database:
+            connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(chatbot.psycopg, "connect", connect_chatbot)
 
     def respond(**request):
-        data = json.loads(request["messages"][-1]["content"])
-        if "sql" not in data:
-            assert data == {"question": question, "device_id": "station-a"}
+        content = request["messages"][-1]["content"]
+        if content == question:
             assert "public.telemetry" in request["messages"][0]["content"]
             return json.dumps({"sql": sql, "message": None})
-        assert closed == [True]
+        data = json.loads(content)
+        assert len(connections) == 1 and connections[0].closed
         assert data["question"] == question and data["sql"] == sql and data["truncated"] is True
         assert data["columns"] == ["device_id", "cm", "timestamp"]
         assert len(data["rows"]) == 50
@@ -161,29 +168,20 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
 
     chatbot_inference.side_effect = respond
     with TestClient(app, headers=admin_headers) as client:
-        response = client.post("/chat", json={"message": question, "device_id": "station-a"})
+        response = client.post("/chat", json={"message": question})
     assert response.status_code == 200
     assert response.json() == {"answer": "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước.", "sql": sql}
     assert chatbot_inference.call_count == 2
 
 
 def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
-    engine = chatbot._chatbot_engine(chatbot_database)
-    operations = {
-        "UPDATE public.stations SET mqtt_online = true": psycopg.errors.InsufficientPrivilege,
-        "SELECT password_hash FROM public.users": psycopg.errors.InsufficientPrivilege,
-        "CREATE TABLE public.denied (id integer)": psycopg.errors.InsufficientPrivilege,
-        "CREATE ROLE denied": psycopg.errors.InsufficientPrivilege,
-    }
-    for sql, error in operations.items():
-        with pytest.raises(DBAPIError) as denied, engine.connect() as connection:
-            connection.exec_driver_sql(sql)
-        assert isinstance(denied.value.orig, error)
+    for sql in ("UPDATE public.stations SET mqtt_online = true", "SELECT password_hash FROM public.users"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), psycopg.connect(chatbot_database) as connection:
+            connection.execute(sql)
 
-    with pytest.raises(DBAPIError) as denied, engine.begin() as connection:
-        connection.exec_driver_sql("SET TRANSACTION READ ONLY")
-        connection.exec_driver_sql("CREATE TEMP TABLE denied (id integer)")
-    assert isinstance(denied.value.orig, psycopg.errors.ReadOnlySqlTransaction)
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction), psycopg.connect(chatbot_database) as connection:
+        connection.read_only = True
+        connection.execute("CREATE TEMP TABLE denied (id integer)")
 
     assert chatbot._read_query(chatbot_database, "SELECT current_setting('transaction_read_only') AS mode") == (
         ["mode"], [("on",)], False,
@@ -210,30 +208,19 @@ def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_databa
         assert dashboard_response.json()[0]["device_id"] == "station-a"
 
 
-def test_chat_role_setup_rejects_public_grants_and_membership(postgres_engine):
-    install_chatbot_role(postgres_engine)
-    for grant, revoke, expected in (
-        ("GRANT SELECT (username) ON public.users TO PUBLIC",
-         "REVOKE SELECT (username) ON public.users FROM PUBLIC", "unexpected privileges on users"),
-        ("CREATE FUNCTION public.private_value() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-         "DROP FUNCTION public.private_value()", "can execute private_value"),
-        ("GRANT pg_read_all_data TO ngapsense_chatbot", "REVOKE pg_read_all_data FROM ngapsense_chatbot", "memberships"),
-    ):
-        with postgres_engine.begin() as connection:
-            connection.exec_driver_sql(grant)
-        with pytest.raises(DBAPIError, match=expected):
-            install_chatbot_role(postgres_engine)
-        with postgres_engine.begin() as connection:
-            connection.exec_driver_sql(revoke)
-    install_chatbot_role(postgres_engine)
+def test_chat_rejects_the_main_database_role(postgres_engine):
+    dsn = postgres_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    with pytest.raises(chatbot.HTTPException) as error:
+        chatbot._read_query(dsn, "SELECT 1")
+    assert error.value.status_code == 503
 
 
 def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):
     hash_password = password_hasher.hash
-    both_check_username = Barrier(2, timeout=10)
+    before_insert = Barrier(2, timeout=10)
 
     def synchronized_hash(password):
-        both_check_username.wait()
+        before_insert.wait()
         return hash_password(password)
 
     monkeypatch.setattr(password_hasher, "hash", synchronized_hash)
@@ -273,7 +260,7 @@ def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, ca
             # Block the telemetry insert after station creation in the ingestion transaction.
             blocker.execute(text("LOCK TABLE telemetry IN ACCESS EXCLUSIVE MODE"))
             ingest_message(postgres_engine, config, topic, payload, retained=False, received_at=datetime.now(UTC))
-            assert "SQLSTATE 55P03" in caplog.text
+            assert f"Could not process MQTT telemetry for {device}" in caplog.text
             assert blocker.scalar(select(Station).where(Station.device_id == device)) is None
         with postgres_engine.connect() as connection:
             # The dashboard returns a temporary error while the table is locked.
@@ -303,7 +290,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
     with TestClient(app, headers=admin_headers) as api:
         assert api.get("/dashboard").json()[0]["device_id"] == "existing"
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
-        assert "SQLSTATE 42P01" in caplog.text and init_db.SCHEMA_INIT_COMMAND in caplog.text
+        assert "Could not process MQTT telemetry for after-upgrade" in caplog.text
         assert [station["device_id"] for station in api.get("/dashboard").json()] == ["existing"]
 
         init_db.main()

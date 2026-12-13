@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from openai import omit
 
 from app import mqtt
 from app.core import config
@@ -58,7 +57,7 @@ def chatbot_inference(monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "https://inference.example.invalid/v1")
     monkeypatch.setenv("LLM_API_KEY", "fixture-llm-key")
     monkeypatch.setenv("LLM_MODEL", "fixture-model")
-    monkeypatch.setenv("CHATBOT_DATABASE_URL", "postgresql+psycopg://ngapsense_chatbot@127.0.0.1/test")
+    monkeypatch.setenv("CHATBOT_DATABASE_URL", "postgresql://ngapsense_chatbot@127.0.0.1/test")
     infer = Mock()
     original_client = chatbot.OpenAI
 
@@ -68,8 +67,6 @@ def chatbot_inference(monkeypatch):
         client = original_client(**options)
 
         def complete(**request):
-            expected_temperature = omit if config.os.environ.get("LLM_TEMPERATURE_ZERO") == "false" else 0
-            assert request["temperature"] == expected_temperature and request["stream"] is False
             assert request["model"] == "fixture-model" and request["max_completion_tokens"] > 0
             content = infer(**request)
             return SimpleNamespace(choices=[SimpleNamespace(

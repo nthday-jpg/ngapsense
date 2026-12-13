@@ -24,49 +24,19 @@ def station_row(station: dict, now: datetime, stale: bool) -> dict:
     }
 
 
-def select_table_station(visible_ids: list[str]) -> None:
-    rows = st.session_state.stations_grid.selection.rows
-    if rows and 0 <= rows[0] < len(visible_ids):
-        st.session_state.selected_station = visible_ids[rows[0]]
-
-
-def render_station_table(
-    stations: dict | None, selected: str | None, now: datetime, loaded_at: str | None, stale: bool,
-) -> None:
+def render_station_table(stations: dict | None, now: datetime, stale: bool) -> None:
     st.subheader("Giám sát trạm quan trắc", anchor="stations")
     st.caption("Bản ghi telemetry gần nhất của mỗi trạm · Giờ Việt Nam (UTC+7). Dấu — biểu thị số đo không khả dụng.")
-    if loaded_at is not None:
-        st.caption(f"Lần tải dashboard gần nhất (UTC+7) · {local_time(loaded_at)}")
     if stations is None:
         return
     if not stations:
         st.info("Chưa có trạm quan trắc." if not stale else "Lần tải cuối chưa có trạm quan trắc.")
         return
 
-    search, filter_col = st.columns([2, 1])
-    query = search.text_input("Tìm theo mã trạm", placeholder="Nhập device_id", key="station_search")
-    connection = filter_col.selectbox("Trạng thái kết nối", ["Tất cả", "Online", "Offline"], key="station_filter")
-    visible_ids = [
-        device_id for device_id, station in stations.items()
-        if query.strip().casefold() in device_id.casefold()
-        and (connection == "Tất cả" or station["online"] == (connection == "Online"))
-    ]
-    st.caption(f"Hiển thị {len(visible_ids)} / {len(stations)} trạm.")
-    if not visible_ids:
-        st.info("Không tìm thấy trạm phù hợp.")
-        return
-
-    table = pd.DataFrame([station_row(stations[device_id], now, stale) for device_id in visible_ids])
+    table = pd.DataFrame([station_row(station, now, stale) for station in stations.values()])
     table = table.astype(dict.fromkeys(MEASUREMENTS.values(), "Float64"))
-    st.caption("Đánh dấu ô bên cạnh mã trạm để xem chi tiết và lịch sử.")
-    selected_rows = [visible_ids.index(selected)] if selected in visible_ids else []
-    # Row indices only refer to this exact filtered list.
-    current = st.session_state.get("stations_grid", {})
-    if current.get("selection", {}).get("rows", []) != selected_rows:
-        st.session_state.stations_grid = {"selection": {"rows": selected_rows}}
     st.dataframe(
-        table, hide_index=True, width="stretch", key="stations_grid",
-        on_select=lambda: select_table_station(visible_ids), selection_mode="single-row",
+        table, hide_index=True, width="stretch",
         placeholder="—", column_config={
             name: st.column_config.NumberColumn(format="%.2f") for name in MEASUREMENTS.values()
         },
