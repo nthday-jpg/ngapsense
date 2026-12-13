@@ -38,8 +38,10 @@ inline void publishCommandAck(PubSubClient &client, const std::string &commandId
   }
 
   const std::string payload = ack.dump();
-  if (!client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
-    Serial.println("MQTT command ACK publish failed");
+  if (client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
+    Serial.printf("MQTT command ACK sent: %s\n", payload.c_str());
+  } else {
+    Serial.printf("MQTT command ACK publish failed: %s\n", payload.c_str());
   }
 }
 
@@ -75,7 +77,9 @@ inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
   const nlohmann::json &action = command["action"];
   const char *error = nullptr;
   if (action == "led_on" || action == "led_off") {
-    setLed(action == "led_on");
+    const bool on = action == "led_on";
+    setLed(on);
+    Serial.println(on ? "LED on" : "LED off");
   } else if (action == "buzzer_beep") {
     publishBuzzerAckIfFinished(client);
     if (!buzzerCommandId.empty()) {

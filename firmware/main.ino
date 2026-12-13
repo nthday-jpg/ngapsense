@@ -79,7 +79,10 @@ void loop() {
           {"uptime_ms", millis()},
       };
       // PubSubClient rejects a payload that cannot fit in its packet buffer.
-      if (!mqttClient.publish(TOPIC_TELEMETRY, telemetry.dump().c_str(), false)) {
+      const std::string payload = telemetry.dump();
+      if (mqttClient.publish(TOPIC_TELEMETRY, payload.c_str(), false)) {
+        Serial.printf("MQTT telemetry sent: %s\n", payload.c_str());
+      } else {
         Serial.println("Telemetry publish failed");
       }
     }
