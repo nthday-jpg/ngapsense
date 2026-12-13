@@ -1,4 +1,4 @@
-"""Preview or clear the NgapSense tables in the configured PostgreSQL database."""
+"""Preview or clear NgapSense monitoring data while preserving user accounts."""
 
 import argparse
 
@@ -7,7 +7,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.live_demo import DEMO_LOCK
 from app.db.session import get_engine
-from app.models.tables import Base
+from app.models.tables import Alert, Station, Telemetry, WaterAlertRule
+
+RESET_TABLES = {Alert.__tablename__, Station.__tablename__, Telemetry.__tablename__, WaterAlertRule.__tablename__}
 
 
 def reset_database(connection: Connection, *, confirm: bool) -> bool:
@@ -17,16 +19,15 @@ def reset_database(connection: Connection, *, confirm: bool) -> bool:
     url = connection.engine.url
     print(f"Target: {url.host}:{url.port or 5432} / {database}.{schema}", flush=True)
 
-    known_tables = Base.metadata.tables.keys()
-    tables = sorted(known_tables & set(inspect(connection).get_table_names(schema=schema)))
+    tables = sorted(RESET_TABLES.intersection(inspect(connection).get_table_names(schema=schema)))
     if not tables:
-        print("No NgapSense tables found in the target schema.")
+        print("No NgapSense monitoring tables found in the target schema.")
         return False
 
     # Qualify each application table so a search-path fallback cannot change the target.
     quote = connection.dialect.identifier_preparer.quote_identifier
     qualified = [f"{quote(schema)}.{quote(name)}" for name in tables]
-    print("A confirmed reset deletes application data, including user accounts and water alert rules.")
+    print("A confirmed reset clears monitoring data and preserves user accounts.")
     if not confirm:
         for name, target in zip(tables, qualified, strict=True):
             count = connection.scalar(text(f"SELECT count(*) FROM {target}"))
@@ -45,7 +46,7 @@ def reset_database(connection: Connection, *, confirm: bool) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--confirm", action="store_true", help="Permanently delete all rows in the NgapSense tables.")
+    parser.add_argument("--confirm", action="store_true", help="Permanently delete monitoring data and keep user accounts.")
     args = parser.parse_args()
 
     try:
@@ -63,7 +64,7 @@ def main() -> None:
         raise SystemExit(str(error)) from None
 
     if deleted:
-        print("NgapSense data cleared. The database and table definitions are ready to reuse.")
+        print("NgapSense monitoring data cleared. User accounts are preserved.")
 
 
 if __name__ == "__main__":

@@ -372,7 +372,8 @@ PostgreSQL và chạy độc lập với broker và SMTP.
 Để xem database và số dòng trước khi reset, chạy
 `uv run --directory backend python -m app.db.reset_db`. Trên database development
 đã kiểm tra và đã dừng các tiến trình ghi, có thể chạy lại với `--confirm` để xóa
-dữ liệu của cả năm bảng ứng dụng, bao gồm tài khoản và ngưỡng cảnh báo.
+dữ liệu trạm, số đo, cảnh báo và ngưỡng cảnh báo. Tài khoản hiện có vẫn đăng nhập
+được bằng cùng tên người dùng và mật khẩu.
 
 ## Thử nghiệm AI tùy chọn
 

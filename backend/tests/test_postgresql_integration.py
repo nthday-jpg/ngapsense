@@ -380,13 +380,17 @@ def test_dashboard_connectivity_and_latest_match_history(postgres_engine, admin_
     assert by_id["last-will"]["reading"]["rain_mm"] == 0
 
 
-def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine):
+def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine, monkeypatch):
     engine = postgres_engine
     now = datetime.now(UTC)
+    credentials = {"username": "test-only", "password": "example-password"}
+    password_hash = password_hasher.hash(credentials["password"])
     with Session(engine) as db, db.begin():
         profiles = load_demo_stations(db, 48)
-        db.add(User(username="test-only", password_hash="test-only"))
+        user = User(username=credentials["username"], password_hash=password_hash)
+        db.add(user)
         db.flush()
+        user_id = user.id
         db.add_all([WaterAlertRule(device_id=profile.device_id, threshold_cm=0) for profile in profiles])
         db.execute(text("CREATE TABLE unrelated (id integer PRIMARY KEY)"))
         db.execute(text("INSERT INTO unrelated VALUES (9)"))
@@ -401,8 +405,8 @@ def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine):
         assert not reset_db.reset_database(connection, confirm=False)
         assert connection.scalar(select(func.count(User.id))) == 1
     output = preview.getvalue()
-    assert all(f"{table}: " in output for table in Base.metadata.tables)
-    assert "user accounts and water alert rules" in output and "unrelated" not in output
+    assert all(f"{table}: " in output for table in ("alerts", "stations", "telemetry", "water_alert_rules"))
+    assert "preserves user accounts" in output and "users:" not in output and "unrelated" not in output
     assert f"{engine.url.database}.public" in output
 
     with engine.begin() as simulator:
@@ -418,8 +422,16 @@ def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine):
     with engine.begin() as connection:
         assert connection.scalar(select(func.count(Telemetry.id))) == 96
         connection.execute(text("DROP TABLE external_fk"))
-        assert reset_db.reset_database(connection, confirm=True)
+
+    monkeypatch.setattr("sys.argv", ["reset_db", "--confirm"])
+    reset_db.main()
+    with engine.connect() as connection:
         assert set(inspect(connection).get_table_names()) == {*Base.metadata.tables, "unrelated"}
-        for table in Base.metadata.tables.values():
-            assert connection.scalar(select(func.count()).select_from(table)) == 0
+        for model in (Alert, Station, Telemetry, WaterAlertRule):
+            assert connection.scalar(select(func.count()).select_from(model)) == 0
+        assert connection.execute(select(User.id, User.username, User.password_hash)).one() == (
+            user_id, credentials["username"], password_hash,
+        )
         assert connection.scalar(text("SELECT id FROM unrelated")) == 9
+    with TestClient(app) as api:
+        assert api.post("/auth/login", json=credentials).status_code == 200
