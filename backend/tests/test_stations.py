@@ -169,15 +169,13 @@ def test_command_times_out_with_only_unmatched_acks(client, command_station, mon
     assert not command_station._pending
 
 
-@pytest.mark.parametrize("connected", [False, True])
-def test_command_handles_mqtt_unavailable(client, command_station, connected):
+def test_command_handles_mqtt_unavailable(client, command_station):
     mqtt_client = command_station.client
-    mqtt_client.is_connected.return_value = connected
     mqtt_client.publish.return_value = SimpleNamespace(rc=MQTT_ERR_NO_CONN)
 
     response = client.post("/stations/live/command", json={"action": "buzzer_beep"})
     assert (response.status_code, response.json()) == (503, {"detail": "MQTT unavailable"})
-    assert mqtt_client.publish.call_count == int(connected)
+    mqtt_client.publish.assert_called_once()
     assert not command_station._pending
 
 

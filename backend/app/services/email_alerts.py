@@ -5,8 +5,12 @@ from email.message import EmailMessage
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
 from app.core.config import SmtpConfig
 from app.core.enums import AlertLevel
+from app.models.tables import User
 from app.services.water_alerts import WaterAlertTransition
 
 logger = logging.getLogger(__name__)
@@ -14,13 +18,14 @@ SMTP_TIMEOUT = 5
 LEVEL_LABELS = {AlertLevel.WATCH: "Theo dõi", AlertLevel.WARNING: "Cảnh báo", AlertLevel.DANGER: "Nguy hiểm"}
 
 
-def send_alert(config: SmtpConfig, alert: WaterAlertTransition) -> None:
+def send_alert(config: SmtpConfig, engine: Engine, alert: WaterAlertTransition) -> None:
+    with Session(engine) as db:
+        recipients = db.scalars(select(User.email).where(User.email != "").distinct()).all()
+    if not recipients:
+        return
+
     level = LEVEL_LABELS[alert.level]
-    message = EmailMessage()
-    message["Subject"] = f"NgậpSense: {level}"
-    message["From"] = config.username
-    message["To"] = config.recipient
-    message.set_content(
+    content = (
         f"Trạm: {alert.device_id}\n"
         f"Mức cảnh báo: {level}\n"
         f"Mực nước: {alert.water_level_cm:g} cm\n"
@@ -30,14 +35,24 @@ def send_alert(config: SmtpConfig, alert: WaterAlertTransition) -> None:
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT) as smtp:
         smtp.starttls(context=ssl.create_default_context())
         smtp.login(config.username, config.password)
-        smtp.send_message(message)
+        for recipient in recipients:
+            try:
+                message = EmailMessage()
+                message["Subject"] = f"NgậpSense: {level}"
+                message["From"] = config.username
+                message["To"] = recipient
+                message.set_content(content)
+                smtp.send_message(message, to_addrs=[recipient])
+            except Exception:
+                logger.warning("Could not send alert to a recipient")
 
 
 class EmailAlerts:
     """Best-effort SMTP delivery off the MQTT network thread."""
 
-    def __init__(self, config: SmtpConfig) -> None:
+    def __init__(self, config: SmtpConfig, engine: Engine) -> None:
         self.config = config
+        self.engine = engine
         self._pending: Queue[WaterAlertTransition] = Queue(maxsize=100)
         self._stop = Event()
         self._worker = Thread(target=self._run, name="smtp-alerts", daemon=True)
@@ -62,7 +77,7 @@ class EmailAlerts:
             except Empty:
                 continue
             try:
-                send_alert(self.config, alert)
+                send_alert(self.config, self.engine, alert)
             except Exception as error:
                 # SMTP replies and errors may include credentials or addresses.
                 logger.warning("Could not email alert for %s (%s)", alert.device_id, type(error).__name__)

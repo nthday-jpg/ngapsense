@@ -1,5 +1,5 @@
 DATA_SNAPSHOTS = {"dashboard_data", "alerts_data", "history_snapshot", "water_alert_snapshot"}
-SESSION_KEYS = DATA_SNAPSHOTS | {"access_token", "username"}
+SESSION_KEYS = DATA_SNAPSHOTS | {"access_token", "username", "email"}
 
 
 def button(app, label):
@@ -16,6 +16,7 @@ def test_registration_and_login_gate_dashboard_until_authenticated(dashboard_ses
     app, _, requests = dashboard_session
     app.run()
     assert not app.exception and not app.dataframe and requests == []
+    assert [item.key for item in app.text_input] == ["auth_username", "auth_password"]
 
     app.radio(key="auth_view").set_value("Đăng ký").run()
     for confirmation in ("different-password", "valid-password"):
@@ -23,6 +24,7 @@ def test_registration_and_login_gate_dashboard_until_authenticated(dashboard_ses
         app.text_input(key="auth_password").set_value("valid-password")
         app.text_input(key="auth_confirmation").set_value(confirmation)
         app.text_input(key="auth_registration_key").set_value("test-key")
+        app.text_input(key="auth_email").set_value("admin@example.com")
         button(app, "Đăng ký").click().run()
         assert not app.exception and not app.dataframe
         assert not app.session_state["auth_password"]
@@ -43,9 +45,23 @@ def test_registration_and_login_gate_dashboard_until_authenticated(dashboard_ses
     login(app)
     assert not app.exception and app.dataframe
     assert app.session_state["username"] == "admin"
+    assert app.session_state["email"] == "admin@example.com"
     assert app.session_state["access_token"]
     assert "auth_password" not in app.session_state
     assert [request.path for request in requests[:4]] == ["/auth/register", "/auth/login", "/auth/login", "/dashboard"]
+
+
+def test_account_saves_and_clears_email_without_refetch(dashboard):
+    app, state, requests = dashboard
+    app.run()
+    for email in ("new@example.com", ""):
+        requests.clear()
+        next(item for item in app.text_input if item.label == "Email mới").set_value(email)
+        button(app, "Lưu email").click().run()
+        assert not app.exception
+        assert app.session_state["email"] == state["emails"]["admin"] == email
+        assert any(item.value == f"Email đang sử dụng: {email or 'Chưa cập nhật'}" for item in app.text)
+        assert [request.path for request in requests] == ["/auth/email"]
 
 
 def test_logout_clears_session_and_reloads_data_for_next_account(dashboard):

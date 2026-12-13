@@ -73,18 +73,21 @@ def get_json(
         raise ApiError("connection") from None
 
 
-def register(username: str, password: str, registration_key: str) -> None:
+def register(username: str, password: str, registration_key: str, email: str) -> None:
     get_json(
         "/auth/register", method="POST", authenticated=False,
-        body={"username": username, "password": password, "registration_key": registration_key},
+        body={"username": username, "password": password, "registration_key": registration_key, "email": email},
     )
 
 
-def login(username: str, password: str) -> str:
-    response = get_json(
+def login(username: str, password: str) -> dict[str, str]:
+    return get_json(
         "/auth/login", method="POST", authenticated=False, body={"username": username, "password": password},
     )
-    return response["access_token"]
+
+
+def save_email(email: str) -> str:
+    return get_json("/auth/email", method="PUT", body={"email": email})["email"]
 
 
 def station_path(device_id: str, resource: str) -> str:

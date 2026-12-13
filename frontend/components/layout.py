@@ -62,7 +62,7 @@ def render_device_control(device_id: str | None, unavailable: str | None) -> Non
     )
     for slot, label, action, success in controls:
         clicked = slot.button(label, key=action, disabled=unavailable is not None, width="stretch")
-        if not clicked or device_id is None or unavailable is not None:
+        if not clicked or device_id is None:
             continue
         try:
             with st.spinner("Đang gửi lệnh và chờ ESP32 xác nhận…"):
@@ -88,6 +88,16 @@ def render_extensions(stations: dict, selected: str | None, *, stale: bool) -> N
             render_device_control(selected, control_unavailable_reason(stations.get(selected), stale))
         with account.container(border=True, key="account_panel"):
             st.subheader("Tài khoản", anchor="accounts")
+            with st.form("account_email", clear_on_submit=True):
+                email = st.text_input("Email mới", help="Để trống rồi lưu để xóa email.")
+                if st.form_submit_button("Lưu email"):
+                    try:
+                        st.session_state.email = api.save_email(email)
+                    except api.ApiError as error:
+                        st.error(error.user_message)
+                    else:
+                        st.success("Đã lưu email.")
+            st.text(f"Email đang sử dụng: {st.session_state.get('email') or 'Chưa cập nhật'}")
             st.button("Đăng xuất", key="logout", on_click=api.clear_session)
 
     render_chatbot()

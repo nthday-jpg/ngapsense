@@ -65,7 +65,7 @@ def dashboard_session(api, monkeypatch):
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
         "commands": [], "command_result": {"result": "success"},
-        "chat_requests": [],
+        "chat_requests": [], "emails": {"admin": ""},
     }
     requests = []
 
@@ -95,7 +95,11 @@ def dashboard_session(api, monkeypatch):
 
         if url.path == "/auth/register":
             payload = json.loads(request.data)
-            assert payload == {"username": "admin", "password": "valid-password", "registration_key": "test-key"}
+            assert payload == {
+                "username": "admin", "password": "valid-password", "registration_key": "test-key",
+                "email": "admin@example.com",
+            }
+            state["emails"][payload["username"]] = payload["email"]
             body = {"username": payload["username"]}
         elif url.path == "/auth/login":
             payload = json.loads(request.data)
@@ -103,7 +107,12 @@ def dashboard_session(api, monkeypatch):
             if payload["password"] != "valid-password":
                 raise HTTPError(request.full_url, 401, "", {}, BytesIO())
             token = TEST_TOKEN if payload["username"] == "admin" else "other-test-token"
-            body = {"access_token": token, "token_type": "bearer"}
+            body = {"access_token": token, "token_type": "bearer", "email": state["emails"].get(payload["username"], "")}
+        elif url.path == "/auth/email":
+            assert request.get_method() == "PUT"
+            body = json.loads(request.data)
+            assert set(body) == {"email"}
+            state["emails"]["admin"] = body["email"]
         elif url.path == "/dashboard":
             body = []
             for station in state["stations"]:
@@ -124,7 +133,7 @@ def dashboard_session(api, monkeypatch):
             if endpoint == "water-alert":
                 if request.get_method() == "PUT":
                     state["water_alerts"][device] = json.loads(request.data)
-                defaults = {"watch_cm": 10, "warning_cm": 30, "danger_cm": 45}
+                defaults = {"watch_cm": 10.0, "warning_cm": 30.0, "danger_cm": 45.0}
                 body = state["water_alerts"].get(device, defaults) | {"current_level": 0}
             elif endpoint == "command":
                 assert request.get_method() == "POST" and timeout > 3
@@ -153,4 +162,5 @@ def dashboard(dashboard_session):
     app, _, _ = dashboard_session
     app.session_state["access_token"] = TEST_TOKEN
     app.session_state["username"] = "admin"
+    app.session_state["email"] = ""
     return dashboard_session

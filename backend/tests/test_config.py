@@ -60,14 +60,13 @@ def test_mqtt_defaults_match_wokwi_without_env():
     assert config.get_mqtt_config() == config.MqttConfig()
 
 
-def test_smtp_configuration_uses_all_three_settings(monkeypatch):
+def test_smtp_configuration_uses_sender_credentials(monkeypatch):
     assert config.get_smtp_config() is None
     monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
-    monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
     assert config.get_smtp_config() is None
-    monkeypatch.setenv("SMTP_TO", "recipient@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
     settings = config.get_smtp_config()
-    assert settings == config.SmtpConfig("sender@gmail.com", "test-secret", "recipient@example.com")
+    assert settings == config.SmtpConfig("sender@gmail.com", "test-secret")
     assert "test-secret" not in repr(settings)
 
 

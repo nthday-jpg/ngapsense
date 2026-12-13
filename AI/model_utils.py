@@ -20,8 +20,5 @@ def save_model(model, path=MODEL_PATH):
 
 def load_model(path=MODEL_PATH):
     """Load a model bundle saved by save_model()."""
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Model file not found: {path}")
     bundle = joblib.load(path)
     return bundle["model"], bundle["feature_columns"]

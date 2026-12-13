@@ -15,8 +15,9 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, mqtt
 from app.db import session
-from app.models.tables import Alert, Base, Station, WaterAlertRule
+from app.models.tables import Alert, Base, Station, User, WaterAlertRule
 from app.services import email_alerts
+from app.services.water_alerts import WaterAlertTransition
 
 PATH = "/stations/device-1/water-alert"
 ALERTS = "/alerts"
@@ -28,7 +29,7 @@ def live_api(monkeypatch):
     for name, value in {
         "MQTT_HOST": "127.0.0.1",
         "SMTP_USERNAME": "sender@gmail.com",
-        "SMTP_PASSWORD": "test-secret", "SMTP_TO": "recipient@example.com",
+        "SMTP_PASSWORD": "test-secret",
     }.items():
         monkeypatch.setenv(name, value)
 
@@ -48,10 +49,10 @@ def live_api(monkeypatch):
     client.publish.return_value.rc = mqtt.mqtt.MQTT_ERR_SUCCESS
     monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
 
-    def publish(level, *, device="device-1", retained=False):
+    def publish(level, *, device="device-1", retained=False, **fields):
         message = SimpleNamespace(
             topic=f"ngapsense/{device}/telemetry", retain=retained,
-            payload=json.dumps(dict(device_id=device, water_level=level, rain_mm=0, rain_rate=0)).encode(),
+            payload=json.dumps(dict(water_level=level, rain_mm=0, rain_rate=0, **fields)).encode(),
         )
         client.on_message(client, None, message)
 
@@ -64,11 +65,18 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
     smtp = mailer.return_value.__enter__.return_value
     sent = Event()
     committed = []
+    with Session(engine) as db, db.begin():
+        db.add_all([
+            User(username=str(index), email=email, password_hash="unused")
+            for index, email in enumerate(("first@example.com", "second@example.com", "second@example.com", ""))
+        ])
 
-    def observe_committed(_message):
+    def observe_committed(message, *, to_addrs):
+        assert to_addrs == [str(message["To"])]
         with Session(engine) as db:
             committed.append(list(db.scalars(select(Alert.water_level).order_by(Alert.id))))
-        sent.set()
+        if len(committed) % 2 == 0:
+            sent.set()
 
     smtp.send_message.side_effect = observe_committed
     monkeypatch.setattr(email_alerts.smtplib, "SMTP", mailer)
@@ -85,28 +93,62 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
         publish(35)
         assert sent.wait(3)
         msg = smtp.send_message.call_args.args[0]
-        assert msg["From"] == "sender@gmail.com" and msg["To"] == "recipient@example.com"
+        assert msg["From"] == "sender@gmail.com"
+        assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list} == {
+            "first@example.com", "second@example.com",
+        }
         assert "Mực nước: 35 cm" in msg.get_content()
         assert "Ngưỡng tương ứng: 35 cm" in msg.get_content()
         assert "Cảnh báo" in msg["Subject"]
         assert "Trạm: device-1" in msg.get_content() and "UTC" in msg.get_content()
         smtp.login.assert_called_once_with("sender@gmail.com", "test-secret")
-        assert [call[0] for call in smtp.mock_calls] == ["starttls", "login", "send_message"]
+        assert [call[0] for call in smtp.mock_calls] == ["starttls", "login", "send_message", "send_message"]
         tls = smtp.starttls.call_args.kwargs["context"]
         assert tls.verify_mode == ssl.CERT_REQUIRED and tls.check_hostname
         mailer.assert_called_once_with("smtp.gmail.com", 587, timeout=5)
         sent.clear()
+        assert api.put("/auth/email", json={"email": "new@example.com"}).status_code == 200
 
         publish(None)
         publish(36)
         publish(34)
         publish(45)
         assert sent.wait(3)
-        assert smtp.send_message.call_count == 2
-        assert committed == [[35], [35, 45]]
+        assert smtp.send_message.call_count == 4
+        assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list[2:]} == {
+            "new@example.com", "second@example.com",
+        }
+        assert committed == [[35], [35], [35, 45], [35, 45]]
         alerts = api.get(ALERTS).json()
         assert [(item["level"], item["water_level"]) for item in alerts] == [("danger", 45), ("warning", 35)]
     assert mailer.return_value.__exit__.call_count == 2
+
+
+def test_email_skips_bad_recipients_and_does_not_connect_for_empty_list(live_api, monkeypatch, caplog):
+    engine, _ = live_api
+    alert = WaterAlertTransition("device-1", "danger", 46, datetime.now(UTC), 45)
+    config = email_alerts.SmtpConfig("sender@gmail.com", "test-secret")
+    mailer = MagicMock()
+    smtp = mailer.return_value.__enter__.return_value
+    monkeypatch.setattr(email_alerts.smtplib, "SMTP", mailer)
+
+    email_alerts.send_alert(config, engine, alert)
+    mailer.assert_not_called()
+
+    with Session(engine) as db, db.begin():
+        db.add_all([
+            User(username=str(index), email=email, password_hash="unused")
+            for index, email in enumerate(("bad\nheader@example.com", "first@example.com", "second@example.com"))
+        ])
+    smtp.send_message.side_effect = [email_alerts.smtplib.SMTPRecipientsRefused({"private-address@example.com": (550, "")}), None]
+    email_alerts.send_alert(config, engine, alert)
+    mailer.assert_called_once()
+    smtp.login.assert_called_once()
+    assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list} == {
+        "first@example.com", "second@example.com",
+    }
+    assert "Could not send alert to a recipient" in caplog.text
+    assert "private-address@example.com" not in caplog.text
 
 
 def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeypatch, admin_headers):
@@ -147,7 +189,7 @@ def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeyp
 
 def test_defaults_and_threshold_edits_apply_per_station_on_next_reading(live_api, monkeypatch, admin_headers):
     engine, publish = live_api
-    for key in ("SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_TO"):
+    for key in ("SMTP_USERNAME", "SMTP_PASSWORD"):
         monkeypatch.delenv(key)
     worker = Mock()
     monkeypatch.setattr(main, "EmailAlerts", worker)
@@ -208,13 +250,16 @@ def test_level_changes_and_manual_overrides_share_the_command_topic(live_api, mo
             publish(water)
         assert api.post("/stations/device-1/command", json={"action": "led_off"}).json()["result"] == "success"
         publish(40)
-        publish(45)
+        publish(45, boot=True)
         assert api.post("/stations/device-1/command", json={"action": "buzzer_stop"}).json()["result"] == "success"
-        for water in (50, None, 35, 5, 45):
+        publish(50)
+        publish(None, boot=True)
+        publish(50, boot=True)
+        for water in (50, 35, 5, 45):
             publish(water)
         publish(45, device="demo-esp32-test")
 
-        assert published == ["watch", "warning", "led_off", "danger", "buzzer_stop", "warning", "normal", "danger"]
+        assert published == ["watch", "warning", "led_off", "danger", "buzzer_stop", "danger", "warning", "normal", "danger"]
         assert [(call.args[0].level, call.args[0].crossed_threshold_cm) for call in enqueue.call_args_list] == [
             ("watch", 10), ("warning", 30), ("danger", 45), ("danger", 45),
         ]
@@ -226,8 +271,8 @@ def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monk
     sent = Event()
     delivery = Mock(side_effect=[OSError("private SMTP reply"), None])
 
-    def deliver(config, alert):
-        delivery(config, alert)
+    def deliver(config, engine, alert):
+        delivery(config, engine, alert)
         sent.set()
 
     monkeypatch.setattr(email_alerts, "send_alert", deliver)

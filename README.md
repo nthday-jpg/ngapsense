@@ -20,7 +20,7 @@ Các biến môi trường tiến trình được ưu tiên.
 | `CHATBOT_DATABASE_URL` | URL kết nối trực tiếp của role `ngapsense_chatbot`, dùng scheme `postgresql://`. |
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
-| `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TO` | Tùy chọn. Điền đủ địa chỉ tài khoản Gmail, Google App Password và địa chỉ nhận để bật gửi email. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | Tùy chọn. Điền địa chỉ Gmail gửi thư và Google App Password để bật gửi email. |
 | `API_BASE_URL` | Địa chỉ FastAPI cho Streamlit, mặc định `http://127.0.0.1:8000`. |
 
 Chạy lệnh sau hai lần để tạo hai giá trị ngẫu nhiên khác nhau. Điền mỗi giá trị vào
@@ -40,6 +40,8 @@ pool 5 giây, mỗi câu SQL 5 giây và đợi khóa 2 giây.
 uv sync --locked
 uv run --directory backend python -m app.db.init_db
 ```
+
+Với database đã có tài khoản, chạy [migration email](#thêm-email-cho-tài-khoản) trước khi cập nhật FastAPI.
 
 Chạy mỗi tiến trình trong một terminal riêng ở thư mục gốc.
 
@@ -66,16 +68,20 @@ luyện trên dữ liệu mô phỏng; kết quả chỉ để tham khảo và k
 
 1. Trong Streamlit, chọn **Đăng ký** để tạo tài khoản đầu tiên. Nhập username từ 1 đến 64
    ký tự, mật khẩu ít nhất 8 ký tự, xác nhận mật khẩu và nhập `REGISTRATION_KEY` đã cấu hình.
+   Có thể điền **Email nhận cảnh báo (không bắt buộc)**.
    FastAPI lưu bản băm Argon2id trong bảng `users`. Mỗi tài khoản có đầy đủ quyền sử dụng.
-2. Chọn **Đăng nhập** bằng tài khoản vừa tạo. Streamlit lưu JWT và username trong phiên
-   hiện tại rồi mở dashboard.
-3. Trong mục **Tài khoản**, nhấn **Đăng xuất** để xóa thông tin đăng nhập và dữ liệu theo
+2. Chọn **Đăng nhập** bằng username và mật khẩu. Streamlit lưu JWT, username và email
+   trong phiên hiện tại rồi mở dashboard.
+3. Mục **Tài khoản** hiển thị email đang sử dụng. Nhập email mới rồi bấm **Lưu email**.
+   Để trống ô và lưu để ngừng nhận thư ở địa chỉ cũ, nếu địa chỉ đó chưa được tài khoản khác sử dụng.
+4. Nhấn **Đăng xuất** để xóa thông tin đăng nhập và dữ liệu theo
    dõi đã lưu trong phiên. Khi API nghiệp vụ trả `401`, Streamlit cũng xóa phiên và yêu cầu
    đăng nhập lại.
 
 JWT được ký bằng HS256, có hiệu lực 60 phút và được xác minh theo cơ chế stateless.
-JWT đã cấp vẫn có thể dùng trực tiếp tới khi hết hạn, kể cả sau khi đăng xuất hoặc xóa
-tài khoản. MVP không có thu hồi token trước hạn, refresh token hay phân quyền theo vai trò.
+JWT đã cấp vẫn có thể dùng trực tiếp cho API nghiệp vụ tới khi hết hạn, kể cả
+sau khi đăng xuất hoặc xóa tài khoản. MVP không có thu hồi token trước hạn,
+refresh token hay phân quyền theo vai trò.
 
 ## Chatbot truy vấn thông tin
 
@@ -160,10 +166,10 @@ riêng giúp giảm trùng topic. Publisher khác vẫn có thể giả mạo st
 
 | Topic dưới `{root}/{device_id}/` | Payload và cách gửi |
 | --- | --- |
-| `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `rssi` (dBm), `uptime_ms`. QoS 0, gửi mỗi 5 giây khi có kết nối, không retain. |
+| `telemetry` | JSON với `water_level` (cm), `rain_mm` (mm tích lũy từ khi khởi động), `rain_rate` (mm/h theo cửa sổ 60 giây), và tùy chọn `rssi` (dBm), `uptime_ms`, `boot`. QoS 0, gửi mỗi 5 giây khi có kết nối, không retain. |
 | `status` | `{"online":true}` lúc kết nối và mỗi 30 giây, retain, QoS 0. Last Will là `{"online":false}`, retain, QoS 1. |
 | `cmd` | Lệnh JSON thủ công hoặc đặt mức cảnh báo, QoS 0, `retain=false`. |
-| `cmd/ack` | Kết quả thực thi lệnh, QoS 0, `retain=false`. |
+| `cmd/ack` | Kết quả thực thi lệnh thủ công, QoS 0, `retain=false`. |
 
 Ví dụ telemetry với nước không khả dụng và hai số đo mưa bằng 0.
 
@@ -177,6 +183,8 @@ mưa cùng có giá trị hoặc cùng null, và bản ghi có ít nhất một 
 HC-SR04 cho `null` khi thiếu echo hoặc khoảng cách ngoài phạm vi. Mỗi lần nhấn nút
 mưa được tính 0.2794 mm. Giữ nút chỉ tính một lần. Firmware mô phỏng luôn gửi
 cặp số đo mưa, bằng 0 lúc khởi động chưa có lần nhấn nào.
+ESP32 gửi `"boot":true` trong bản telemetry đầu tiên có mực nước hợp lệ mà
+MQTT publish thành công. Khi chỉ kết nối mạng lại, firmware giữ cờ đã gửi.
 
 Paho tự reconnect và subscribe lại telemetry, status và ACK trong một batch. Online
 status mới gia hạn heartbeat 90 giây. Bản online retained được phát lại và
@@ -206,7 +214,7 @@ thái theo lệnh MQTT. Để xem telemetry và trạng thái của một trạm
 ### Lệnh điều khiển
 
 Publisher gửi vào `ngapsense/{device_id}/cmd` với QoS 0 và `retain=false`. Payload là một
-đối tượng JSON UTF-8 tối đa 256 byte. Dùng UUID riêng làm `command_id` cho mỗi
+đối tượng JSON UTF-8 nằm trong giới hạn bộ đệm MQTT. Dùng UUID riêng làm `command_id` cho mỗi
 lệnh để đối chiếu ACK. Firmware chấp nhận ID là chuỗi dài 1–64 byte sau khi
 giải mã JSON.
 
@@ -222,7 +230,7 @@ giải mã JSON.
 | `buzzer_beep` | Phát âm 2 kHz trong 500 ms, ACK sau khi buzzer đã tắt. |
 | `buzzer_stop` | Dừng beep hiện tại và hủy chế độ phát định kỳ. |
 
-Mỗi lần chuyển mức gửi một lệnh tự động trên cùng topic. Trường `level` nhận
+Mỗi lần chuyển mức hoặc khôi phục sau reboot gửi một lệnh tự động trên cùng topic. Trường `level` nhận
 `normal`, `watch`, `warning` hoặc `danger`.
 
 ```json
@@ -246,11 +254,10 @@ Firmware publish JSON kết quả vào `ngapsense/{device_id}/cmd/ack`.
 | Mã `error` | Ý nghĩa |
 | --- | --- |
 | `invalid_action` | `action` thiếu, sai kiểu hoặc không được hỗ trợ. |
-| `invalid_level` | `set_alert_level` thiếu `level` hoặc nhận giá trị không hợp lệ. |
 | `buzzer_interrupted` | Một beep thủ công đang chạy bị lệnh mới thay thế. |
 | `buzzer_unavailable` | Firmware không thể khởi tạo, bật hoặc tắt PWM cho buzzer. |
 
-Firmware bỏ qua payload quá dài, JSON hỏng, JSON không phải đối tượng và lệnh có
+Firmware bỏ qua JSON hỏng, JSON không phải đối tượng và lệnh có
 `command_id` không hợp lệ. Lệnh và ACK đều dùng QoS 0 nên có thể mất khi kết nối gián đoạn.
 
 ### Thử lệnh bằng MQTT client
@@ -299,17 +306,23 @@ telemetry sau mỗi lần đổi khoảng cách và đối chiếu mực nước
    lần lượt nhấp nháy rồi tắt, servo giữ vị trí và bảng cảnh báo chỉ ghi ba lần tăng mức.
 4. Từ Normal, chỉnh trực tiếp về 50 cm. Kiểm tra chỉ có thêm một sự kiện Danger
    và một bản tin `set_alert_level` với `level: "danger"` trên topic `cmd`.
-   Chỉnh lại 65 cm và kiểm tra tại Warning buzzer không phát thêm sau 5 giây.
+5. Đặt `"distance":"50"` trong `attrs` của HC-SR04 ở `diagram.json` rồi khởi
+   động lại Wokwi với cùng `DEVICE_ID`. Số đo đầu tiên vẫn ở Danger. Serial Monitor
+   hiển thị `"boot":true` ở mẫu nước hợp lệ đầu tiên. LED, buzzer và servo trở về
+   chế độ Danger sau một lệnh tự động. Số sự kiện Danger trong **Cảnh báo gần đây**
+   giữ nguyên. Các mẫu tiếp theo cùng mức giữ nguyên cả chế độ điều khiển hiện tại.
+   [Thuộc tính HC-SR04 trong Wokwi](https://docs.wokwi.com/parts/wokwi-hc-sr04#attributes)
 
 ## REST và lưu trữ
 
-OpenAPI ở `/docs`. Hai endpoint xác thực nhận JSON và có thể gọi trực tiếp. Các endpoint
-nghiệp vụ trong bảng bên dưới yêu cầu `Authorization: Bearer <access_token>`.
+OpenAPI ở `/docs`. Các endpoint nghiệp vụ và `PUT /auth/email` yêu cầu
+`Authorization: Bearer <access_token>`.
 
 | Endpoint xác thực | Request và kết quả |
 | --- | --- |
-| `POST /auth/register` | Nhận `username`, `password`, `registration_key`. Trả `201` và `username` nếu thành công, `403` nếu mã sai hoặc `409` nếu username đã có. |
-| `POST /auth/login` | Nhận `username`, `password`. Trả `access_token` và `token_type` là `bearer`, hoặc `401` nếu thông tin không đúng. |
+| `POST /auth/register` | Nhận `username`, `password`, `registration_key` và `email` tùy chọn. Trả `201` và `username` nếu thành công, `403` nếu mã sai hoặc `409` nếu username đã có. |
+| `POST /auth/login` | Nhận `username`, `password`. Trả `access_token`, `token_type` là `bearer` và `email`, hoặc `401` nếu thông tin không đúng. |
+| `PUT /auth/email` | Nhận và trả `{"email":"…"}`. Chấp nhận chuỗi rỗng. Chỉ cập nhật tài khoản xác định bởi JWT. |
 
 Ví dụ thử API bằng PowerShell sau khi đã đăng ký tài khoản.
 
@@ -378,7 +391,7 @@ hợp lệ, bỏ qua khoảng trống và lần reset, nên tổng có thể th�
 | `telemetry` | `id`, `device_id`, `timestamp`, `water_level`, `rain_mm`, `rain_rate`, `rssi`, `uptime_ms` |
 | `alerts` | `id`, `device_id`, `level`, `water_level`, `timestamp` |
 | `water_alert_rules` | `device_id`, `watch_cm`, `warning_cm`, `danger_cm`, `current_level` |
-| `users` | `id`, `username`, `password_hash` |
+| `users` | `id`, `username`, `password_hash`, `email` |
 
 `init_db` dùng `create_all()` để tạo bảng thiếu. Các cột metadata nullable trong
 schema PostgreSQL cũ có thể giữ nguyên. Ứng dụng đọc và ghi qua các cột trong
@@ -397,16 +410,47 @@ giá trị hữu hạn thỏa `0 < watch_cm < warning_cm < danger_cm` rồi lưu
 
 Telemetry và mức hiện tại commit trong cùng transaction, kèm một sự kiện ở mức
 đích khi mức tăng. Mẫu null giữ nguyên mức. Sau commit, mỗi lần đổi mức gửi một
-lệnh, kể cả khi giảm mức. Email worker chỉ nhận sự kiện tăng mức. Email ghi mã trạm,
-mức, mực nước, ngưỡng tương ứng và thời điểm, qua Gmail STARTTLS
-`smtp.gmail.com:587` với xác minh chứng chỉ.
+lệnh, kể cả khi giảm mức. Lệnh thủ công có hiệu lực trong cùng mức. Nếu mẫu
+`boot:true` có mực nước hợp lệ cùng mức đã lưu, backend gửi lại chế độ hiện tại
+và chỉ ghi telemetry. Nếu mẫu đó đổi mức, backend xử lý như một lần chuyển mức.
 
-MVP dùng QoS 0 và chỉ gửi lệnh tại thời điểm chuyển mức. Mất kết nối hoặc khởi
-động lại ESP32 có thể khiến thiết bị và mức đã lưu lệch nhau đến lần chuyển
-mức tiếp theo hoặc một thao tác thủ công. Số đo dao động qua ngưỡng có thể tạo
-nhiều lần đổi mức. Queue email nằm trong bộ nhớ và có thể mất khi tiến trình dừng.
+### Email cảnh báo
+
+Email worker đọc các địa chỉ khác rỗng, loại trùng và đóng phiên PostgreSQL trước
+khi kết nối Gmail qua STARTTLS (`smtp.gmail.com:587`). Mỗi sự kiện tăng mức dùng
+một phiên SMTP và gửi riêng từng địa chỉ. Nội dung plain text gồm mã trạm, mức,
+mực nước, ngưỡng và thời điểm UTC. Sự kiện sau dùng email hiện có lúc worker đọc
+database. Live demo chỉ lưu sự kiện.
+
+Bật xác minh 2 bước cho tài khoản Gmail gửi thư và tạo App Password. Điền Gmail
+vào `SMTP_USERNAME` và App Password vào `SMTP_PASSWORD` trên môi trường FastAPI.
+[Hướng dẫn App Password của Google](https://support.google.com/accounts/answer/185833)
+
+Render Free Web Service chặn cổng SMTP 587. Nếu dùng gói này cho FastAPI, có thể
+chạy một backend demo từ máy local với database thử nghiệm và cùng cấu hình
+broker/root với Wokwi. [Giới hạn Render Free](https://render.com/docs/free)
+
+MVP chấp nhận khả năng mất thư khi địa chỉ sai, SMTP lỗi, hàng đợi RAM đầy hoặc
+tiến trình dừng. MQTT QoS 0 có thể làm mất mẫu boot hoặc lệnh. Nước dao động qua
+ngưỡng có thể tạo nhiều sự kiện tăng mức liên tiếp.
 
 ### Migration PostgreSQL trên Render
+
+#### Thêm email cho tài khoản
+
+Với database Render đã có bảng `public.users` và chưa có cột `email`, chạy lệnh
+sau một lần trước khi cập nhật backend. Từ máy local, mở `psql` với **External
+Database URL**, `sslmode=require` và tài khoản có quyền sửa bảng.
+
+```sql
+ALTER TABLE public.users
+ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+```
+
+Các tài khoản hiện có giữ nguyên ID, username và mật khẩu, với email mặc định rỗng.
+Với database mới, `init_db` tạo sẵn cột này.
+
+#### Nâng cấp từ ngưỡng đơn
 
 Áp dụng một lần cho database đã có `water_alert_rules` với `threshold_cm` và
 `above_threshold`. Với database mới, dùng `init_db` để tạo schema hiện tại.

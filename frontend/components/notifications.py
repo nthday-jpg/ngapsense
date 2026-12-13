@@ -21,9 +21,9 @@ def render_water_alert(device_id: str | None) -> None:
         settings = snapshot[1]
 
     with st.form(f"water_alert_form_{device_id}"):
-        watch = st.number_input("Ngưỡng theo dõi (cm)", value=float(settings["watch_cm"]))
-        warning = st.number_input("Ngưỡng cảnh báo (cm)", value=float(settings["warning_cm"]))
-        danger = st.number_input("Ngưỡng nguy hiểm (cm)", value=float(settings["danger_cm"]))
+        watch = st.number_input("Ngưỡng theo dõi (cm)", value=settings["watch_cm"])
+        warning = st.number_input("Ngưỡng cảnh báo (cm)", value=settings["warning_cm"])
+        danger = st.number_input("Ngưỡng nguy hiểm (cm)", value=settings["danger_cm"])
         submit = st.form_submit_button("Lưu ngưỡng")
         restore = st.form_submit_button("Khôi phục mặc định")
     if submit or restore:

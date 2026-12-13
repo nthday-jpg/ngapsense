@@ -1,4 +1,3 @@
-import json
 import logging
 import re
 from datetime import datetime
@@ -11,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import DEMO_PREFIX, MqttConfig
 from app.models.tables import Station, Telemetry
 from app.schemas.stations import StatusPayload
-from app.schemas.telemetry import TelemetryData
+from app.schemas.telemetry import TelemetryPayload
 from app.services.water_alerts import WaterAlertTransition, evaluate_readings
 
 logger = logging.getLogger(__name__)
@@ -42,15 +41,14 @@ def ingest_message(
         station = insert(Station).values(device_id=device_id)
         with Session(engine) as db, db.begin():
             if kind == "telemetry":
-                data = json.loads(raw_payload)
-                if not isinstance(data, dict):
-                    raise ValueError("Expected a telemetry object")
-                payload = TelemetryData.model_validate(data | {"device_id": device_id, "timestamp": received_at})
+                payload = TelemetryPayload.model_validate_json(raw_payload)
                 db.execute(station.on_conflict_do_nothing(index_elements=[Station.device_id]))
-                db.add(Telemetry(**payload.model_dump()))
+                db.add(Telemetry(device_id=device_id, timestamp=received_at, **payload.model_dump(exclude={"boot"})))
                 if payload.water_level is None:
                     return None
-                return evaluate_readings(db, {device_id: payload.water_level}, received_at).get(device_id)
+                return evaluate_readings(
+                    db, {device_id: payload.water_level}, received_at, reapply_unchanged=payload.boot,
+                ).get(device_id)
 
             status = StatusPayload.model_validate_json(raw_payload)
             if status.online and retained:
@@ -62,6 +60,6 @@ def ingest_message(
                 db.execute(station.values(**update).on_conflict_do_update(
                     index_elements=[Station.device_id], set_=update,
                 ))
-    except (ValueError, RecursionError, SQLAlchemyError) as error:
+    except (ValueError, SQLAlchemyError) as error:
         logger.warning("Could not process MQTT %s for %s (%s)", kind, device_id, type(error).__name__)
     return None

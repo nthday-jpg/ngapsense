@@ -175,7 +175,11 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
 
 
 def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
-    for sql in ("UPDATE public.stations SET mqtt_online = true", "SELECT password_hash FROM public.users"):
+    for sql in (
+        "UPDATE public.stations SET mqtt_online = true",
+        "SELECT password_hash FROM public.users",
+        "SELECT email FROM public.users",
+    ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege), psycopg.connect(chatbot_database) as connection:
             connection.execute(sql)
 
@@ -300,6 +304,10 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
         ]
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert [station["current_level"] for station in api.get("/dashboard").json()] == [1, 0]
+        path = "/stations/after-upgrade/water-alert"
+        assert api.put(path, json={"watch_cm": 20, "warning_cm": 20, "danger_cm": 45}).status_code == 422
+        edited = {"watch_cm": 15, "warning_cm": 25, "danger_cm": 50}
+        assert api.put(path, json=edited).json() == edited | {"current_level": 1}
 
 
 def test_init_creates_current_station_columns(empty_postgres_engine):
@@ -310,6 +318,29 @@ def test_init_creates_current_station_columns(empty_postgres_engine):
         "device_id", "mqtt_online", "last_heartbeat_at",
     }
     assert next(column["type"].timezone for column in schema.get_columns("telemetry") if column["name"] == "timestamp")
+
+
+def test_email_migration_preserves_existing_login_and_blocks_chatbot(postgres_engine):
+    password = "existing-password"
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE public.users DROP COLUMN email")
+        user_id = connection.scalar(text(
+            "INSERT INTO public.users (username, password_hash) VALUES ('existing', :hash) RETURNING id"
+        ), {"hash": password_hasher.hash(password)})
+    install_chatbot_role(postgres_engine)
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''")
+        assert connection.scalar(text(
+            "SELECT has_column_privilege('ngapsense_chatbot', 'public.users', 'email', 'SELECT')"
+        )) is False
+
+    with TestClient(app) as api:
+        login = api.post("/auth/login", json={"username": "existing", "password": password})
+        assert login.status_code == 200 and login.json()["email"] == ""
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        assert api.put("/auth/email", headers=headers, json={"email": "new@example.com"}).status_code == 200
+    with Session(postgres_engine) as db:
+        assert db.get_one(User, user_id).email == "new@example.com"
 
 
 def test_dashboard_query_count_on_postgresql(postgres_engine, admin_headers):

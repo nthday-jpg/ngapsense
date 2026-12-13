@@ -60,6 +60,4 @@ def get_water_alert(device_id: str, db: DbSession) -> WaterAlertSettings:
 
 @router.put("/stations/{device_id}/water-alert", tags=["Stations"])
 def put_water_alert(device_id: str, db: DbSession, thresholds: WaterThresholds) -> WaterAlertSettings:
-    if not 0 < thresholds.watch_cm < thresholds.warning_cm < thresholds.danger_cm < float("inf"):
-        raise HTTPException(422, "Thresholds must be finite and satisfy 0 < watch_cm < warning_cm < danger_cm")
     return water_alerts.set_thresholds(db, device_id, thresholds)

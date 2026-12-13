@@ -24,7 +24,6 @@ class MqttConfig:
 class SmtpConfig:
     username: str
     password: str = field(repr=False)
-    recipient: str
 
 
 @dataclass(frozen=True)
@@ -70,9 +69,8 @@ def get_smtp_config() -> SmtpConfig | None:
     settings = _settings()
     username = settings.get("SMTP_USERNAME", "")
     password = settings.get("SMTP_PASSWORD", "")
-    recipient = settings.get("SMTP_TO", "")
-    if username and password and recipient:
-        return SmtpConfig(username, password, recipient)
+    if username and password:
+        return SmtpConfig(username, password)
     return None
 
 

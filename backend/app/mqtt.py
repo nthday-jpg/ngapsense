@@ -72,9 +72,6 @@ class MqttIngestion:
 
     def send_command(self, device_id: str, action: CommandAction) -> CommandResult | None:
         """Return None when the MQTT client cannot publish the command."""
-        if not self.client.is_connected():
-            return None
-
         command_id: str = str(uuid4())
         key: tuple[str, str] = (device_id, command_id)
         pending = PendingCommand(Event())

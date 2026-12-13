@@ -5,11 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pwdlib import PasswordHash
 from pwdlib.exceptions import HashVerificationError, UnknownHashError
 from pydantic import BaseModel, SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.core.auth import BEARER_CHALLENGE, auth_config, create_access_token
+from app.core.auth import BEARER_CHALLENGE, auth_config, create_access_token, require_auth
 from app.core.config import AuthConfig
 from app.db.session import get_db
 from app.models.tables import User
@@ -27,6 +27,11 @@ class Credentials(BaseModel):
 
 class Registration(Credentials):
     registration_key: SecretStr
+    email: str = ""
+
+
+class EmailUpdate(BaseModel):
+    email: str
 
 
 @router.post("/register", status_code=201)
@@ -42,7 +47,7 @@ def register(body: Registration, config: AuthSettings, db: DbSession) -> dict[st
         raise HTTPException(422, "Password must have at least 8 characters")
 
     registration = (
-        insert(User).values(username=username, password_hash=password_hasher.hash(password))
+        insert(User).values(username=username, password_hash=password_hasher.hash(password), email=body.email)
         .on_conflict_do_nothing(index_elements=[User.username])
         .returning(User.id)
     )
@@ -68,4 +73,13 @@ def login(body: Credentials, config: AuthSettings, db: DbSession) -> dict[str, s
         raise invalid_credentials from None
     if not verified:
         raise invalid_credentials
-    return {"access_token": create_access_token(user.id, config.jwt_secret), "token_type": "bearer"}
+    return {"access_token": create_access_token(user.id, config.jwt_secret), "token_type": "bearer", "email": user.email}
+
+
+@router.put("/email")
+def update_email(body: EmailUpdate, user_id: Annotated[int, Depends(require_auth)], db: DbSession) -> EmailUpdate:
+    with db.begin():
+        email = db.scalar(update(User).where(User.id == user_id).values(email=body.email).returning(User.email))
+        if email is None:
+            raise HTTPException(401, "Account no longer exists", headers=BEARER_CHALLENGE)
+    return EmailUpdate(email=email)

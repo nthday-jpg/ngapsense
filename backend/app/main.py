@@ -29,7 +29,7 @@ async def lifespan(app: FastAPI):
         cleanup.callback(engine.dispose)
         on_water_alert = None
         if smtp_config is not None:
-            worker = EmailAlerts(smtp_config)
+            worker = EmailAlerts(smtp_config, engine)
             worker.start()
             cleanup.callback(worker.stop)
             on_water_alert = worker.enqueue

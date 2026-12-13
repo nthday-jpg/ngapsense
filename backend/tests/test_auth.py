@@ -38,7 +38,7 @@ def test_registration_hashes_password_and_rejects_wrong_key_and_duplicate(auth_d
     with Session(engine) as db:
         assert db.scalars(select(User)).all() == []
 
-    payload = CREDENTIALS | {"registration_key": registration_key, "username": "  admin  "}
+    payload = CREDENTIALS | {"registration_key": registration_key, "username": "  admin  ", "email": "admin@example.com"}
     registered = client.post("/auth/register", json=payload)
     assert registered.status_code == 201
     assert registered.json() == {"username": "admin"}
@@ -47,6 +47,7 @@ def test_registration_hashes_password_and_rejects_wrong_key_and_duplicate(auth_d
     with Session(engine) as db:
         user = db.scalars(select(User)).one()
         assert user.username == "admin"
+        assert user.email == "admin@example.com"
         assert user.password_hash != CREDENTIALS["password"]
         assert user.password_hash.startswith("$argon2id$")
     assert registration_key not in caplog.text and CREDENTIALS["password"] not in caplog.text
@@ -64,7 +65,7 @@ def test_login_issues_60_minute_jwt_that_grants_rest_access(auth_db, registratio
     response = client.post("/auth/login", json=CREDENTIALS)
     assert response.status_code == 200
     token = response.json()["access_token"]
-    assert response.json() == {"access_token": token, "token_type": "bearer"}
+    assert response.json() == {"access_token": token, "token_type": "bearer", "email": ""}
     after = datetime.now(UTC)
     claims = jwt.decode(token, get_auth_config().jwt_secret, algorithms=["HS256"])
     assert set(claims) == {"sub", "exp"} and claims["sub"] == "1"
@@ -74,11 +75,29 @@ def test_login_issues_60_minute_jwt_that_grants_rest_access(auth_db, registratio
     assert alerts.status_code == 200 and alerts.json() == []
 
 
+def test_email_update_uses_token_subject_and_allows_empty_value(auth_db, registration_key):
+    client, _ = auth_db
+    shared = {"registration_key": registration_key, "email": "shared@example.com"}
+    other = CREDENTIALS | {"username": "other"}
+    for credentials in (CREDENTIALS, other):
+        assert client.post("/auth/register", json=credentials | shared).status_code == 201
+    login = client.post("/auth/login", json=CREDENTIALS).json()
+    assert login["email"] == shared["email"]
+    headers = {"Authorization": f"Bearer {login['access_token']}"}
+
+    for email in ("unchanged input", ""):
+        response = client.put("/auth/email", headers=headers, json={"email": email, "username": "other", "id": 2})
+        assert response.status_code == 200 and response.json() == {"email": email}
+        assert client.post("/auth/login", json=CREDENTIALS).json()["email"] == email
+        assert client.post("/auth/login", json=other).json()["email"] == shared["email"]
+
+
 def test_every_business_route_requires_a_token():
     with TestClient(app) as client:
         for method, path, kwargs in (
             ("GET", "/dashboard", {}),
             ("GET", "/alerts", {}),
+            ("PUT", "/auth/email", {"json": {"email": ""}}),
             ("GET", "/stations/esp32/history", {"params": {
                 "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z",
             }}),

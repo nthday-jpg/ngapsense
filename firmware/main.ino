@@ -17,6 +17,7 @@ unsigned long lastSensorRead = 0;
 unsigned long lastTelemetry = 0;
 unsigned long lastHeartbeat = 0;
 float waterLevel = WATER_LEVEL_UNAVAILABLE;
+bool bootPending = true;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   if (strcmp(topic, TOPIC_CMD) == 0) {
@@ -80,9 +81,15 @@ void loop() {
           {"rssi", WiFi.RSSI()},
           {"uptime_ms", millis()},
       };
-      // PubSubClient rejects a payload that cannot fit in its packet buffer.
+      const bool reportsBoot = bootPending && waterLevel != WATER_LEVEL_UNAVAILABLE;
+      if (reportsBoot) {
+        telemetry["boot"] = true;
+      }
       const std::string payload = telemetry.dump();
       if (mqttClient.publish(TOPIC_TELEMETRY, payload.c_str(), false)) {
+        if (reportsBoot) {
+          bootPending = false;
+        }
         Serial.printf("MQTT telemetry sent: %s\n", payload.c_str());
       } else {
         Serial.println("Telemetry publish failed");

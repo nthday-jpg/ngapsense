@@ -17,7 +17,6 @@
 #include "buzzer_control.h"
 #include "servo_control.h"
 
-constexpr size_t MAX_COMMAND_PAYLOAD_SIZE = 256;
 constexpr size_t MAX_COMMAND_ID_SIZE = 64;
 // A byte can take up to six characters as a JSON escape (\u00XX).
 constexpr size_t MAX_ACK_PAYLOAD_SIZE =
@@ -39,10 +38,8 @@ inline void publishCommandAck(PubSubClient &client, const std::string &commandId
   }
 
   const std::string payload = ack.dump();
-  if (client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
-    Serial.printf("MQTT command ACK sent: %s\n", payload.c_str());
-  } else {
-    Serial.printf("MQTT command ACK publish failed: %s\n", payload.c_str());
+  if (!client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
+    Serial.println("MQTT command ACK publish failed");
   }
 }
 
@@ -68,7 +65,7 @@ inline void interruptBuzzerCommand(PubSubClient &client) {
 inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
                               unsigned int length) {
   // The parser can treat a raw NUL as end of input even with a bounded range.
-  if (length > MAX_COMMAND_PAYLOAD_SIZE || memchr(payload, '\0', length) != nullptr) {
+  if (memchr(payload, '\0', length) != nullptr) {
     return;
   }
 
@@ -109,15 +106,12 @@ inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
     if (danger || level == "warning" || level == "watch" || level == "normal") {
       setLedMode(level == "normal" ? LedMode::Off : level == "watch" ? LedMode::On : LedMode::Blink);
       interruptBuzzerCommand(client);
-      if (!setBuzzerMode(danger ? BuzzerMode::Periodic : BuzzerMode::Off)) {
-        error = "buzzer_unavailable";
-      }
+      setBuzzerMode(danger ? BuzzerMode::Periodic : BuzzerMode::Off);
       if (danger) {
         requestServoOpen();
       }
-    } else {
-      error = "invalid_level";
     }
+    return;
   } else {
     error = "invalid_action";
   }

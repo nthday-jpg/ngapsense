@@ -56,11 +56,11 @@ Mở [`firmware/servo_control.h`](firmware/servo_control.h): `setupServoControl(
 
 ### FR07 — Vượt ngưỡng → ghi sự kiện → gửi email
 
-1. [`frontend/components/notifications.py`](frontend/components/notifications.py) → `render_water_alert()` chỉnh ngưỡng theo trạm qua `GET/PUT /stations/{device_id}/water-alert`. [`backend/app/services/water_alerts.py`](backend/app/services/water_alerts.py) → `set_threshold()` ghi `WaterAlertRule`; `null` tắt ngưỡng nhưng không xóa lịch sử.
-2. `ingest_message()` gọi `evaluate_reading()` → `_evaluate_rule()`. Chỉ khi chuyển sang **lớn hơn** ngưỡng mới ghi `Alert` mức `WARNING`. Số đo bằng hoặc dưới ngưỡng cho phép cảnh báo lần sau; số đo `null` không đổi trạng thái. Telemetry, rule và sự kiện nằm trong cùng transaction.
-3. Sau commit, `_on_message()` gọi `EmailAlerts.enqueue()` nếu SMTP được cấu hình. [`backend/app/services/email_alerts.py`](backend/app/services/email_alerts.py) → worker `_run()` → `send_alert()` gửi Gmail SMTP qua STARTTLS. Web đọc `GET /alerts` và vẽ danh sách qua [`frontend/components/alerts.py`](frontend/components/alerts.py) → `render_alerts()`.
+1. [`frontend/components/notifications.py`](frontend/components/notifications.py) → `render_water_alert()` chỉnh ba ngưỡng Watch, Warning và Danger theo trạm qua `GET/PUT /stations/{device_id}/water-alert`. [`backend/app/services/water_alerts.py`](backend/app/services/water_alerts.py) → `set_thresholds()` lưu ngưỡng, áp dụng từ mẫu nước hợp lệ tiếp theo.
+2. `ingest_message()` gọi `evaluate_readings()`. Khi mức tăng, backend ghi một sự kiện ở mức đích. Mực nước bằng ngưỡng được xếp vào mức tương ứng. Mẫu nước `null` giữ nguyên mức. Telemetry, rule và sự kiện nằm trong cùng transaction.
+3. Sau commit, `_on_message()` gửi lệnh tự động khi đổi mức hoặc khi ESP32 báo `boot:true` với mực nước hợp lệ. [`backend/app/services/email_alerts.py`](backend/app/services/email_alerts.py) lấy email khác rỗng, loại trùng và gửi riêng qua Gmail STARTTLS khi có sự kiện tăng mức. Web đọc sự kiện qua `GET /alerts`.
 
-**Demo:** Với ngưỡng 30 cm, tạo lần lượt 20 → 40 → 45 → 30 → 40 cm; đợi mỗi mức được gửi. Chỉ hai lần vượt tạo sự kiện. Dùng trạm Wokwi và hộp thư demo đã cấu hình, không dùng `live_demo` để chứng minh gửi email. **Hỏi: SMTP hỏng thì có mất cảnh báo không?** Không mất sự kiện đã commit; thư có thể không đến vì hàng đợi chỉ ở RAM và không bảo đảm gửi lại.
+**Demo:** Với bộ ngưỡng mặc định, tạo lần lượt 5 → 10 → 20 → 30 → 45 → 60 → 35 → 45 cm. Dashboard ghi Watch, Warning, Danger và Danger. Dùng trạm Wokwi và tài khoản thử có email để kiểm tra thư. Live demo ghi sự kiện vào PostgreSQL. Nếu SMTP hỏng, sự kiện và lệnh điều khiển vẫn được xử lý, còn thư có thể bị mất.
 
 ### FR11 — Thử nghiệm dự báo mực nước sau 30 phút
 
@@ -103,8 +103,8 @@ Mở [`firmware/servo_control.h`](firmware/servo_control.h): `setupServoControl(
 
 ### FR09 — Đăng ký, đăng nhập, bảo vệ API
 
-1. [`frontend/components/auth.py`](frontend/components/auth.py) → `submit_auth()` gọi API đăng ký/đăng nhập. [`backend/app/api/auth.py`](backend/app/api/auth.py) → `register()` kiểm tra `REGISTRATION_KEY`, băm mật khẩu bằng Argon2id rồi lưu `username` và `password_hash` trong bảng `users`. `login()` tìm tài khoản, xác minh mật khẩu với bản băm rồi cấp JWT.
-2. [`backend/app/core/auth.py`](backend/app/core/auth.py) → `create_access_token()` ký HS256, hạn 60 phút; `require_auth()` xác minh chữ ký và hạn trên router nghiệp vụ. [`frontend/services/api.py`](frontend/services/api.py) → `get_json()` gắn `Authorization: Bearer …`; nếu API nghiệp vụ trả `401`, xóa phiên để yêu cầu đăng nhập lại.
+1. [`frontend/components/auth.py`](frontend/components/auth.py) → `submit_auth()` gọi API đăng ký/đăng nhập. [`backend/app/api/auth.py`](backend/app/api/auth.py) → `register()` kiểm tra `REGISTRATION_KEY`, băm mật khẩu bằng Argon2id rồi lưu username, bản băm và email tùy chọn. `login()` xác minh mật khẩu rồi trả JWT và email.
+2. [`backend/app/core/auth.py`](backend/app/core/auth.py) ký JWT HS256, hạn 60 phút. `require_auth()` xác minh token và trả ID tài khoản. `PUT /auth/email` dùng ID đó để cập nhật email. [`frontend/services/api.py`](frontend/services/api.py) gắn Bearer token và xóa phiên khi API nghiệp vụ trả `401`.
 
 **Demo:** Đăng nhập sai rồi đúng; đăng xuất để thấy giao diện quay về form. Có thể mở `/docs` và gọi `GET /dashboard` chưa gắn token để thấy `401`. **Hỏi: Kiểm tra quyền ở UI hay API?** UI chỉ ẩn trang; FastAPI mới chặn request thiếu token. Mọi tài khoản đã đăng ký có cùng quyền; đăng xuất xóa phiên Streamlit, không thu hồi JWT đã cấp. Bảo vệ REST không đồng nghĩa broker MQTT công cộng đã được xác thực.
 

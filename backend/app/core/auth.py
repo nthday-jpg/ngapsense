@@ -24,12 +24,13 @@ def create_access_token(user_id: int, secret: str) -> str:
     return jwt.encode({"sub": str(user_id), "exp": datetime.now(UTC) + TOKEN_LIFETIME}, secret, algorithm=ALGORITHM)
 
 
-def require_auth(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> None:
+def require_auth(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> int:
     if credentials is None:
         raise HTTPException(401, "Bearer token required", headers=BEARER_CHALLENGE)
 
     secret = auth_config().jwt_secret
     try:
-        jwt.decode(credentials.credentials, secret, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]})
-    except jwt.InvalidTokenError:
+        claims = jwt.decode(credentials.credentials, secret, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]})
+        return int(claims["sub"])
+    except (jwt.InvalidTokenError, ValueError):
         raise HTTPException(401, "Invalid or expired token", headers=BEARER_CHALLENGE) from None
