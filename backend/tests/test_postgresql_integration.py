@@ -3,10 +3,12 @@
 import os
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
+from threading import Barrier
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -18,6 +20,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from app.api.auth import password_hasher
 from app.core.config import MqttConfig
 from app.db import init_db, reset_db
 from app.db.live_demo import DEMO_LOCK, load_demo_stations, write_samples
@@ -98,6 +101,27 @@ def postgres_engine(empty_postgres_engine):
     return engine
 
 
+def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):
+    hash_password = password_hasher.hash
+    both_check_username = Barrier(2, timeout=10)
+
+    def synchronized_hash(password):
+        both_check_username.wait()
+        return hash_password(password)
+
+    monkeypatch.setattr(password_hasher, "hash", synchronized_hash)
+    payload = {"username": "admin", "password": "example-password", "registration_key": registration_key}
+    with TestClient(app) as api, ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(api.post, "/auth/register", json=payload)
+        second = workers.submit(api.post, "/auth/register", json=payload)
+        assert sorted([first.result().status_code, second.result().status_code]) == [201, 409]
+        login = api.post("/auth/login", json={"username": payload["username"], "password": payload["password"]})
+        assert login.status_code == 200
+        assert api.get("/dashboard", headers={"Authorization": f"Bearer {login.json()['access_token']}"}).json() == []
+    with Session(postgres_engine) as db:
+        assert db.scalars(select(User.username)).all() == ["admin"]
+
+
 def test_statement_timeout_and_session_settings_survive_rollback(postgres_engine):
     with postgres_engine.begin() as connection, postgres_engine.begin() as other:
         for session in (connection, other):
@@ -112,12 +136,12 @@ def test_statement_timeout_and_session_settings_survive_rollback(postgres_engine
         assert connection.scalar(text("SELECT 1")) == 1
 
 
-def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, caplog):
+def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, caplog, admin_headers):
     device = "lock-test"
     config = MqttConfig()
     payload = b'{"device_id":"lock-test","water_level":5,"rain_mm":null,"rain_rate":null}'
     topic = f"ngapsense/{device}/telemetry"
-    with TestClient(app) as api:
+    with TestClient(app, headers=admin_headers) as api:
         with postgres_engine.begin() as blocker:
             # Block the telemetry insert after station creation in the ingestion transaction.
             blocker.execute(text("LOCK TABLE telemetry IN ACCESS EXCLUSIVE MODE"))
@@ -136,7 +160,7 @@ def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, ca
             assert connection.scalar(select(Telemetry.water_level).where(Telemetry.device_id == device)) == 5
 
 
-def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_postgres_engine, caplog):
+def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_postgres_engine, caplog, admin_headers):
     engine = empty_postgres_engine
     Base.metadata.create_all(engine, tables=[
         table for table in Base.metadata.sorted_tables if table is not WaterAlertRule.__table__
@@ -149,7 +173,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
 
     topic = "ngapsense/after-upgrade/telemetry"
     payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
-    with TestClient(app) as api:
+    with TestClient(app, headers=admin_headers) as api:
         assert api.get("/dashboard").json()[0]["device_id"] == "existing"
         ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
         assert "SQLSTATE 42P01" in caplog.text and init_db.SCHEMA_INIT_COMMAND in caplog.text
@@ -173,14 +197,14 @@ def test_init_creates_current_station_columns(empty_postgres_engine):
     assert next(column["type"].timezone for column in schema.get_columns("telemetry") if column["name"] == "timestamp")
 
 
-def test_dashboard_query_count_on_postgresql(postgres_engine):
+def test_dashboard_query_count_on_postgresql(postgres_engine, admin_headers):
     engine = postgres_engine
     statements = []
 
     def count(_conn, _cursor, statement, *_rest):
         statements.append(statement)
 
-    with TestClient(app) as api:
+    with TestClient(app, headers=admin_headers) as api:
         assert api.get("/dashboard").json() == []
         for count_stations in (1, 4, 12, 48):
             with Session(engine) as db, db.begin():
@@ -201,7 +225,7 @@ def test_dashboard_query_count_on_postgresql(postgres_engine):
             statements.clear()
 
 
-def test_dashboard_connectivity_and_latest_match_history(postgres_engine):
+def test_dashboard_connectivity_and_latest_match_history(postgres_engine, admin_headers):
     now = datetime.now(UTC)
     with Session(postgres_engine) as db, db.begin():
         db.add_all([
@@ -218,7 +242,7 @@ def test_dashboard_connectivity_and_latest_match_history(postgres_engine):
             Telemetry(device_id="last-will", timestamp=now - timedelta(seconds=5), water_level=99),
         ])
 
-    with TestClient(app) as api:
+    with TestClient(app, headers=admin_headers) as api:
         response = api.get("/dashboard")
         assert response.status_code == 200
         items = response.json()

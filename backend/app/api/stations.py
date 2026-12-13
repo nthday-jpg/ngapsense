@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app.core.auth import require_auth
 from app.db.session import get_db
 from app.mqtt import MqttIngestion
 from app.schemas.stations import AlertEvent, CommandRequest, CommandResult, StationData
@@ -12,7 +13,12 @@ from app.services import stations as station_service
 from app.services import water_alerts
 
 router = APIRouter(
-    responses={500: {"description": "Internal server error"}, 503: {"description": "Database unavailable"}},
+    dependencies=[Depends(require_auth)],
+    responses={
+        401: {"description": "Bearer token missing, invalid or expired"},
+        500: {"description": "Internal server error"},
+        503: {"description": "Service unavailable"},
+    },
 )
 DbSession = Annotated[Session, Depends(get_db)]
 

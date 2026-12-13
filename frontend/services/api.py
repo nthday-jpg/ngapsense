@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+import streamlit as st
 from dotenv import dotenv_values
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
@@ -36,17 +37,30 @@ class ApiError(Exception):
         return API_ERRORS.get(self.code, "Backend chưa thể trả dữ liệu.")
 
 
+def clear_session() -> None:
+    # The current session owns both the credentials and all monitoring snapshots.
+    st.session_state.clear()
+
+
 def get_json[Response: (dict, list)](
     path: str, response_type: type[Response], *, method: str = "GET", body: dict | None = None,
+    authenticated: bool = True,
 ) -> Response:
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     data = json.dumps(body).encode() if body is not None else None
+    token = st.session_state.get("access_token") if authenticated else None
+    if authenticated and not token:
+        raise ApiError(401)
     try:
+        if not path.startswith("/"):
+            raise ApiError("url")
         request = Request(API_BASE_URL + path, data=data, headers=headers, method=method)
         if request.type not in {"http", "https"}:
             raise ApiError("url")
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
         with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             try:
                 result = json.load(response)
@@ -54,6 +68,10 @@ def get_json[Response: (dict, list)](
                 raise ApiError("response") from None
     except HTTPError as error:
         error.close()
+        if error.code == 401 and token:
+            clear_session()
+            st.session_state.auth_expired = True
+            st.rerun()
         raise ApiError(error.code) from None
     except URLError as error:
         raise ApiError("timeout" if isinstance(error.reason, TimeoutError) else "connection") from None
@@ -66,6 +84,23 @@ def get_json[Response: (dict, list)](
     if not isinstance(result, response_type):
         raise ApiError("response")
     return result
+
+
+def register(username: str, password: str, registration_key: str) -> None:
+    get_json(
+        "/auth/register", dict, method="POST", authenticated=False,
+        body={"username": username, "password": password, "registration_key": registration_key},
+    )
+
+
+def login(username: str, password: str) -> str:
+    response = get_json(
+        "/auth/login", dict, method="POST", authenticated=False, body={"username": username, "password": password},
+    )
+    token = response.get("access_token")
+    if not isinstance(token, str) or not token or response.get("token_type") != "bearer":
+        raise ApiError("response")
+    return token
 
 
 def station_path(device_id: str, resource: str) -> str:

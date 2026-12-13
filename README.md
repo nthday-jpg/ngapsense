@@ -13,11 +13,20 @@ Các biến môi trường tiến trình được ưu tiên.
 | Biến | Giá trị |
 | --- | --- |
 | `DATABASE_URL` | `postgresql+psycopg://user:password@host:5432/dbname`. Mã hóa ký tự đặc biệt trong mật khẩu theo URL. |
+| `REGISTRATION_KEY` | Bắt buộc cho xác thực. Mã bí mật cấp cho người được phép đăng ký tài khoản quản trị. |
+| `JWT_SECRET` | Bắt buộc cho xác thực. Khóa riêng của FastAPI để ký và xác minh JWT. |
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
 | `MQTT_DEVICE_ID` | Bộ lọc của debug listener, mặc định `esp32-01-7f3a9c`. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TO` | Tùy chọn. Điền đủ địa chỉ tài khoản Gmail, Google App Password và địa chỉ nhận để bật gửi email. |
 | `API_BASE_URL` | Địa chỉ FastAPI cho Streamlit, mặc định `http://127.0.0.1:8000`. |
+
+Chạy lệnh sau hai lần để tạo hai giá trị ngẫu nhiên khác nhau. Điền mỗi giá trị vào
+một biến tương ứng trong `.env` ở thư mục gốc hoặc trong môi trường FastAPI.
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 Chạy PostgreSQL trước khi khởi tạo bảng. Với Supabase, dùng kết nối trực tiếp hoặc
 session pooler và cấu hình xác minh chứng chỉ trong URL. Ứng dụng đặt giới hạn
@@ -37,15 +46,29 @@ uv run streamlit run frontend/app.py --server.port 8501
 ```
 
 Mở `http://localhost:8501`. Dùng một FastAPI worker cho mỗi cặp topic root và database
-để tránh lưu trùng. Streamlit đọc dashboard mỗi 5 giây và cảnh báo mỗi 30 giây.
-**Làm mới dữ liệu** tải lại cả hai. Khi một lần tải thất bại, giao diện báo lỗi và
-giữ snapshot thành công gần nhất nếu có.
+để tránh lưu trùng. Sau khi đăng nhập, Streamlit đọc dashboard mỗi 5 giây và cảnh báo
+mỗi 30 giây. **Làm mới dữ liệu** tải lại cả hai. Khi backend mất kết nối hoặc gián đoạn,
+giao diện báo lỗi và giữ snapshot thành công gần nhất nếu có.
+
+## Tài khoản quản trị
+
+1. Trong Streamlit, chọn **Đăng ký** để tạo tài khoản đầu tiên. Nhập username từ 1 đến 64
+   ký tự, mật khẩu ít nhất 8 ký tự, xác nhận mật khẩu và nhập `REGISTRATION_KEY` đã cấu hình.
+   FastAPI lưu bản băm Argon2id trong bảng `users`. Mỗi tài khoản có đầy đủ quyền sử dụng.
+2. Chọn **Đăng nhập** bằng tài khoản vừa tạo. Streamlit lưu JWT và username trong phiên
+   hiện tại rồi mở dashboard.
+3. Trong mục **Tài khoản**, nhấn **Đăng xuất** để xóa thông tin đăng nhập và dữ liệu theo
+   dõi đã lưu trong phiên. Khi API nghiệp vụ trả `401`, Streamlit cũng xóa phiên và yêu cầu
+   đăng nhập lại.
+
+JWT được ký bằng HS256, có hiệu lực 60 phút và được xác minh theo cơ chế stateless.
+JWT đã cấp vẫn có thể dùng trực tiếp tới khi hết hạn, kể cả sau khi đăng xuất hoặc xóa
+tài khoản. MVP không có thu hồi token trước hạn, refresh token hay phân quyền theo vai trò.
 
 ## MQTT
 
 Broker công cộng dùng kết nối không xác thực và chỉ phù hợp cho mô phỏng. Topic root
 riêng giúp giảm trùng topic. Publisher khác vẫn có thể giả mạo station hoặc số đo.
-REST của đồ án cũng chưa xác thực.
 
 | Topic dưới `{root}/{device_id}/` | Payload và cách gửi |
 | --- | --- |
@@ -158,7 +181,29 @@ kiểm tra servo hoạt động độc lập.
 
 ## REST và lưu trữ
 
-OpenAPI ở `/docs`.
+OpenAPI ở `/docs`. Hai endpoint xác thực nhận JSON và có thể gọi trực tiếp. Các endpoint
+nghiệp vụ trong bảng bên dưới yêu cầu `Authorization: Bearer <access_token>`.
+
+| Endpoint xác thực | Request và kết quả |
+| --- | --- |
+| `POST /auth/register` | Nhận `username`, `password`, `registration_key`. Trả `201` và `username` nếu thành công, `403` nếu mã sai hoặc `409` nếu username đã có. |
+| `POST /auth/login` | Nhận `username`, `password`. Trả `access_token` và `token_type` là `bearer`, hoặc `401` nếu thông tin không đúng. |
+
+Ví dụ thử API bằng PowerShell sau khi đã đăng ký tài khoản.
+
+```powershell
+$credential = Get-Credential -UserName admin -Message 'Nhập thông tin tài khoản NgậpSense'
+$login = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/auth/login' `
+    -ContentType 'application/json' -Body (@{
+        username = $credential.UserName
+        password = $credential.GetNetworkCredential().Password
+    } | ConvertTo-Json)
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/dashboard' `
+    -Headers @{ Authorization = "Bearer $($login.access_token)" }
+```
+
+API nghiệp vụ trả `401` nếu thiếu token, token không hợp lệ hoặc hết hạn. FastAPI trả
+`503` khi xác thực cần cấu hình mà một trong hai secret chưa được thiết lập hoặc hai giá trị trùng nhau.
 
 | Endpoint | Kết quả |
 | --- | --- |
@@ -189,8 +234,7 @@ kết quả FastAPI trả về. Các kết quả dưới đây dùng HTTP 200.
 
 API trả HTTP 422 nếu request sai, 404 nếu trạm không tồn tại, 409 nếu trạm
 offline hoặc thuộc live demo, và 503 nếu MQTT hoặc database không khả dụng.
-Ứng dụng chỉ gửi lệnh khi người dùng nhấn nút và không tự gửi lại. Authentication
-chưa được triển khai.
+Ứng dụng chỉ gửi lệnh khi người dùng nhấn nút và không tự gửi lại.
 
 ### Dữ liệu và cảnh báo
 

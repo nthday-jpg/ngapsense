@@ -33,6 +33,7 @@ READINGS = [
     sample("06:00:47", 12.0, 0.56, 16.8),
 ]
 LATEST = sample("06:05:09", 12.0, 0.0, 0.0)
+TEST_TOKEN = "test-access-token"
 
 
 
@@ -51,7 +52,7 @@ def api(monkeypatch):
 
 
 @pytest.fixture
-def dashboard(api, monkeypatch):
+def dashboard_session(api, monkeypatch):
     from components import dashboard, history
     from services import monitoring
 
@@ -80,12 +81,28 @@ def dashboard(api, monkeypatch):
     def open_url(request, *, timeout):
         url = urlsplit(request.full_url)
         requests.append(url)
+        authorization = request.get_header("Authorization")
+        if url.path in {"/auth/login", "/auth/register"}:
+            assert authorization is None and request.get_method() == "POST"
+        else:
+            assert authorization in {f"Bearer {TEST_TOKEN}", "Bearer other-test-token"}
         if state["unavailable"] or url.path in state["transport_errors"]:
             raise URLError("connection refused")
         if url.path in state["http_errors"]:
             raise HTTPError(request.full_url, state["http_errors"][url.path], "", {}, BytesIO())
 
-        if url.path == "/dashboard":
+        if url.path == "/auth/register":
+            payload = json.loads(request.data)
+            assert payload == {"username": "admin", "password": "valid-password", "registration_key": "test-key"}
+            body = {"username": payload["username"]}
+        elif url.path == "/auth/login":
+            payload = json.loads(request.data)
+            assert set(payload) == {"username", "password"}
+            if payload["password"] != "valid-password":
+                raise HTTPError(request.full_url, 401, "", {}, BytesIO())
+            token = TEST_TOKEN if payload["username"] == "admin" else "other-test-token"
+            body = {"access_token": token, "token_type": "bearer"}
+        elif url.path == "/dashboard":
             body = []
             for station in state["stations"]:
                 device_id = station["device_id"]
@@ -119,3 +136,11 @@ def dashboard(api, monkeypatch):
 
     monkeypatch.setattr(api, "urlopen", open_url)
     return AppTest.from_file(FRONTEND / "app.py"), state, requests
+
+
+@pytest.fixture
+def dashboard(dashboard_session):
+    app, _, _ = dashboard_session
+    app.session_state["access_token"] = TEST_TOKEN
+    app.session_state["username"] = "admin"
+    return dashboard_session

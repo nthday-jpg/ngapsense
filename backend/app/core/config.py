@@ -26,8 +26,25 @@ class SmtpConfig:
     recipient: str
 
 
+@dataclass(frozen=True)
+class AuthConfig:
+    registration_key: str = field(repr=False)
+    jwt_secret: str = field(repr=False)
+
+
 def _settings() -> dict[str, str]:
     return {key: value for key, value in dotenv_values(ENV_FILE).items() if value is not None} | os.environ
+
+
+def get_auth_config() -> AuthConfig:
+    settings = _settings()
+    registration_key = settings.get("REGISTRATION_KEY", "")
+    jwt_secret = settings.get("JWT_SECRET", "")
+    if not registration_key.strip() or not jwt_secret.strip():
+        raise RuntimeError("REGISTRATION_KEY and JWT_SECRET must be configured.")
+    if registration_key == jwt_secret:
+        raise RuntimeError("REGISTRATION_KEY and JWT_SECRET must be different.")
+    return AuthConfig(registration_key, jwt_secret)
 
 
 def get_mqtt_config() -> MqttConfig:

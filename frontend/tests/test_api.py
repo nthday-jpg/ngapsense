@@ -1,10 +1,17 @@
 import json
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def api_session(api, monkeypatch):
+    monkeypatch.setattr(api, "st", SimpleNamespace(session_state={"access_token": "api-test-token"}))
 
 
 def test_snapshot_endpoints_return_contract_values(api, monkeypatch):
@@ -23,6 +30,7 @@ def test_snapshot_endpoints_return_contract_values(api, monkeypatch):
 
     def open_url(request, *, timeout):
         assert timeout == 7 and request.get_method() == "GET"
+        assert request.get_header("Authorization") == "Bearer api-test-token"
         requests.append(request.full_url)
         return BytesIO(json.dumps(items if request.full_url.endswith("/dashboard") else alerts).encode())
 
@@ -31,6 +39,17 @@ def test_snapshot_endpoints_return_contract_values(api, monkeypatch):
     assert api.get_dashboard() == items
     assert api.get_alerts() == alerts
     assert requests == ["http://127.0.0.1:8030/dashboard", "http://127.0.0.1:8030/alerts"]
+
+
+def test_bearer_token_is_not_forwarded_on_redirect(api, monkeypatch):
+    def open_url(request, *, timeout):
+        redirect = HTTPRedirectHandler().redirect_request(request, None, 302, "", {}, "https://example.org/")
+        assert request.get_header("Authorization") == "Bearer api-test-token"
+        assert not redirect.has_header("Authorization")
+        return BytesIO(b"[]")
+
+    monkeypatch.setattr(api, "urlopen", open_url)
+    assert api.get_dashboard() == []
 
 
 def test_history_url_encodes_station_and_sends_utc_bounds(api, monkeypatch):
