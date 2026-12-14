@@ -40,6 +40,27 @@ def test_missing_sql_or_bad_inference_stops_without_query(output, message, admin
         assert response.json()["answer"] == message
 
 
+@pytest.mark.parametrize("question", [
+    "Có những trạm nào đang offline?",
+    "Trạm nào có mực nước cao nhất trong 2 giờ qua?",
+])
+def test_chat_sample_questions_use_model_for_both_steps(question, chatbot_inference, monkeypatch):
+    sql = "SELECT device_id FROM public.stations LIMIT 1"
+    answer = "Kết quả có trạm nha-hao."
+    chatbot_inference.side_effect = [json.dumps({"sql": sql, "message": None}), answer]
+
+    def read_query(_, executed_sql):
+        assert executed_sql == sql and chatbot_inference.call_count == 1
+        return ["device_id"], [("nha-hao",)], False
+
+    monkeypatch.setattr(chatbot, "_read_query", read_query)
+    assert chatbot.answer_question(question).model_dump() == {"answer": answer, "sql": sql}
+    assert chatbot_inference.call_count == 2
+    first, second = chatbot_inference.call_args_list
+    assert first.kwargs["messages"][-1]["content"] == question
+    assert json.loads(second.kwargs["messages"][-1]["content"])["rows"] == [["nha-hao"]]
+
+
 def test_chat_returns_safe_failure_when_inference_is_unavailable(admin_headers, chatbot_inference):
     chatbot_inference.side_effect = APIConnectionError(
         message="private inference failure", request=httpx.Request("POST", "https://example.invalid")
@@ -85,14 +106,15 @@ def test_chat_returns_query_results_when_second_inference_fails(admin_headers, c
     sql = "SELECT water_level FROM public.telemetry LIMIT 1"
     monkeypatch.setattr(chatbot, "_read_query", lambda *_: (["water_level"], [(0,)], False))
     chatbot_inference.side_effect = [
-        json.dumps({"sql": sql, "message": None}),
+        "```json\n" + json.dumps({"sql": sql, "message": None}) + "\n```",
         APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
     ]
     with TestClient(app, headers=admin_headers) as client:
         response = client.post("/chat", json={"message": "Mực nước?"})
     assert response.status_code == 200 and response.json()["sql"] == sql
     answer = response.json()["answer"]
-    assert "water_level" in answer and "0" in answer and chatbot_inference.call_count == 2
+    assert "Mực nước (cm): 0" in answer and "```json" not in answer
+    assert chatbot_inference.call_count == 2
 
 
 def test_chat_bounds_large_results_for_inference_and_fallback(admin_headers, chatbot_inference, monkeypatch):
@@ -112,6 +134,6 @@ def test_chat_bounds_large_results_for_inference_and_fallback(admin_headers, cha
     chatbot_inference.side_effect = complete
     with TestClient(app, headers=admin_headers) as client:
         response = client.post("/chat", json={"message": "Mưa?"})
-    assert "truncated" in response.json()["answer"]
+    assert "Chỉ hiển thị một phần" in response.json()["answer"]
     assert oversize not in response.text
     assert chatbot_inference.call_count == 2

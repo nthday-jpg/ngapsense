@@ -27,7 +27,7 @@ Khi trình bày một luồng, đi theo thứ tự: **thao tác đầu vào → 
 ### Căn bản — Đo mực nước: HC-SR04 → web
 
 1. [`firmware/water_sensor.h`](firmware/water_sensor.h) → `readWaterLevel()`: phát xung TRIG (GPIO 5), đo thời gian ECHO (GPIO 18). Khoảng cách = `duration × 0.0343 / 2` cm vì âm thanh đi và về; mực nước = `max(0, 100 - khoảng cách)` cm. Không có echo hoặc khoảng cách ngoài 2–400 cm thì trả giá trị báo lỗi nội bộ.
-2. [`firmware/main.ino`](firmware/main.ino) → `loop()`: đo mỗi giây, dùng số đo mới nhất để gửi mỗi 5 giây; đổi giá trị lỗi thành JSON `null`, không biến lỗi đo thành mực nước 0 cm.
+2. [`firmware/main.ino`](firmware/main.ino) → `loop()`: nếu MQTT đang kết nối, cứ 5 giây đọc mực nước ngay trước khi gửi telemetry; đổi giá trị lỗi thành JSON `null`, không biến lỗi đo thành mực nước 0 cm.
 3. [`backend/app/mqtt.py`](backend/app/mqtt.py) → `_on_message()` → [`backend/app/services/ingestion.py`](backend/app/services/ingestion.py) → `ingest_message()`: lấy mã trạm từ topic, lấy giờ UTC lúc backend nhận, kiểm tra dữ liệu rồi lưu. [`backend/app/services/stations.py`](backend/app/services/stations.py) → `dashboard()` lấy bản ghi mới nhất mỗi trạm cho `GET /dashboard`.
 4. [`frontend/services/monitoring.py`](frontend/services/monitoring.py) → `update_snapshots()` gọi API; [`frontend/components/overview.py`](frontend/components/overview.py) → `render_overview()` đọc `reading.water_level` và hiện `—` nếu không có số đo.
 
