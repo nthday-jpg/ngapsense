@@ -155,7 +155,7 @@ tục. Các khoảng mất mẫu và lần khởi động lại có thể khiế
 
 Backend gửi mỗi câu hỏi tới inference provider để tạo SQL. Sau khi SQL chạy thành công,
 backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải. Nếu bước diễn giải thất bại,
-chatbot hiển thị các giá trị truy vấn trả về. Mỗi lượt gọi inference provider tối đa hai lần,
+chatbot hiển thị kết quả truy vấn dưới dạng JSON. Mỗi lượt gọi inference provider tối đa hai lần,
 với timeout 30 giây mỗi lần và không tự thử lại. Giới hạn đầu ra là 2.048 token khi tạo SQL
 và 1.024 token khi diễn giải. Backend đặt `reasoning_effort=low` cho cả hai lần gọi OpenRouter.
 Streamlit chờ tối đa 75 giây cho mỗi yêu cầu chat.

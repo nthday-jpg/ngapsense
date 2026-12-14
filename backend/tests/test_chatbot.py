@@ -113,7 +113,8 @@ def test_chat_returns_query_results_when_second_inference_fails(admin_headers, c
         response = client.post("/chat", json={"message": "Mực nước?"})
     assert response.status_code == 200 and response.json()["sql"] == sql
     answer = response.json()["answer"]
-    assert "Mực nước (cm): 0" in answer and "```json" not in answer
+    data = json.loads(answer.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert data == {"columns": ["water_level"], "rows": [[0]], "truncated": False}
     assert chatbot_inference.call_count == 2
 
 
@@ -134,6 +135,8 @@ def test_chat_bounds_large_results_for_inference_and_fallback(admin_headers, cha
     chatbot_inference.side_effect = complete
     with TestClient(app, headers=admin_headers) as client:
         response = client.post("/chat", json={"message": "Mưa?"})
-    assert "Chỉ hiển thị một phần" in response.json()["answer"]
+    answer = response.json()["answer"]
+    data = json.loads(answer.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert data == {"columns": ["water_level"], "rows": [[0]], "truncated": True}
     assert oversize not in response.text
     assert chatbot_inference.call_count == 2

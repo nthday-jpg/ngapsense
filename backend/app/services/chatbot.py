@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-from datetime import datetime, timedelta, timezone
 
 import psycopg
 from fastapi import HTTPException
@@ -15,8 +14,6 @@ from app.services.stations import HEARTBEAT_TIMEOUT
 logger = logging.getLogger(__name__)
 ROW_LIMIT = 50
 RESULT_BYTES = 24 * 1024
-VIETNAM_TIME = timezone(timedelta(hours=7))
-Rows = list[tuple[object, ...]]
 
 SQL_PROMPT = f"""
 Translate the user's question into one read-only PostgreSQL query for NgapSense.
@@ -80,7 +77,7 @@ class ChatResponse(BaseModel):
     sql: str | None = None
 
 
-def _read_query(database_url: str, sql: str) -> tuple[list[str], Rows, bool]:
+def _read_query(database_url: str, sql: str) -> tuple[list[str], list[tuple[object, ...]], bool]:
     with psycopg.connect(
         database_url, connect_timeout=3,
         options="-c statement_timeout=3000 -c search_path=pg_catalog,public",
@@ -97,36 +94,6 @@ def _read_query(database_url: str, sql: str) -> tuple[list[str], Rows, bool]:
             columns = [column.name for column in rows.description or ()]
             results = rows.fetchmany(ROW_LIMIT + 1)
     return columns, results[:ROW_LIMIT], len(results) > ROW_LIMIT
-
-
-def _display_value(value: object) -> str:
-    if value is None:
-        return "chưa có dữ liệu"
-    if isinstance(value, datetime) and value.tzinfo is not None:
-        return value.astimezone(VIETNAM_TIME).strftime("%H:%M:%S ngày %d/%m/%Y (UTC+7)")
-    if isinstance(value, bool):
-        return "có" if value else "không"
-    # Render database values as text, not Markdown links, images, or formatting.
-    return re.sub(r"([\\`*_{}\[\]<>!|$&])", r"\\\1", " ".join(str(value).splitlines()))
-
-
-def _fallback_answer(columns: list[str], rows: Rows, truncated: bool) -> str:
-    if not rows and not truncated:
-        return "Không tìm thấy dữ liệu phù hợp với câu hỏi."
-    labels = {
-        "device_id": "Trạm", "water_level": "Mực nước (cm)", "timestamp": "Thời điểm ghi nhận",
-        "mqtt_online": "Trạng thái kết nối MQTT", "last_heartbeat_at": "Tín hiệu cuối",
-    }
-    lines = ["Kết quả truy vấn:"]
-    for row in rows:
-        fields = [
-            f"{labels.get(col) or _display_value(col)}: {_display_value(val)}"
-            for col, val in zip(columns, row)
-        ]
-        lines.append("- " + "; ".join(fields))
-    if truncated:
-        lines.append("Chỉ hiển thị một phần kết quả do giới hạn dữ liệu.")
-    return "\n\n".join(lines)
 
 
 def _completion(client: OpenAI, model: str, prompt: str, content: str, *, max_tokens: int) -> str:
@@ -180,7 +147,7 @@ def answer_question(question: str) -> ChatResponse:
             logger.warning("Chatbot query failed (%s)", type(error).__name__)
             return ChatResponse(answer="Không thực hiện được truy vấn dữ liệu cho câu hỏi này.")
 
-        bounded_rows: Rows = []
+        bounded_rows: list[tuple[object, ...]] = []
         result_size = len(json.dumps(columns, ensure_ascii=False).encode()) + 64
         if result_size >= RESULT_BYTES:
             columns, truncated = [], True
@@ -197,5 +164,6 @@ def answer_question(question: str) -> ChatResponse:
             answer = _completion(client, config.model, ANSWER_PROMPT, content, max_tokens=1024)
         except (APIError, ValueError, AttributeError) as error:
             logger.warning("Chatbot answer generation failed (%s)", type(error).__name__)
-            answer = _fallback_answer(columns, bounded_rows, truncated)
+            data = json.dumps(result, default=str, ensure_ascii=False)
+            answer = f"Chưa thể diễn giải kết quả. Đây là dữ liệu truy vấn.\n\n```json\n{data}\n```"
         return ChatResponse(answer=answer, sql=sql)
