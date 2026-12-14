@@ -23,7 +23,7 @@ def isolated_database_config(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     monkeypatch.setenv("REGISTRATION_KEY", REGISTRATION_KEY)
     for name in tuple(config.os.environ):
-        if name.startswith(("MQTT_", "SMTP_", "LLM_", "CHATBOT_")):
+        if name.startswith(("MQTT_", "SMTP_", "BREVO_", "LLM_", "CHATBOT_")):
             monkeypatch.delenv(name)
     client = Mock()
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
@@ -62,7 +62,7 @@ def chatbot_inference(monkeypatch):
     original_client = chatbot.OpenAI
 
     def mock_client(**options):
-        assert options["timeout"] == 10 and options["max_retries"] == 0
+        assert options["timeout"] == 30 and options["max_retries"] == 0
         assert options["http_client"].follow_redirects is False
         client = original_client(**options)
 

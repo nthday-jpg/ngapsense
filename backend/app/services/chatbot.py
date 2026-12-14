@@ -4,7 +4,7 @@ import logging
 import psycopg
 from fastapi import HTTPException
 from httpx import InvalidURL
-from openai import APIError, DefaultHttpxClient, OpenAI, OpenAIError
+from openai import APIError, DefaultHttpxClient, OpenAI, OpenAIError, omit
 from pydantic import BaseModel
 
 from app.core.config import CHATBOT_ROLE, DEMO_PREFIX, get_chatbot_config
@@ -100,6 +100,7 @@ def _completion(client: OpenAI, model: str, prompt: str, content: str, *, max_to
         model=model,
         messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}],
         max_completion_tokens=max_tokens,
+        reasoning_effort="low" if client.base_url.host == "openrouter.ai" else omit,
     )
     if response.choices:
         choice = response.choices[0]
@@ -117,7 +118,7 @@ def answer_question(question: str) -> ChatResponse:
     http_client = DefaultHttpxClient(follow_redirects=False)
     try:
         client = OpenAI(
-            base_url=config.base_url, api_key=config.api_key, timeout=10.0, max_retries=0,
+            base_url=config.base_url, api_key=config.api_key, timeout=30.0, max_retries=0,
             http_client=http_client,
         )
     except (OpenAIError, InvalidURL, ValueError):
@@ -127,7 +128,7 @@ def answer_question(question: str) -> ChatResponse:
     with client:
         try:
             generated = GeneratedQuery.model_validate_json(
-                _completion(client, config.model, SQL_PROMPT, question, max_tokens=1024)
+                _completion(client, config.model, SQL_PROMPT, question, max_tokens=2048)
             )
         except (APIError, ValueError, AttributeError) as error:
             logger.warning("Chatbot query generation failed (%s)", type(error).__name__)
@@ -159,7 +160,7 @@ def answer_question(question: str) -> ChatResponse:
         result = {"columns": columns, "rows": bounded_rows, "truncated": truncated}
         content = json.dumps({"question": question, "sql": sql, **result}, default=str, ensure_ascii=False)
         try:
-            answer = _completion(client, config.model, ANSWER_PROMPT, content, max_tokens=512)
+            answer = _completion(client, config.model, ANSWER_PROMPT, content, max_tokens=1024)
         except (APIError, ValueError, AttributeError) as error:
             logger.warning("Chatbot answer generation failed (%s)", type(error).__name__)
             data = json.dumps(result, default=str, ensure_ascii=False)

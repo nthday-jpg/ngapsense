@@ -20,6 +20,7 @@ Các biến môi trường tiến trình được ưu tiên.
 | `CHATBOT_DATABASE_URL` | URL kết nối trực tiếp của role `ngapsense_chatbot`, dùng scheme `postgresql://`. |
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Tùy chọn. Điền API key và địa chỉ người gửi đã xác minh trên Brevo để gửi email qua HTTPS. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Tùy chọn. Điền địa chỉ Gmail gửi thư và Google App Password để bật gửi email. |
 | `API_BASE_URL` | Địa chỉ FastAPI cho Streamlit, mặc định `http://127.0.0.1:8000`. |
 
@@ -155,7 +156,9 @@ tục. Các khoảng mất mẫu và lần khởi động lại có thể khiế
 
 Mỗi lượt gửi câu hỏi tới inference provider bên ngoài. Sau khi SQL chạy thành công,
 backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải. Mỗi lượt có tối đa hai lần gọi,
-với timeout 10 giây mỗi lần và không tự thử lại.
+với timeout 30 giây mỗi lần và không tự thử lại. Giới hạn đầu ra là 2.048 token khi tạo SQL
+và 1.024 token khi diễn giải. Backend đặt `reasoning_effort=low` cho cả hai lần gọi OpenRouter.
+Streamlit chờ tối đa 75 giây cho mỗi yêu cầu chat.
 Lịch sử chỉ phục vụ hiển thị trong phiên Streamlit và được xóa khi đăng xuất. Câu hỏi sau được
 xử lý độc lập.
 
@@ -416,21 +419,21 @@ và chỉ ghi telemetry. Nếu mẫu đó đổi mức, backend xử lý như m�
 
 ### Email cảnh báo
 
-Email worker đọc các địa chỉ khác rỗng, loại trùng và đóng phiên PostgreSQL trước
-khi kết nối Gmail qua STARTTLS (`smtp.gmail.com:587`). Mỗi sự kiện tăng mức dùng
-một phiên SMTP và gửi riêng từng địa chỉ. Nội dung plain text gồm mã trạm, mức,
-mực nước, ngưỡng và thời điểm UTC. Sự kiện sau dùng email hiện có lúc worker đọc
-database. Live demo chỉ lưu sự kiện.
+Khi số đo MQTT làm trạm tăng lên mức Theo dõi, Cảnh báo hoặc Nguy hiểm, backend
+ghi sự kiện rồi đưa email vào hàng đợi. Email worker đọc các địa chỉ đã lưu trong
+tài khoản, loại trùng và gửi riêng cho từng người. Nội dung gồm mã trạm, mức,
+mực nước, ngưỡng và thời điểm UTC. Live demo chỉ lưu sự kiện.
 
-Bật xác minh 2 bước cho tài khoản Gmail gửi thư và tạo App Password. Điền Gmail
-vào `SMTP_USERNAME` và App Password vào `SMTP_PASSWORD` trên môi trường FastAPI.
+Trên Render Free Web Service, dùng HTTPS vì dịch vụ chặn cổng SMTP 587. Xác minh
+địa chỉ người gửi trên Brevo và đặt `BREVO_SENDER_EMAIL` cùng `BREVO_API_KEY` trong
+**Environment** của FastAPI. Backend ưu tiên Brevo khi có đủ hai giá trị.
+[Giới hạn Render Free](https://render.com/docs/free) · [Thiết lập Brevo](https://developers.brevo.com/docs/send-a-transactional-email#before-you-start)
+
+Với Gmail SMTP, điền địa chỉ gửi vào `SMTP_USERNAME` và App Password vào
+`SMTP_PASSWORD`. Đường gửi này dùng STARTTLS trên `smtp.gmail.com:587`.
 [Hướng dẫn App Password của Google](https://support.google.com/accounts/answer/185833)
 
-Render Free Web Service chặn cổng SMTP 587. Nếu dùng gói này cho FastAPI, có thể
-chạy một backend demo từ máy local với database thử nghiệm và cùng cấu hình
-broker/root với Wokwi. [Giới hạn Render Free](https://render.com/docs/free)
-
-MVP chấp nhận khả năng mất thư khi địa chỉ sai, SMTP lỗi, hàng đợi RAM đầy hoặc
+MVP chấp nhận khả năng mất thư khi địa chỉ sai, dịch vụ gửi lỗi, hàng đợi RAM đầy hoặc
 tiến trình dừng. MQTT QoS 0 có thể làm mất mẫu boot hoặc lệnh. Nước dao động qua
 ngưỡng có thể tạo nhiều sự kiện tăng mức liên tiếp.
 

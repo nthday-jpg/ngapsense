@@ -1,10 +1,12 @@
 import json
 import ssl
 from datetime import UTC, datetime, timedelta
+from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import DateTime, create_engine, event, select
@@ -149,6 +151,55 @@ def test_email_skips_bad_recipients_and_does_not_connect_for_empty_list(live_api
     }
     assert "Could not send alert to a recipient" in caplog.text
     assert "private-address@example.com" not in caplog.text
+
+
+def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypatch, caplog, admin_headers):
+    engine, publish = live_api
+    monkeypatch.setenv("BREVO_API_KEY", "brevo-test-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "alerts@example.com")
+    smtp = Mock(side_effect=AssertionError("Brevo should not use SMTP"))
+    monkeypatch.setattr(email_alerts.smtplib, "SMTP", smtp)
+    delivered: Queue[httpx.Request] = Queue()
+    with Session(engine) as db, db.begin():
+        db.add_all([
+            User(username=f"user{index}", email=email, password_hash="unused")
+            for index, email in enumerate(("first@example.com", "second@example.com", "first@example.com", ""))
+        ])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        delivered.put(request)
+        recipient = json.loads(request.content)["to"][0]["email"]
+        if recipient == "first@example.com":
+            return httpx.Response(400, json={"message": "private provider response"})
+        return httpx.Response(201, json={"messageId": "test-id"})
+
+    def make_client(**options):
+        return httpx.Client(transport=httpx.MockTransport(respond), **options)
+
+    monkeypatch.setattr(email_alerts, "Client", make_client)
+    with TestClient(main.app, headers=admin_headers) as api:
+        publish(5)
+        for water, label in ((10, "Theo dõi"), (30, "Cảnh báo"), (45, "Nguy hiểm")):
+            publish(water)
+            requests = [delivered.get(timeout=3) for _ in range(2)]
+            recipients = set()
+            for request in requests:
+                assert request.method == "POST" and str(request.url) == "https://api.brevo.com/v3/smtp/email"
+                assert request.headers["api-key"] == "brevo-test-key"
+                body = json.loads(request.content)
+                assert body["sender"] == {"email": "alerts@example.com", "name": "NgậpSense"}
+                assert body["subject"] == f"NgậpSense: {label}"
+                assert f"Mực nước: {water} cm" in body["textContent"]
+                assert len(body["to"]) == 1
+                recipients.add(body["to"][0]["email"])
+            assert recipients == {"first@example.com", "second@example.com"}
+            publish(water, boot=True)
+        assert [alert["level"] for alert in api.get(ALERTS).json()] == ["danger", "warning", "watch"]
+
+    smtp.assert_not_called()
+    assert delivered.empty()
+    assert "Brevo rejected an alert email (HTTP 400)" in caplog.text
+    assert "private provider response" not in caplog.text
 
 
 def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeypatch, admin_headers):

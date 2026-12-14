@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from openai import APIConnectionError
+from openai import APIConnectionError, omit
 
 from app.main import app
 from app.services import chatbot
@@ -59,6 +59,26 @@ def test_invalid_inference_url_fails_only_chat(admin_headers, chatbot_inference,
         assert "example.invalid" not in response.text
         assert client.get("/openapi.json").status_code == 200
     chatbot_inference.assert_not_called()
+
+
+@pytest.mark.parametrize(("base_url", "reasoning_effort"), [
+    ("https://openrouter.ai/api/v1", "low"),
+    ("https://inference.example.invalid/v1", omit),
+])
+def test_chat_passes_model_limits_for_both_calls(base_url, reasoning_effort, admin_headers, chatbot_inference, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", base_url)
+    sql = "SELECT COUNT(*) AS station_count FROM public.stations"
+    monkeypatch.setattr(chatbot, "_read_query", lambda *_: (["station_count"], [(2,)], False))
+    chatbot_inference.side_effect = [json.dumps({"sql": sql, "message": None}), "Có 2 trạm."]
+
+    with TestClient(app, headers=admin_headers) as client:
+        response = client.post("/chat", json={"message": "Có bao nhiêu trạm?"})
+
+    assert response.status_code == 200
+    assert response.json() == {"sql": sql, "answer": "Có 2 trạm."}
+    requests = [call.kwargs for call in chatbot_inference.call_args_list]
+    assert [request["max_completion_tokens"] for request in requests] == [2048, 1024]
+    assert [request["reasoning_effort"] for request in requests] == [reasoning_effort, reasoning_effort]
 
 
 def test_chat_returns_query_results_when_second_inference_fails(admin_headers, chatbot_inference, monkeypatch):

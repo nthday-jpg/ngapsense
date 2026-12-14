@@ -17,6 +17,7 @@ if base_url is None:
     base_url = dotenv_values(ENV_FILE).get("API_BASE_URL")
 API_BASE_URL = ((base_url or "").strip() or "http://127.0.0.1:8000").rstrip("/")
 TIMEOUT_SECONDS = 7
+CHAT_TIMEOUT_SECONDS = 75
 API_ERRORS = {
     "connection": "Không kết nối được với backend hoặc backend phản hồi quá chậm.",
     "response": "Phản hồi từ backend không đúng định dạng.",
@@ -112,7 +113,7 @@ def send_command(device_id: str, action: str) -> dict:
 
 
 def send_chat(message: str) -> dict:
-    return get_json("/chat", method="POST", body={"message": message}, timeout=30)
+    return get_json("/chat", method="POST", body={"message": message}, timeout=CHAT_TIMEOUT_SECONDS)
 
 
 def get_water_alert(device_id: str) -> dict:

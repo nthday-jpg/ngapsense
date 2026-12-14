@@ -124,7 +124,7 @@ def dashboard_session(api, monkeypatch):
         elif url.path == "/alerts":
             body = state["alerts"]
         elif url.path == "/chat":
-            assert request.get_method() == "POST" and 25 < timeout <= 30
+            assert request.get_method() == "POST" and timeout == 75
             assert request.get_header("Content-type") == "application/json"
             state["chat_requests"].append(json.loads(request.data))
             body = {"answer": "Mực nước gần nhất là 12 cm.", "sql": "SELECT water_level FROM public.telemetry LIMIT 1"}

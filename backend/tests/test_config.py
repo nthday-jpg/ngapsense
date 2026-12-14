@@ -61,13 +61,25 @@ def test_mqtt_defaults_match_wokwi_without_env():
 
 
 def test_smtp_configuration_uses_sender_credentials(monkeypatch):
-    assert config.get_smtp_config() is None
+    assert config.get_email_config() is None
     monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
-    assert config.get_smtp_config() is None
+    assert config.get_email_config() is None
     monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
-    settings = config.get_smtp_config()
+    settings = config.get_email_config()
     assert settings == config.SmtpConfig("sender@gmail.com", "test-secret")
     assert "test-secret" not in repr(settings)
+
+
+def test_brevo_requires_both_values_and_takes_precedence_over_smtp(monkeypatch):
+    monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-test-secret")
+    monkeypatch.setenv("BREVO_API_KEY", "brevo-test-secret")
+    assert config.get_email_config() == config.SmtpConfig("sender@gmail.com", "smtp-test-secret")
+
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "alerts@example.com")
+    settings = config.get_email_config()
+    assert settings == config.BrevoConfig("alerts@example.com", "brevo-test-secret")
+    assert "brevo-test-secret" not in repr(settings)
 
 
 def test_mqtt_configuration_precedence(monkeypatch):
