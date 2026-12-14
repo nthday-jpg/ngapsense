@@ -153,8 +153,9 @@ kiểm tra câu SQL và đối chiếu câu trả lời với dashboard. Model c
 phép tính. Lượng mưa trong khoảng thời gian chỉ được suy ra khi có đủ dữ liệu counter liên
 tục. Các khoảng mất mẫu và lần khởi động lại có thể khiến kết quả thiếu.
 
-Mỗi lượt gửi câu hỏi tới inference provider bên ngoài. Sau khi SQL chạy thành công,
-backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải. Mỗi lượt có tối đa hai lần gọi,
+Backend gửi mọi câu hỏi tới inference provider để tạo SQL; không dùng truy vấn viết sẵn.
+Sau khi SQL chạy thành công, backend gửi câu hỏi, SQL và kết quả đã giới hạn để diễn giải;
+nếu không diễn giải được, chatbot trình bày các giá trị trả về. Mỗi lượt có tối đa hai lần gọi,
 với timeout 10 giây mỗi lần và không tự thử lại.
 Lịch sử chỉ phục vụ hiển thị trong phiên Streamlit và được xóa khi đăng xuất. Câu hỏi sau được
 xử lý độc lập.
