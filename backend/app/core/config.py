@@ -21,12 +21,6 @@ class MqttConfig:
 
 
 @dataclass(frozen=True)
-class SmtpConfig:
-    username: str
-    password: str = field(repr=False)
-
-
-@dataclass(frozen=True)
 class BrevoConfig:
     sender: str
     api_key: str = field(repr=False)
@@ -71,17 +65,12 @@ def get_mqtt_config() -> MqttConfig:
     )
 
 
-def get_email_config() -> BrevoConfig | SmtpConfig | None:
+def get_email_config() -> BrevoConfig | None:
     settings = _settings()
     sender = settings.get("BREVO_SENDER_EMAIL", "").strip()
     api_key = settings.get("BREVO_API_KEY", "").strip()
     if sender and api_key:
         return BrevoConfig(sender, api_key)
-
-    username = settings.get("SMTP_USERNAME", "").strip()
-    password = settings.get("SMTP_PASSWORD", "").strip()
-    if username and password:
-        return SmtpConfig(username, password)
     return None
 
 

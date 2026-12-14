@@ -1,4 +1,3 @@
-import smtplib
 import socket
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,7 +8,7 @@ from app import mqtt
 from app.core import config
 from app.core.auth import create_access_token
 from app.db import session
-from app.services import chatbot
+from app.services import chatbot, email_alerts
 
 JWT_SECRET = "test-jwt-secret-for-ngapsense-automated-local-tests-and-fixtures-only"
 REGISTRATION_KEY = "test-registration-key-for-ngapsense"
@@ -23,13 +22,13 @@ def isolated_database_config(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     monkeypatch.setenv("REGISTRATION_KEY", REGISTRATION_KEY)
     for name in tuple(config.os.environ):
-        if name.startswith(("MQTT_", "SMTP_", "BREVO_", "LLM_", "CHATBOT_")):
+        if name.startswith(("MQTT_", "BREVO_", "LLM_", "CHATBOT_")):
             monkeypatch.delenv(name)
     client = Mock()
     client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
     client.socket.return_value = None
     monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
-    monkeypatch.setattr(smtplib, "SMTP", Mock(side_effect=AssertionError("Unexpected SMTP connection")))
+    monkeypatch.setattr(email_alerts, "Client", Mock(side_effect=AssertionError("Unexpected Brevo connection")))
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]

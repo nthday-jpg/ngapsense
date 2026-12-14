@@ -12,7 +12,7 @@ Khi trình bày một luồng, đi theo thứ tự: **thao tác đầu vào → 
 ## Bản đồ dùng chung
 
 - **ESP32:** Mở [`firmware/main.ino`](firmware/main.ino) ở `setup()` và `loop()`, rồi vào từng file `.h`. [`firmware/config.h`](firmware/config.h) chứa `DEVICE_ID`, topic root và các chu kỳ; [`firmware/diagram.json`](firmware/diagram.json) cho thấy linh kiện và dây nối. `firmware/dist/wokwi_sketch.ino` là bản gộp để chạy, không phải điểm bắt đầu để đọc code.
-- **FastAPI:** [`backend/app/main.py`](backend/app/main.py) → `lifespan()` khởi động MQTT client và worker SMTP nếu được cấu hình. [`backend/app/mqtt.py`](backend/app/mqtt.py) nhận bản tin; [`backend/app/api/stations.py`](backend/app/api/stations.py) định nghĩa API đọc dữ liệu và gửi lệnh. ESP32 không gọi REST; Streamlit không kết nối broker hay database trực tiếp.
+- **FastAPI:** [`backend/app/main.py`](backend/app/main.py) → `lifespan()` khởi động MQTT client và worker email nếu đã cấu hình Brevo. [`backend/app/mqtt.py`](backend/app/mqtt.py) nhận bản tin; [`backend/app/api/stations.py`](backend/app/api/stations.py) định nghĩa API đọc dữ liệu và gửi lệnh. ESP32 không gọi REST; Streamlit không kết nối broker hay database trực tiếp.
 - **Streamlit:** [`frontend/app.py`](frontend/app.py) dựng trang và chọn trạm. [`frontend/services/api.py`](frontend/services/api.py) là nơi đối chiếu endpoint và payload. Đọc nhanh hợp đồng REST tại `/docs` của FastAPI.
 
 | Topic dưới `{root}/{device_id}/` | Bên gửi → bên nhận | Nội dung để chỉ trên màn hình |
@@ -60,7 +60,7 @@ Mở [`firmware/servo_control.h`](firmware/servo_control.h): `setupServoControl(
 2. `ingest_message()` gọi `evaluate_readings()`. Khi mức tăng, backend ghi một sự kiện ở mức đích. Mực nước bằng ngưỡng được xếp vào mức tương ứng. Mẫu nước `null` giữ nguyên mức. Telemetry, rule và sự kiện nằm trong cùng transaction.
 3. Sau commit, `_on_message()` gửi lệnh tự động khi đổi mức hoặc khi ESP32 báo `boot:true` với mực nước hợp lệ. [`backend/app/services/email_alerts.py`](backend/app/services/email_alerts.py) lấy email khác rỗng, loại trùng và gửi riêng qua Gmail STARTTLS khi có sự kiện tăng mức. Web đọc sự kiện qua `GET /alerts`.
 
-**Demo:** Với bộ ngưỡng mặc định, tạo lần lượt 5 → 10 → 20 → 30 → 45 → 60 → 35 → 45 cm. Dashboard ghi Watch, Warning, Danger và Danger. Dùng trạm Wokwi và tài khoản thử có email để kiểm tra thư. Live demo ghi sự kiện vào PostgreSQL. Nếu SMTP hỏng, sự kiện và lệnh điều khiển vẫn được xử lý, còn thư có thể bị mất.
+**Demo:** Với bộ ngưỡng mặc định, tạo lần lượt 5 → 10 → 20 → 30 → 45 → 60 → 35 → 45 cm. Dashboard ghi Watch, Warning, Danger và Danger. Dùng trạm Wokwi và tài khoản thử có email để kiểm tra thư. Live demo ghi sự kiện vào PostgreSQL. Nếu Brevo gặp lỗi, sự kiện và lệnh điều khiển vẫn được xử lý, còn thư có thể bị mất.
 
 ### FR11 — Thử nghiệm dự báo mực nước sau 30 phút
 
@@ -119,6 +119,6 @@ Mở [`firmware/servo_control.h`](firmware/servo_control.h): `setupServoControl(
 ## Chạy thử trước buổi bảo vệ
 
 1. Làm theo [README — Cấu hình và chạy](README.md#cấu-hình-và-chạy): khởi tạo database demo, chạy FastAPI một worker và Streamlit. Đối chiếu broker/topic root giữa backend và `firmware/config.h`; nếu sửa firmware nguồn, chạy `uv run python firmware/bundle.py` rồi cập nhật sketch Wokwi. Đăng nhập trước và không chiếu `.env`, JWT hay khóa dịch vụ.
-2. Dùng **cùng một trạm Wokwi**: Hảo đổi khoảng cách, nhấn S/R để chứng minh đầu vào; Duy bấm LED/còi và chỉ ACK; Duy chỉ các dòng đã lưu, Hảo mở biểu đồ và tạo một lần vượt ngưỡng. Sau đó demo chatbot, đăng nhập, trạng thái mất kết nối và dự báo nếu đã chuẩn bị. Trạm `demo-esp32-*` chỉ ghi thẳng DB, không chứng minh được MQTT, điều khiển hay SMTP.
+2. Dùng **cùng một trạm Wokwi**: Hảo đổi khoảng cách, nhấn S/R để chứng minh đầu vào; Duy bấm LED/còi và chỉ ACK; Duy chỉ các dòng đã lưu, Hảo mở biểu đồ và tạo một lần vượt ngưỡng. Sau đó demo chatbot, đăng nhập, trạng thái mất kết nối và dự báo nếu đã chuẩn bị. Trạm `demo-esp32-*` chỉ ghi thẳng DB, không chứng minh được MQTT, điều khiển hay gửi email.
 3. Nếu demo trục trặc, lần theo tầng: **Serial Monitor có JSON? → backend có nhận đúng topic và ghi đúng mã trạm? → API có trả dữ liệu? → UI đang chọn đúng trạm và còn phiên không?** Với lệnh, kiểm tra thêm ACK; với email, phân biệt sự kiện đã lưu và thư đã đến.
 4. Khi cần giải thích tình huống biên, mở test tương ứng: [ingestion](backend/tests/test_ingestion.py), [MQTT/ACK](backend/tests/test_mqtt.py), [ngưỡng/email](backend/tests/test_water_alerts.py), [lịch sử](frontend/tests/test_history.py), [chatbot](backend/tests/test_chatbot.py), [xác thực](backend/tests/test_auth.py), [dashboard](frontend/tests/test_dashboard.py), [dự báo](frontend/tests/test_forecast.py). Test thay thế dịch vụ ngoài không phải bằng chứng đã gửi email thật hay đã chạy trên cloud.

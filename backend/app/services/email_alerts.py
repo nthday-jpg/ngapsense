@@ -1,8 +1,4 @@
 import logging
-import smtplib
-import ssl
-from collections.abc import Sequence
-from email.message import EmailMessage
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
@@ -10,7 +6,7 @@ from httpx import Client, HTTPStatusError, RequestError
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from app.core.config import BrevoConfig, SmtpConfig
+from app.core.config import BrevoConfig
 from app.core.enums import AlertLevel
 from app.models.tables import User
 from app.services.water_alerts import WaterAlertTransition
@@ -20,7 +16,7 @@ EMAIL_TIMEOUT = 5
 LEVEL_LABELS = {AlertLevel.WATCH: "Theo dõi", AlertLevel.WARNING: "Cảnh báo", AlertLevel.DANGER: "Nguy hiểm"}
 
 
-def send_alert(config: BrevoConfig | SmtpConfig, engine: Engine, alert: WaterAlertTransition) -> None:
+def send_alert(config: BrevoConfig, engine: Engine, alert: WaterAlertTransition) -> None:
     with Session(engine) as db:
         recipients = db.scalars(select(User.email).where(User.email != "").distinct()).all()
     if not recipients:
@@ -36,26 +32,6 @@ def send_alert(config: BrevoConfig | SmtpConfig, engine: Engine, alert: WaterAle
         f"Ngưỡng tương ứng: {alert.crossed_threshold_cm:g} cm\n"
         f"Thời điểm nhận số đo (UTC): {alert.timestamp.isoformat()}\n"
     )
-    if isinstance(config, BrevoConfig):
-        _send_brevo(config, recipients, subject, content)
-        return
-
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=EMAIL_TIMEOUT) as smtp:
-        smtp.starttls(context=ssl.create_default_context())
-        smtp.login(config.username, config.password)
-        for recipient in recipients:
-            try:
-                message = EmailMessage()
-                message["Subject"] = subject
-                message["From"] = config.username
-                message["To"] = recipient
-                message.set_content(content)
-                smtp.send_message(message, to_addrs=[recipient])
-            except Exception:
-                logger.warning("Could not send alert to a recipient")
-
-
-def _send_brevo(config: BrevoConfig, recipients: Sequence[str], subject: str, content: str) -> None:
     with Client(headers={"api-key": config.api_key}, timeout=EMAIL_TIMEOUT, follow_redirects=False) as client:
         for recipient in recipients:
             try:
@@ -75,7 +51,7 @@ def _send_brevo(config: BrevoConfig, recipients: Sequence[str], subject: str, co
 class EmailAlerts:
     """Best-effort email delivery off the MQTT network thread."""
 
-    def __init__(self, config: BrevoConfig | SmtpConfig, engine: Engine) -> None:
+    def __init__(self, config: BrevoConfig, engine: Engine) -> None:
         self.config = config
         self.engine = engine
         self._pending: Queue[WaterAlertTransition] = Queue(maxsize=100)

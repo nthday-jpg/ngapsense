@@ -21,7 +21,6 @@ Các biến môi trường tiến trình được ưu tiên.
 | `MQTT_HOST`, `MQTT_PORT` | Tùy chọn, mặc định `broker.emqx.io:1883`. |
 | `MQTT_TOPIC_ROOT` | Tùy chọn, mặc định `ngapsense`. Đặt riêng cho từng nhóm và khớp với `TOPIC_ROOT` trong firmware. |
 | `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Tùy chọn. Điền API key và địa chỉ người gửi đã xác minh trên Brevo để gửi email qua HTTPS. |
-| `SMTP_USERNAME`, `SMTP_PASSWORD` | Tùy chọn. Điền địa chỉ Gmail gửi thư và Google App Password để bật gửi email. |
 | `API_BASE_URL` | Địa chỉ FastAPI cho Streamlit, mặc định `http://127.0.0.1:8000`. |
 
 Chạy lệnh sau hai lần để tạo hai giá trị ngẫu nhiên khác nhau. Điền mỗi giá trị vào
@@ -425,14 +424,15 @@ ghi sự kiện rồi đưa email vào hàng đợi. Email worker đọc các đ
 tài khoản, loại trùng và gửi riêng cho từng người. Nội dung gồm mã trạm, mức,
 mực nước, ngưỡng và thời điểm UTC. Live demo chỉ lưu sự kiện.
 
-Trên Render Free Web Service, dùng HTTPS vì dịch vụ chặn cổng SMTP 587. Xác minh
-địa chỉ người gửi trên Brevo và đặt `BREVO_SENDER_EMAIL` cùng `BREVO_API_KEY` trong
-**Environment** của FastAPI. Backend ưu tiên Brevo khi có đủ hai giá trị.
-[Giới hạn Render Free](https://render.com/docs/free) · [Thiết lập Brevo](https://developers.brevo.com/docs/send-a-transactional-email#before-you-start)
-
-Với Gmail SMTP, điền địa chỉ gửi vào `SMTP_USERNAME` và App Password vào
-`SMTP_PASSWORD`. Đường gửi này dùng STARTTLS trên `smtp.gmail.com:587`.
-[Hướng dẫn App Password của Google](https://support.google.com/accounts/answer/185833)
+1. Trong Brevo, mở **Settings → Senders, Domains, IPs → Senders**, chọn **Add a sender**
+   và hoàn tất xác minh địa chỉ gửi. [Hướng dẫn xác minh người gửi](https://help.brevo.com/hc/en-us/articles/208836149-Create-a-new-sender-From-name-and-From-email)
+2. Tạo và sao chép khóa tại [Brevo API Keys](https://app.brevo.com/settings/keys/api).
+3. Trong **Environment** của dịch vụ FastAPI trên Render, đặt `BREVO_API_KEY` bằng khóa vừa tạo
+   và `BREVO_SENDER_EMAIL` bằng email đã xác minh. Áp dụng cấu hình trên lần deploy mới.
+   Nếu chạy FastAPI local, điền hai biến này trong `.env` rồi khởi động lại backend.
+   [Cấu hình biến môi trường trên Render](https://render.com/docs/configure-environment-variables)
+4. Lưu email nhận trong tài khoản NgậpSense. Dùng trạm MQTT đi từ dưới 10 cm lên
+   từ 10 cm trở lên với ngưỡng mặc định, rồi kiểm tra email **NgậpSense: Theo dõi**.
 
 MVP chấp nhận khả năng mất thư khi địa chỉ sai, dịch vụ gửi lỗi, hàng đợi RAM đầy hoặc
 tiến trình dừng. MQTT QoS 0 có thể làm mất mẫu boot hoặc lệnh. Nước dao động qua
@@ -504,7 +504,7 @@ gần nhất để xem biểu đồ lịch sử. Các mẫu đã có được gi
 cảnh báo. Sau đó demo ghi số đo mỗi 5 giây, gia hạn heartbeat mỗi 30 giây và
 đánh dấu các trạm đang mô phỏng offline khi dừng. Advisory lock giới hạn một
 simulator trên mỗi database. MQTT từ namespace này bị bỏ qua. Demo tạo sự kiện
-khi số đo trực tiếp tăng mức cảnh báo và chạy độc lập với broker và SMTP.
+khi số đo trực tiếp tăng mức cảnh báo và chạy độc lập với broker và hệ thống gửi email.
 
 Để xem database và số dòng trước khi reset, chạy
 `uv run --directory backend python -m app.db.reset_db`. Trên database development
@@ -528,4 +528,4 @@ git status --short
 ```
 
 Đặt `NGAPSENSE_TEST_POSTGRES_BIN` tới thư mục chứa các executable PostgreSQL để
-chạy integration tests với cluster loopback tạm. Test SMTP dùng mock.
+chạy integration tests với cluster loopback tạm. Test gửi email giả lập API Brevo.

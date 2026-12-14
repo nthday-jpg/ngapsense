@@ -1,10 +1,9 @@
 import json
-import ssl
 from datetime import UTC, datetime, timedelta
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -30,8 +29,8 @@ DEFAULTS = {"watch_cm": 10, "warning_cm": 30, "danger_cm": 45}
 def live_api(monkeypatch):
     for name, value in {
         "MQTT_HOST": "127.0.0.1",
-        "SMTP_USERNAME": "sender@gmail.com",
-        "SMTP_PASSWORD": "test-secret",
+        "BREVO_SENDER_EMAIL": "alerts@example.com",
+        "BREVO_API_KEY": "brevo-test-key",
     }.items():
         monkeypatch.setenv(name, value)
 
@@ -63,25 +62,27 @@ def live_api(monkeypatch):
 
 def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin_headers):
     engine, publish = live_api
-    mailer = MagicMock()
-    smtp = mailer.return_value.__enter__.return_value
     sent = Event()
     committed = []
+    deliveries = []
     with Session(engine) as db, db.begin():
         db.add_all([
             User(username=str(index), email=email, password_hash="unused")
             for index, email in enumerate(("first@example.com", "second@example.com", "second@example.com", ""))
         ])
 
-    def observe_committed(message, *, to_addrs):
-        assert to_addrs == [str(message["To"])]
+    def observe_committed(request: httpx.Request) -> httpx.Response:
+        deliveries.append(json.loads(request.content))
         with Session(engine) as db:
             committed.append(list(db.scalars(select(Alert.water_level).order_by(Alert.id))))
         if len(committed) % 2 == 0:
             sent.set()
+        return httpx.Response(201, json={"messageId": "test-id"})
 
-    smtp.send_message.side_effect = observe_committed
-    monkeypatch.setattr(email_alerts.smtplib, "SMTP", mailer)
+    def make_client(**options):
+        return httpx.Client(transport=httpx.MockTransport(observe_committed), **options)
+
+    monkeypatch.setattr(email_alerts, "Client", make_client)
 
     with TestClient(main.app, headers=admin_headers) as api:
         assert api.get(PATH).status_code == 404
@@ -94,20 +95,13 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
 
         publish(35)
         assert sent.wait(3)
-        msg = smtp.send_message.call_args.args[0]
-        assert msg["From"] == "sender@gmail.com"
-        assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list} == {
+        message = deliveries[0]
+        assert {delivery["to"][0]["email"] for delivery in deliveries} == {
             "first@example.com", "second@example.com",
         }
-        assert "Mực nước: 35 cm" in msg.get_content()
-        assert "Ngưỡng tương ứng: 35 cm" in msg.get_content()
-        assert "Cảnh báo" in msg["Subject"]
-        assert "Trạm: device-1" in msg.get_content() and "UTC" in msg.get_content()
-        smtp.login.assert_called_once_with("sender@gmail.com", "test-secret")
-        assert [call[0] for call in smtp.mock_calls] == ["starttls", "login", "send_message", "send_message"]
-        tls = smtp.starttls.call_args.kwargs["context"]
-        assert tls.verify_mode == ssl.CERT_REQUIRED and tls.check_hostname
-        mailer.assert_called_once_with("smtp.gmail.com", 587, timeout=5)
+        content = message["textContent"]
+        assert "Mực nước: 35 cm" in content and "Ngưỡng tương ứng: 35 cm" in content
+        assert "Trạm: device-1" in content and "UTC" in content
         sent.clear()
         assert api.put("/auth/email", json={"email": "new@example.com"}).status_code == 200
 
@@ -116,49 +110,25 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
         publish(34)
         publish(45)
         assert sent.wait(3)
-        assert smtp.send_message.call_count == 4
-        assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list[2:]} == {
+        assert len(deliveries) == 4
+        assert {delivery["to"][0]["email"] for delivery in deliveries[2:]} == {
             "new@example.com", "second@example.com",
         }
         assert committed == [[35], [35], [35, 45], [35, 45]]
         alerts = api.get(ALERTS).json()
         assert [(item["level"], item["water_level"]) for item in alerts] == [("danger", 45), ("warning", 35)]
-    assert mailer.return_value.__exit__.call_count == 2
 
 
-def test_email_skips_bad_recipients_and_does_not_connect_for_empty_list(live_api, monkeypatch, caplog):
+def test_email_does_not_connect_for_empty_recipient_list(live_api):
     engine, _ = live_api
     alert = WaterAlertTransition("device-1", "danger", 46, datetime.now(UTC), 45)
-    config = email_alerts.SmtpConfig("sender@gmail.com", "test-secret")
-    mailer = MagicMock()
-    smtp = mailer.return_value.__enter__.return_value
-    monkeypatch.setattr(email_alerts.smtplib, "SMTP", mailer)
-
+    config = email_alerts.BrevoConfig("alerts@example.com", "brevo-test-key")
     email_alerts.send_alert(config, engine, alert)
-    mailer.assert_not_called()
-
-    with Session(engine) as db, db.begin():
-        db.add_all([
-            User(username=str(index), email=email, password_hash="unused")
-            for index, email in enumerate(("bad\nheader@example.com", "first@example.com", "second@example.com"))
-        ])
-    smtp.send_message.side_effect = [email_alerts.smtplib.SMTPRecipientsRefused({"private-address@example.com": (550, "")}), None]
-    email_alerts.send_alert(config, engine, alert)
-    mailer.assert_called_once()
-    smtp.login.assert_called_once()
-    assert {str(call.args[0]["To"]) for call in smtp.send_message.call_args_list} == {
-        "first@example.com", "second@example.com",
-    }
-    assert "Could not send alert to a recipient" in caplog.text
-    assert "private-address@example.com" not in caplog.text
+    email_alerts.Client.assert_not_called()
 
 
 def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypatch, caplog, admin_headers):
     engine, publish = live_api
-    monkeypatch.setenv("BREVO_API_KEY", "brevo-test-key")
-    monkeypatch.setenv("BREVO_SENDER_EMAIL", "alerts@example.com")
-    smtp = Mock(side_effect=AssertionError("Brevo should not use SMTP"))
-    monkeypatch.setattr(email_alerts.smtplib, "SMTP", smtp)
     delivered: Queue[httpx.Request] = Queue()
     with Session(engine) as db, db.begin():
         db.add_all([
@@ -196,7 +166,6 @@ def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypa
             publish(water, boot=True)
         assert [alert["level"] for alert in api.get(ALERTS).json()] == ["danger", "warning", "watch"]
 
-    smtp.assert_not_called()
     assert delivered.empty()
     assert "Brevo rejected an alert email (HTTP 400)" in caplog.text
     assert "private provider response" not in caplog.text
@@ -240,7 +209,7 @@ def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeyp
 
 def test_defaults_and_threshold_edits_apply_per_station_on_next_reading(live_api, monkeypatch, admin_headers):
     engine, publish = live_api
-    for key in ("SMTP_USERNAME", "SMTP_PASSWORD"):
+    for key in ("BREVO_SENDER_EMAIL", "BREVO_API_KEY"):
         monkeypatch.delenv(key)
     worker = Mock()
     monkeypatch.setattr(main, "EmailAlerts", worker)
@@ -317,10 +286,10 @@ def test_level_changes_and_manual_overrides_share_the_command_topic(live_api, mo
         assert [item["level"] for item in api.get(ALERTS).json()] == ["danger", "danger", "warning", "watch"]
 
 
-def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog, admin_headers):
+def test_email_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog, admin_headers):
     _, publish = live_api
     sent = Event()
-    delivery = Mock(side_effect=[OSError("private SMTP reply"), None])
+    delivery = Mock(side_effect=[OSError("private provider reply"), None])
 
     def deliver(config, engine, alert):
         delivery(config, engine, alert)
@@ -336,4 +305,4 @@ def test_smtp_failure_keeps_committed_alerts_and_worker_continues(live_api, monk
         history = api.get(ALERTS).json()
         assert [item["water_level"] for item in history] == [45, 35]
         assert "Could not email alert for device-1 (OSError)" in caplog.text
-        assert "private SMTP reply" not in caplog.text
+        assert "private provider reply" not in caplog.text

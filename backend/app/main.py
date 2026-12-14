@@ -11,7 +11,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from app.api.auth import router as auth_router
 from app.api.chatbot import router as chatbot_router
 from app.api.stations import router as stations_router
-from app.core.config import BrevoConfig, get_email_config, get_mqtt_config
+from app.core.config import get_email_config, get_mqtt_config
 from app.db.session import get_engine
 from app.mqtt import MqttIngestion
 from app.services.email_alerts import EmailAlerts
@@ -33,8 +33,7 @@ async def lifespan(app: FastAPI):
             worker.start()
             cleanup.callback(worker.stop)
             on_water_alert = worker.enqueue
-            transport = "Brevo HTTPS" if isinstance(email_config, BrevoConfig) else "Gmail SMTP"
-            logger.info("Email alerts enabled via %s", transport)
+            logger.info("Email alerts enabled via Brevo HTTPS")
         else:
             logger.info("Email delivery is unconfigured; water alerts are stored in PostgreSQL")
         ingestion = MqttIngestion(config, engine, on_water_alert=on_water_alert)
