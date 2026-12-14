@@ -495,10 +495,12 @@ uv run --directory backend python -m app.db.live_demo --stations 3 --seconds 30
 ```
 
 Demo mặc định tạo hoặc tái sử dụng 12 trạm có tiền tố dành riêng `demo-esp32-`.
-MQTT từ namespace này bị bỏ qua. Demo ghi mỗi 5 giây, gia hạn heartbeat mỗi
-30 giây và đánh dấu các trạm đang mô phỏng offline khi dừng. Advisory lock
-giới hạn một simulator trên mỗi database. Demo tạo sự kiện khi tăng mức trong
-PostgreSQL và chạy độc lập với broker và SMTP.
+Khi khởi động, demo bù số đo theo nhịp 5 giây cho các khoảng trống trong 6 giờ
+gần nhất để xem biểu đồ lịch sử. Các mẫu đã có được giữ lại và mẫu bù không tạo
+cảnh báo. Sau đó demo ghi số đo mỗi 5 giây, gia hạn heartbeat mỗi 30 giây và
+đánh dấu các trạm đang mô phỏng offline khi dừng. Advisory lock giới hạn một
+simulator trên mỗi database. MQTT từ namespace này bị bỏ qua. Demo tạo sự kiện
+khi số đo trực tiếp tăng mức cảnh báo và chạy độc lập với broker và SMTP.
 
 Để xem database và số dòng trước khi reset, chạy
 `uv run --directory backend python -m app.db.reset_db`. Trên database development

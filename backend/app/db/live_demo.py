@@ -5,6 +5,7 @@ import math
 import random
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from app.services.water_alerts import evaluate_readings
 
 DEMO_LOCK = int.from_bytes(b"NGAPDEMO", "big")
 SAMPLE_SECONDS = 5
+HISTORY_WINDOW = timedelta(hours=6)
 HEARTBEAT_SECONDS = 30
 RAIN_TIP_MM = 0.2794
 RAIN_WINDOW = timedelta(seconds=60)
@@ -86,6 +88,39 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
     return profiles
 
 
+def backfill_history(db: Session, profiles: list[DemoStation], now: datetime) -> int:
+    start = now - HISTORY_WINDOW
+    interval = timedelta(seconds=SAMPLE_SECONDS)
+    stored = 0
+    for index, profile in enumerate(profiles):
+        readings = db.scalars(
+            select(Telemetry)
+            .where(Telemetry.device_id == profile.device_id, Telemetry.timestamp.between(start, now))
+            .order_by(Telemetry.timestamp, Telemetry.id)
+        ).all()
+        previous = None
+        next_sample = start
+        rows = []
+        for reading in chain(readings, (None,)):
+            boundary = now if reading is None else reading.timestamp
+            if boundary.tzinfo is None:
+                boundary = boundary.replace(tzinfo=UTC)
+            last_missing = boundary - interval
+            if next_sample <= last_missing:
+                simulation = DemoStation(profile.device_id, previous) if readings else profile
+                while next_sample <= last_missing:
+                    rows.append(simulation.sample(next_sample))
+                    next_sample += interval
+                if reading is None:
+                    profiles[index] = simulation
+            previous = reading
+            next_sample = boundary + interval
+        if rows:
+            db.execute(insert(Telemetry), rows)
+            stored += len(rows)
+    return stored
+
+
 def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, heartbeat: bool) -> None:
     rows = [profile.sample(now) for profile in profiles]
     db.execute(insert(Telemetry), rows)
@@ -109,6 +144,9 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
     try:
         with Session(connection) as db, db.begin():
             profiles = load_demo_stations(db, count)
+            print(f"Filling missing readings in the last 6 hours for {count} demo stations…", flush=True)
+            stored = backfill_history(db, profiles, datetime.now(UTC))
+        print(f"{stored} historical readings added.", flush=True)
         print(f"Feeding {count} demo stations every {SAMPLE_SECONDS} seconds. Press Ctrl+C to stop.", flush=True)
         next_sample = started = monotonic()
         next_heartbeat = started

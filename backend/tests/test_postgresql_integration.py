@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.api.auth import password_hasher
 from app.core.config import MqttConfig
 from app.db import init_db, reset_db
-from app.db.live_demo import DEMO_LOCK, load_demo_stations, write_samples
+from app.db.live_demo import DEMO_LOCK, backfill_history, load_demo_stations, run_demo, write_samples
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
@@ -410,6 +410,48 @@ def test_dashboard_connectivity_and_latest_match_history(postgres_engine, admin_
     assert not by_id["last-will"]["online"]
     assert by_id["last-will"]["reading"]["water_level"] is None
     assert by_id["last-will"]["reading"]["rain_mm"] == 0
+
+
+def test_demo_backfills_six_hours_for_the_history_api(postgres_engine, admin_headers):
+    now = datetime.now(UTC)
+    device_id = "demo-esp32-existing"
+    existing = [(now - timedelta(hours=4), 28.0), (now - timedelta(minutes=15), 31.0)]
+    with Session(postgres_engine) as db, db.begin():
+        db.add_all([Station(device_id=device_id), Station(device_id="real-station")])
+        db.add_all([
+            Telemetry(device_id=device_id, timestamp=timestamp, water_level=water)
+            for timestamp, water in existing
+        ])
+
+    with postgres_engine.connect() as connection:
+        run_demo(connection, count=2, seconds=1)
+
+    end = datetime.now(UTC)
+    start = end - timedelta(hours=6)
+    with Session(postgres_engine) as db, db.begin():
+        profiles = load_demo_stations(db, 2)
+        assert backfill_history(db, profiles, end) == 0
+        assert db.scalar(select(Telemetry).where(Telemetry.device_id == "real-station")) is None
+        assert db.scalar(select(Alert).where(Alert.timestamp < now)) is None
+        device_ids = [profile.device_id for profile in profiles]
+
+    bounds = {"start": start.isoformat(), "end": end.isoformat()}
+    with TestClient(app, headers=admin_headers) as api:
+        for demo_id in device_ids:
+            response = api.get(f"/stations/{demo_id}/history", params=bounds)
+            assert response.status_code == 200
+            payload = response.json()
+            readings = {
+                datetime.fromisoformat(reading["timestamp"]): reading for reading in payload
+            }
+            dates = list(readings)
+            assert len(dates) == len(payload)
+            assert len(dates) >= 4300
+            assert start <= dates[0] <= start + timedelta(seconds=10)
+            assert end - timedelta(seconds=10) <= dates[-1] <= end
+            assert all(timedelta(0) < right - left <= timedelta(seconds=15) for left, right in zip(dates, dates[1:]))
+            if demo_id == device_id:
+                assert [(timestamp, readings[timestamp]["water_level"]) for timestamp, _ in existing] == existing
 
 
 def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine, monkeypatch):
