@@ -1,63 +1,57 @@
-from datetime import timedelta
+from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import AwareDatetime
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Body, HTTPException, Request
 
-from app.core.auth import require_auth
-from app.db.session import get_db
-from app.mqtt import MqttIngestion
-from app.schemas.stations import (
-    AlertEvent,
-    CommandRequest,
-    CommandResult,
-    StationData,
-    WaterAlertSettings,
-    WaterThresholds,
-)
+from app.core.enums import CommandAction
+from app.db.session import DbSession
+from app.schemas.stations import AlertEvent, StationData, WaterAlertSettings
 from app.schemas.telemetry import TelemetryData
-from app.services import stations as station_service
-from app.services import water_alerts
+from app.services import stations, water_alerts
 
-router = APIRouter(dependencies=[Depends(require_auth)])
-DbSession = Annotated[Session, Depends(get_db)]
+router = APIRouter()
 
 
-@router.get("/dashboard", tags=["Dashboard"])
+@router.get("/dashboard")
 def dashboard(db: DbSession) -> list[StationData]:
-    return station_service.dashboard(db)
+    return stations.dashboard(db)
 
 
-@router.get("/alerts", tags=["Dashboard"])
-def recent_alerts(db: DbSession) -> list[AlertEvent]:
-    return station_service.alerts(db)
+@router.get("/alerts", response_model=list[AlertEvent])
+def recent_alerts(db: DbSession):
+    return stations.alerts(db)
 
 
-@router.get("/stations/{device_id}/history", tags=["Stations"])
-def history(device_id: str, start: AwareDatetime, end: AwareDatetime, db: DbSession) -> list[TelemetryData]:
-    if not timedelta(0) <= end - start <= timedelta(hours=24):
-        raise HTTPException(422, "History range must be between 0 and 24 hours")
-    return station_service.history(db, device_id, start, end)
+@router.get("/stations/{device_id}/history", response_model=list[TelemetryData])
+def history(device_id: str, start: datetime, end: datetime, db: DbSession):
+    # Treat timezone-free bounds as UTC and preserve offsets when supplied.
+    start = start if start.tzinfo else start.replace(tzinfo=UTC)
+    end = end if end.tzinfo else end.replace(tzinfo=UTC)
+    if start > end:
+        raise HTTPException(422, "History start must not be after end")
+    return stations.history(db, device_id, start, end)
 
 
-@router.post("/stations/{device_id}/command", tags=["Stations"])
-def send_command(device_id: str, command: CommandRequest, request: Request, db: DbSession) -> CommandResult:
-    # Release the database connection before waiting for the MQTT ACK.
+@router.post("/stations/{device_id}/command")
+def send_command(
+    device_id: str, action: Annotated[CommandAction, Body(embed=True)], request: Request, db: DbSession,
+) -> dict[str, str]:
     with db.begin():
-        station_service.require_commandable_station(db, device_id)
-    ingestion: MqttIngestion = request.app.state.mqtt_ingestion
-    result = ingestion.send_command(device_id, command.action)
+        stations.require_commandable_station(db, device_id)
+    result = request.app.state.mqtt_ingestion.send_command(device_id, action)
     if result is None:
         raise HTTPException(503, "MQTT unavailable")
     return result
 
 
-@router.get("/stations/{device_id}/water-alert", tags=["Stations"])
-def get_water_alert(device_id: str, db: DbSession) -> WaterAlertSettings:
+@router.get("/stations/{device_id}/water-alert", response_model=WaterAlertSettings)
+def get_water_alert(device_id: str, db: DbSession):
     return water_alerts.get_settings(db, device_id)
 
 
-@router.put("/stations/{device_id}/water-alert", tags=["Stations"])
-def put_water_alert(device_id: str, db: DbSession, thresholds: WaterThresholds) -> WaterAlertSettings:
-    return water_alerts.set_thresholds(db, device_id, thresholds)
+@router.put("/stations/{device_id}/water-alert", response_model=WaterAlertSettings)
+def put_water_alert(
+    device_id: str, db: DbSession,
+    watch_cm: Annotated[float, Body()], warning_cm: Annotated[float, Body()], danger_cm: Annotated[float, Body()],
+):
+    return water_alerts.set_thresholds(db, device_id, watch_cm, warning_cm, danger_cm)

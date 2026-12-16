@@ -13,7 +13,7 @@ AUTH_ERRORS = {
 
 def submit_auth(registering: bool) -> None:
     state = st.session_state
-    username = state.pop("auth_username").strip()
+    username = state.pop("auth_username")
     password = state.pop("auth_password")
     try:
         if registering:
@@ -28,9 +28,7 @@ def submit_auth(registering: bool) -> None:
             state.auth_notice = "Đăng ký thành công. Hãy đăng nhập bằng tài khoản vừa tạo."
         else:
             result = api.login(username, password)
-            state.access_token = result["access_token"]
-            state.email = result["email"]
-            state.username = username
+            state.update(result)
     except api.ApiError as error:
         state.auth_error = AUTH_ERRORS.get(error.code, error.user_message)
 
@@ -39,16 +37,14 @@ def render_auth() -> None:
     state = st.session_state
     st.title("NGAP Sense", anchor=False)
     registering = st.radio("Tài khoản", [LOGIN, REGISTER], key="auth_view", horizontal=True) == REGISTER
-    if state.pop("auth_expired", False):
-        st.warning("Phiên đăng nhập đã hết hạn hoặc không còn hợp lệ. Vui lòng đăng nhập lại.")
     if error := state.pop("auth_error", None):
         st.error(error)
     if notice := state.pop("auth_notice", None):
         st.success(notice)
 
     with st.form("registration" if registering else "login", clear_on_submit=True, width=420):
-        st.text_input("Tên đăng nhập", key="auth_username", help="Từ 1 đến 64 ký tự." if registering else None)
-        st.text_input("Mật khẩu", key="auth_password", type="password", help="Ít nhất 8 ký tự." if registering else None)
+        st.text_input("Tên đăng nhập", key="auth_username")
+        st.text_input("Mật khẩu", key="auth_password", type="password")
         if registering:
             st.text_input("Xác nhận mật khẩu", key="auth_confirmation", type="password")
             st.text_input("Mã đăng ký", key="auth_registration_key", type="password")

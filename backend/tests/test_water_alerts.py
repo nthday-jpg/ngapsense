@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app import main, mqtt
+from app.core import config
 from app.db import session
 from app.models.tables import Alert, Base, Station, User, WaterAlertRule
 from app.services import email_alerts
@@ -32,7 +33,7 @@ def live_api(monkeypatch):
         "BREVO_SENDER_EMAIL": "alerts@example.com",
         "BREVO_API_KEY": "brevo-test-key",
     }.items():
-        monkeypatch.setenv(name, value)
+        monkeypatch.setattr(config, name, value)
 
     class SQLiteTestDateTime(DATETIME):
         _storage_format = DATETIME._storage_format + "+00:00"
@@ -60,7 +61,7 @@ def live_api(monkeypatch):
     return engine, publish
 
 
-def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin_headers):
+def test_email_delivery_follows_committed_crossings(live_api, monkeypatch):
     engine, publish = live_api
     sent = Event()
     committed = []
@@ -68,7 +69,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
     with Session(engine) as db, db.begin():
         db.add_all([
             User(username=str(index), email=email, password_hash="unused")
-            for index, email in enumerate(("first@example.com", "second@example.com", "second@example.com", ""))
+            for index, email in enumerate(("first@example.com", "second@example.com", ""))
         ])
 
     def observe_committed(request: httpx.Request) -> httpx.Response:
@@ -84,7 +85,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
 
     monkeypatch.setattr(email_alerts, "Client", make_client)
 
-    with TestClient(main.app, headers=admin_headers) as api:
+    with TestClient(main.app) as api:
         assert api.get(PATH).status_code == 404
         publish(5)
         assert api.get(PATH).json() == DEFAULTS | {"current_level": 0}
@@ -103,7 +104,7 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
         assert "Mực nước: 35 cm" in content and "Ngưỡng tương ứng: 35 cm" in content
         assert "Trạm: device-1" in content and "UTC" in content
         sent.clear()
-        assert api.put("/auth/email", json={"email": "new@example.com"}).status_code == 200
+        assert api.put("/auth/email", json={"user_id": 1, "email": "new@example.com"}).status_code == 200
 
         publish(None)
         publish(36)
@@ -122,12 +123,11 @@ def test_email_delivery_follows_committed_crossings(live_api, monkeypatch, admin
 def test_email_does_not_connect_for_empty_recipient_list(live_api):
     engine, _ = live_api
     alert = WaterAlertTransition("device-1", "danger", 46, datetime.now(UTC), 45)
-    config = email_alerts.BrevoConfig("alerts@example.com", "brevo-test-key")
-    email_alerts.send_alert(config, engine, alert)
+    email_alerts.send_alert(engine, alert)
     email_alerts.Client.assert_not_called()
 
 
-def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypatch, caplog, admin_headers):
+def test_brevo_sends_per_account_for_each_upward_level_and_continues_on_error(live_api, monkeypatch, caplog):
     engine, publish = live_api
     delivered: Queue[httpx.Request] = Queue()
     with Session(engine) as db, db.begin():
@@ -147,12 +147,12 @@ def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypa
         return httpx.Client(transport=httpx.MockTransport(respond), **options)
 
     monkeypatch.setattr(email_alerts, "Client", make_client)
-    with TestClient(main.app, headers=admin_headers) as api:
+    with TestClient(main.app) as api:
         publish(5)
         for water, label in ((10, "Theo dõi"), (30, "Cảnh báo"), (45, "Nguy hiểm")):
             publish(water)
-            requests = [delivered.get(timeout=3) for _ in range(2)]
-            recipients = set()
+            requests = [delivered.get(timeout=3) for _ in range(3)]
+            recipients = []
             for request in requests:
                 assert request.method == "POST" and str(request.url) == "https://api.brevo.com/v3/smtp/email"
                 assert request.headers["api-key"] == "brevo-test-key"
@@ -161,23 +161,23 @@ def test_brevo_sends_once_per_recipient_for_each_upward_level(live_api, monkeypa
                 assert body["subject"] == f"NgậpSense: {label}"
                 assert f"Mực nước: {water} cm" in body["textContent"]
                 assert len(body["to"]) == 1
-                recipients.add(body["to"][0]["email"])
-            assert recipients == {"first@example.com", "second@example.com"}
+                recipients.append(body["to"][0]["email"])
+            assert sorted(recipients) == ["first@example.com", "first@example.com", "second@example.com"]
             publish(water, boot=True)
         assert [alert["level"] for alert in api.get(ALERTS).json()] == ["danger", "warning", "watch"]
 
     assert delivered.empty()
-    assert "Brevo rejected an alert email (HTTP 400)" in caplog.text
+    assert "Could not send alert email (HTTPStatusError)" in caplog.text
     assert "private provider response" not in caplog.text
 
 
-def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeypatch, admin_headers):
+def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeypatch):
     engine, publish = live_api
     now = datetime.now(UTC)
     bounds = {"start": now - timedelta(minutes=1), "end": now + timedelta(minutes=1)}
     enqueue = Mock()
-    monkeypatch.setattr(email_alerts.EmailAlerts, "enqueue", enqueue)
-    with TestClient(main.app, headers=admin_headers) as api:
+    monkeypatch.setattr(main.ThreadPoolExecutor, "submit", enqueue)
+    with TestClient(main.app) as api:
         publish(5)
         for body in (
             "{}", '{"watch_cm":0,"warning_cm":30,"danger_cm":45}',
@@ -207,15 +207,13 @@ def test_bad_settings_and_rollback_do_not_publish_or_send_mail(live_api, monkeyp
         client.publish.assert_called_once()
 
 
-def test_defaults_and_threshold_edits_apply_per_station_on_next_reading(live_api, monkeypatch, admin_headers):
+def test_defaults_and_threshold_edits_apply_per_station_on_next_reading(live_api, monkeypatch):
     engine, publish = live_api
     for key in ("BREVO_SENDER_EMAIL", "BREVO_API_KEY"):
-        monkeypatch.delenv(key)
-    worker = Mock()
-    monkeypatch.setattr(main, "EmailAlerts", worker)
+        monkeypatch.setattr(config, key, "")
     with Session(engine) as db, db.begin():
         db.add_all([Station(device_id="device-1"), Station(device_id="device-2")])
-    with TestClient(main.app, headers=admin_headers) as api:
+    with TestClient(main.app) as api:
         client = mqtt.mqtt.Client.return_value
         assert api.get(PATH).json() == DEFAULTS | {"current_level": 0}
         custom = {"watch_cm": 20, "warning_cm": 40, "danger_cm": 60}
@@ -233,39 +231,35 @@ def test_defaults_and_threshold_edits_apply_per_station_on_next_reading(live_api
         client.publish.assert_called_once()
         assert api.get(PATH).json()["current_level"] == 2
         assert [item["level"] for item in api.get(ALERTS).json()] == ["warning", "warning", "watch"]
-    worker.assert_not_called()
+    assert main.app.state.mqtt_ingestion.email_worker is None
 
 
-def test_level_changes_and_manual_overrides_share_the_command_topic(live_api, monkeypatch, admin_headers):
+def test_level_changes_and_manual_overrides_share_the_command_topic(live_api, monkeypatch):
     engine, publish = live_api
     enqueue = Mock()
-    monkeypatch.setattr(email_alerts.EmailAlerts, "enqueue", enqueue)
+    monkeypatch.setattr(main.ThreadPoolExecutor, "submit", enqueue)
 
-    with TestClient(main.app, headers=admin_headers) as api:
+    with TestClient(main.app) as api:
         client = mqtt.mqtt.Client.return_value
         ingestion = main.app.state.mqtt_ingestion
         published = []
 
-        def observe_command(topic, raw, *, qos, retain):
+        def observe_command(topic, raw):
             payload = json.loads(raw)
-            assert (topic, qos, retain) == ("ngapsense/device-1/cmd", 0, False)
+            assert topic == "ngapsense/device-1/cmd"
             if payload["action"] == "set_alert_level":
-                assert not ingestion._pending
+                assert not ingestion.pending
                 with Session(engine) as db:
                     rule = db.get_one(WaterAlertRule, "device-1")
                     assert rule.current_level == ("normal", "watch", "warning", "danger").index(payload["level"])
             else:
-                ack = json.dumps({"command_id": payload["command_id"], "result": "success"}).encode()
+                ack = json.dumps({"command_id": payload["command_id"], "result": "success", "error": ""}).encode()
                 client.on_message(client, None, SimpleNamespace(topic=f"{topic}/ack", retain=False, payload=ack))
             published.append(payload.get("level", payload["action"]))
             return client.publish.return_value
 
         client.publish.side_effect = observe_command
         publish(5)
-        with Session(engine) as db, db.begin():
-            station = db.get_one(Station, "device-1")
-            station.mqtt_online = True
-            station.last_heartbeat_at = datetime.now(UTC)
         for water in (10, 20, 30):
             publish(water)
         assert api.post("/stations/device-1/command", json={"action": "led_off"}).json()["result"] == "success"
@@ -280,29 +274,7 @@ def test_level_changes_and_manual_overrides_share_the_command_topic(live_api, mo
         publish(45, device="demo-esp32-test")
 
         assert published == ["watch", "warning", "led_off", "danger", "buzzer_stop", "danger", "warning", "normal", "danger"]
-        assert [(call.args[0].level, call.args[0].crossed_threshold_cm) for call in enqueue.call_args_list] == [
+        assert [(call.args[2].level, call.args[2].crossed_threshold_cm) for call in enqueue.call_args_list] == [
             ("watch", 10), ("warning", 30), ("danger", 45), ("danger", 45),
         ]
         assert [item["level"] for item in api.get(ALERTS).json()] == ["danger", "danger", "warning", "watch"]
-
-
-def test_email_failure_keeps_committed_alerts_and_worker_continues(live_api, monkeypatch, caplog, admin_headers):
-    _, publish = live_api
-    sent = Event()
-    delivery = Mock(side_effect=[OSError("private provider reply"), None])
-
-    def deliver(config, engine, alert):
-        delivery(config, engine, alert)
-        sent.set()
-
-    monkeypatch.setattr(email_alerts, "send_alert", deliver)
-    with TestClient(main.app, headers=admin_headers) as api:
-        publish(5)
-        publish(35)
-        publish(45)
-        assert sent.wait(3)
-        assert delivery.call_count == 2
-        history = api.get(ALERTS).json()
-        assert [item["water_level"] for item in history] == [45, 35]
-        assert "Could not email alert for device-1 (OSError)" in caplog.text
-        assert "private provider reply" not in caplog.text

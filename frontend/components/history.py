@@ -13,6 +13,8 @@ PRESETS = {
     "1 giờ gần nhất": timedelta(hours=1),
     "6 giờ gần nhất": timedelta(hours=6),
     "24 giờ gần nhất": timedelta(hours=24),
+    "7 ngày gần nhất": timedelta(days=7),
+    "30 ngày gần nhất": timedelta(days=30),
 }
 
 
@@ -71,7 +73,7 @@ def plot_readings(readings: list[dict], start: datetime, end: datetime) -> None:
 def render_history(device_id: str | None) -> None:
     with st.container(border=True, key="history_panel"):
         st.subheader("Dữ liệu lịch sử", anchor="history")
-        st.caption("Giờ Việt Nam (UTC+7) · Tối đa 24 giờ mỗi lần tra cứu")
+        st.caption("Giờ Việt Nam (UTC+7)")
         if device_id is None:
             st.session_state.pop("history_snapshot", None)
             st.info("Chưa có trạm để xem lịch sử.")

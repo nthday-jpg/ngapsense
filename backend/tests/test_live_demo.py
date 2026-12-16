@@ -35,9 +35,9 @@ def test_live_demo_reuses_its_stations_and_appends_without_touching_other_statio
 
     next_tick = now + timedelta(seconds=5)
     with Session(engine) as db, db.begin():
-        write_samples(db, profiles, next_tick, heartbeat=True)
+        write_samples(db, profiles, next_tick)
     with Session(engine) as db, db.begin():
-        write_samples(db, profiles, next_tick + timedelta(seconds=5), heartbeat=False)
+        write_samples(db, profiles, next_tick + timedelta(seconds=5))
 
     with Session(engine) as db:
         records = db.scalars(select(Telemetry).where(Telemetry.device_id == DEMO).order_by(Telemetry.id)).all()
@@ -45,9 +45,9 @@ def test_live_demo_reuses_its_stations_and_appends_without_touching_other_statio
         assert 18.0 <= records[1].rain_mm <= records[2].rain_mm
         assert all(row.water_level >= 0 and row.rain_rate >= 0 for row in records)
         demo = db.get_one(Station, DEMO)
-        assert demo.mqtt_online and demo.last_heartbeat_at.replace(tzinfo=UTC) == next_tick
-        assert db.get_one(Station, new_id).mqtt_online
-        assert not db.get_one(Station, OTHER).mqtt_online
+        assert demo.last_seen_at.replace(tzinfo=UTC) == next_tick + timedelta(seconds=5)
+        assert db.get_one(Station, new_id).last_seen_at is not None
+        assert db.get_one(Station, OTHER).last_seen_at is None
         assert db.scalar(select(Telemetry).where(Telemetry.device_id == OTHER)) is None
 
 
@@ -72,18 +72,18 @@ def test_live_demo_uses_shared_alert_rule_and_rolls_back_with_telemetry(engine):
     event.listen(Alert, "before_insert", fail_alert_insert)
     try:
         with pytest.raises(OperationalError), Session(engine) as db, db.begin():
-            write_samples(db, profiles, now, heartbeat=True)
+            write_samples(db, profiles, now)
     finally:
         event.remove(Alert, "before_insert", fail_alert_insert)
 
     with Session(engine) as db:
         assert db.scalar(select(Telemetry)) is None
         assert db.get(WaterAlertRule, DEMO) is None
-        assert not db.get_one(Station, DEMO).mqtt_online
+        assert db.get_one(Station, DEMO).last_seen_at is None
 
     for tick in range(4):
         with Session(engine) as db, db.begin():
-            write_samples(db, profiles, now + timedelta(seconds=5 * tick), heartbeat=True)
+            write_samples(db, profiles, now + timedelta(seconds=5 * tick))
     with Session(engine) as db:
         assert [(alert.device_id, alert.level) for alert in db.scalars(select(Alert).order_by(Alert.id))] == [
             (DEMO, "watch"), (DEMO, "warning"), (DEMO, "danger"),

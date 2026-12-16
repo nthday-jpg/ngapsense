@@ -3,17 +3,6 @@ import streamlit as st
 from services import api
 
 
-def _render_message(role: str, content: str, sql: str | None = None) -> None:
-    with st.chat_message(role):
-        if role == "user":
-            st.text(content)
-        else:
-            st.markdown(content)
-        if sql:
-            with st.expander("SQL đã thực thi"):
-                st.code(sql, language="sql")
-
-
 def render_chatbot() -> None:
     with st.container(border=True, key="query_panel"):
         st.subheader("Truy vấn thông tin với chatbot", anchor="query")
@@ -28,22 +17,25 @@ def render_chatbot() -> None:
         if st.button("Xóa hội thoại", key="clear_chat"):
             st.session_state.pop("chat_history", None)
 
-        history: list[dict] = st.session_state.setdefault("chat_history", [])
+        history = st.session_state.setdefault("chat_history", [])
         messages = st.container()
-        question = st.chat_input("Hỏi về dữ liệu NgậpSense", max_chars=500, key="chat_question")
+        question = st.chat_input("Hỏi về dữ liệu NgậpSense", key="chat_question")
         with messages:
-            for message in history:
-                _render_message(**message)
+            for role, content in history:
+                with st.chat_message(role):
+                    if role == "user":
+                        st.text(content)
+                    else:
+                        st.markdown(content)
             if question and question.strip():
                 question = question.strip()
-                history.append({"role": "user", "content": question})
-                _render_message("user", question)
-                with st.spinner("Đang truy vấn dữ liệu…"):
+                history.append(("user", question))
+                with st.chat_message("user"):
+                    st.text(question)
+                with st.chat_message("assistant"), st.spinner("Đang truy vấn dữ liệu…"):
                     try:
-                        response = api.send_chat(question)
+                        answer = api.send_chat(question)
                     except api.ApiError as error:
-                        detail = "Chatbot chưa khả dụng." if error.code == 503 else error.user_message
-                        response = {"answer": detail, "sql": None}
-                reply = {"role": "assistant", "content": response["answer"], "sql": response["sql"]}
-                history.append(reply)
-                _render_message(**reply)
+                        answer = "Chatbot chưa khả dụng." if error.code == 503 else error.user_message
+                    st.markdown(answer)
+                history.append(("assistant", answer))

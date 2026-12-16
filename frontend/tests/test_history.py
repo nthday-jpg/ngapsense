@@ -27,11 +27,12 @@ def test_history_refresh_is_independent_of_live_dashboard(dashboard):
     app.selectbox(key="selected_station").select("station-2").run()
     assert len(history_requests(requests)) == 2
     assert history_requests(requests)[-1].path == "/stations/station-2/history"
-    app.selectbox(key="history_range").select("24 giờ gần nhất").run()
-    start, end = bounds(history_requests(requests)[-1])
-    assert end - start == timedelta(hours=24)
+    for preset, days in (("7 ngày gần nhất", 7), ("30 ngày gần nhất", 30)):
+        app.selectbox(key="history_range").select(preset).run()
+        start, end = bounds(history_requests(requests)[-1])
+        assert end - start == timedelta(days=days)
     app.button(key="refresh_history").click().run()
-    assert len(history_requests(requests)) == 4
+    assert len(history_requests(requests)) == 5
     assert app.selectbox(key="selected_station").value == "station-2"
     assert not app.exception
 

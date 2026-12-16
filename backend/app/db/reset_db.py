@@ -14,8 +14,6 @@ RESET_TABLES = {Alert.__tablename__, Station.__tablename__, Telemetry.__tablenam
 
 def reset_database(connection: Connection, *, confirm: bool) -> bool:
     database, schema = connection.execute(select(func.current_database(), func.current_schema())).one()
-    if schema is None:
-        raise RuntimeError("No default PostgreSQL schema is available for the configured role.")
     url = connection.engine.url
     print(f"Target: {url.host}:{url.port or 5432} / {database}.{schema}", flush=True)
 
@@ -50,14 +48,8 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        engine = get_engine()
-        try:
-            with engine.begin() as connection:
-                if not args.confirm:
-                    connection.execute(text("SET TRANSACTION READ ONLY"))
-                deleted = reset_database(connection, confirm=args.confirm)
-        finally:
-            engine.dispose()
+        with get_engine().begin() as connection:
+            deleted = reset_database(connection, confirm=args.confirm)
     except SQLAlchemyError:
         raise SystemExit("Could not reset the database. Check access, active writers and external foreign keys.") from None
     except RuntimeError as error:

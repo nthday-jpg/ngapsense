@@ -9,19 +9,19 @@ from itertools import chain
 from time import monotonic, sleep
 from uuid import uuid4
 
-from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy import Connection, func, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import DEMO_PREFIX
 from app.db.session import get_engine
 from app.models.tables import Station, Telemetry
-from app.services.water_alerts import evaluate_readings
+from app.services.stations import latest_reading
+from app.services.water_alerts import evaluate_reading
 
 DEMO_LOCK = int.from_bytes(b"NGAPDEMO", "big")
 SAMPLE_SECONDS = 5
 HISTORY_WINDOW = timedelta(hours=6)
-HEARTBEAT_SECONDS = 30
 RAIN_TIP_MM = 0.2794
 RAIN_WINDOW = timedelta(seconds=60)
 
@@ -74,13 +74,7 @@ def load_demo_stations(db: Session, count: int) -> list[DemoStation]:
         select(Station.device_id).where(Station.device_id.startswith(DEMO_PREFIX))
         .order_by(Station.device_id).limit(count)
     ).all()
-    profiles = []
-    for device_id in device_ids:
-        latest = db.scalar(
-            select(Telemetry).where(Telemetry.device_id == device_id)
-            .order_by(Telemetry.timestamp.desc(), Telemetry.id.desc()).limit(1)
-        )
-        profiles.append(DemoStation(device_id, latest))
+    profiles = [DemoStation(device_id, latest_reading(db, device_id)) for device_id in device_ids]
     for _ in range(count - len(profiles)):
         device_id = f"{DEMO_PREFIX}{uuid4().hex[:10]}"
         db.add(Station(device_id=device_id))
@@ -103,8 +97,6 @@ def backfill_history(db: Session, profiles: list[DemoStation], now: datetime) ->
         rows = []
         for reading in chain(readings, (None,)):
             boundary = now if reading is None else reading.timestamp
-            if boundary.tzinfo is None:
-                boundary = boundary.replace(tzinfo=UTC)
             last_missing = boundary - interval
             if next_sample <= last_missing:
                 simulation = DemoStation(profile.device_id, previous) if readings else profile
@@ -121,18 +113,13 @@ def backfill_history(db: Session, profiles: list[DemoStation], now: datetime) ->
     return stored
 
 
-def write_samples(db: Session, profiles: list[DemoStation], now: datetime, *, heartbeat: bool) -> None:
-    rows = [profile.sample(now) for profile in profiles]
-    db.execute(insert(Telemetry), rows)
-    if heartbeat:
-        db.execute(update(Station), [
-            {
-                "device_id": row["device_id"], "mqtt_online": True,
-                "last_heartbeat_at": now,
-            }
-            for row in rows
-        ])
-    evaluate_readings(db, {row["device_id"]: row["water_level"] for row in rows}, now)
+def write_samples(db: Session, profiles: list[DemoStation], now: datetime) -> None:
+    for profile in profiles:
+        row = profile.sample(now)
+        station = db.get_one(Station, profile.device_id)
+        station.last_seen_at = now
+        db.add(Telemetry(**row))
+        evaluate_reading(db, profile.device_id, row["water_level"], now)
 
 
 def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
@@ -140,63 +127,38 @@ def run_demo(connection: Connection, count: int, seconds: int | None) -> None:
         if not connection.scalar(select(func.pg_try_advisory_lock(DEMO_LOCK))):
             raise RuntimeError("A live NgapSense simulator is already running for this database.")
 
-    profiles = []
     try:
         with Session(connection) as db, db.begin():
             profiles = load_demo_stations(db, count)
-            print(f"Filling missing readings in the last 6 hours for {count} demo stations…", flush=True)
             stored = backfill_history(db, profiles, datetime.now(UTC))
-        print(f"{stored} historical readings added.", flush=True)
-        print(f"Feeding {count} demo stations every {SAMPLE_SECONDS} seconds. Press Ctrl+C to stop.", flush=True)
-        next_sample = started = monotonic()
-        next_heartbeat = started
-        deadline = started + seconds if seconds is not None else math.inf
-        batches = 0
+        print(f"{stored} historical readings added for {count} demo stations.", flush=True)
+        next_sample = monotonic()
+        deadline = next_sample + seconds if seconds is not None else math.inf
         while next_sample < deadline:
             sleep(max(0.0, next_sample - monotonic()))
             now = datetime.now(UTC)
-            heartbeat = monotonic() >= next_heartbeat
             with Session(connection) as db, db.begin():
-                write_samples(db, profiles, now, heartbeat=heartbeat)
-            batches += 1
-            if heartbeat:
-                print(f"{now.isoformat(timespec='seconds')} · {batches * count} readings stored", flush=True)
-                next_heartbeat = monotonic() + HEARTBEAT_SECONDS
+                write_samples(db, profiles, now)
+            print(f"{now.isoformat(timespec='seconds')} · {count} readings stored", flush=True)
             next_sample = max(next_sample + SAMPLE_SECONDS, monotonic())
         sleep(max(0.0, deadline - monotonic()))
     finally:
-        try:
-            if profiles and not connection.invalidated:
-                with connection.begin():
-                    connection.execute(update(Station).where(
-                        Station.device_id.in_([profile.device_id for profile in profiles]),
-                    ).values(mqtt_online=False))
-        finally:
-            if not connection.invalidated:
-                with connection.begin():
-                    connection.execute(select(func.pg_advisory_unlock(DEMO_LOCK)))
-
-
-def positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
+        if not connection.invalidated:
+            with connection.begin():
+                connection.execute(select(func.pg_advisory_unlock(DEMO_LOCK)))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stations", type=positive_int, default=12, help="Number of demo stations (default 12).")
-    parser.add_argument("--seconds", type=positive_int, help="Stop after this many seconds. Runs until Ctrl+C by default.")
+    parser.add_argument("--stations", type=int, default=12, help="Number of demo stations (default 12).")
+    parser.add_argument("--seconds", type=int, help="Stop after this many seconds. Runs until Ctrl+C by default.")
     args = parser.parse_args()
+    if args.stations < 1 or (args.seconds is not None and args.seconds < 1):
+        parser.error("--stations and --seconds must be positive")
 
     try:
-        engine = get_engine()
-        try:
-            with engine.connect() as connection:
-                run_demo(connection, args.stations, args.seconds)
-        finally:
-            engine.dispose()
+        with get_engine().connect() as connection:
+            run_demo(connection, args.stations, args.seconds)
     except KeyboardInterrupt:
         print("Live demo stopped.", flush=True)
     except SQLAlchemyError:

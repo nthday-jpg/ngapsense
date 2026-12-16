@@ -1,18 +1,18 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat
+from pydantic import BaseModel, ConfigDict
 
 
 class TelemetryMeasurements(BaseModel):
-    water_level: StrictFloat | None
-    rain_mm: StrictFloat | None
-    rain_rate: StrictFloat | None
+    water_level: float | None = None
+    rain_mm: float | None = None
+    rain_rate: float | None = None
     rssi: int | None = None
     uptime_ms: int | None = None
 
 
 class TelemetryPayload(TelemetryMeasurements):
-    boot: StrictBool = False
+    boot: bool = False
 
 
 class TelemetryData(TelemetryMeasurements):

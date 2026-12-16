@@ -20,11 +20,11 @@ def update_snapshots(state, refresh: bool) -> None:
         if data is not None:
             state.dashboard_data = {station["device_id"]: station for station in data}
             state.dashboard_updated_at = datetime.now(UTC).isoformat()
-        state.dashboard_next_poll = (now if error is None else monotonic()) + LIVE_POLL_INTERVAL.total_seconds()
+        state.dashboard_next_poll = now + LIVE_POLL_INTERVAL.total_seconds()
 
     if refresh or now >= state.get("alerts_next_poll", 0):
         data, error = fetch(api.get_alerts)
         state.alerts_error = error
         if data is not None:
             state.alerts_data = data
-        state.alerts_next_poll = (now if error is None else monotonic()) + ALERTS_POLL_SECONDS
+        state.alerts_next_poll = now + ALERTS_POLL_SECONDS

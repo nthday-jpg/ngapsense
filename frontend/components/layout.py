@@ -92,12 +92,12 @@ def render_extensions(stations: dict, selected: str | None, *, stale: bool) -> N
                 email = st.text_input("Email mới", help="Để trống rồi lưu để xóa email.")
                 if st.form_submit_button("Lưu email"):
                     try:
-                        st.session_state.email = api.save_email(email)
+                        st.session_state.email = api.save_email(st.session_state.user_id, email)
                     except api.ApiError as error:
                         st.error(error.user_message)
                     else:
                         st.success("Đã lưu email.")
             st.text(f"Email đang sử dụng: {st.session_state.get('email') or 'Chưa cập nhật'}")
-            st.button("Đăng xuất", key="logout", on_click=api.clear_session)
+            st.button("Đăng xuất", key="logout", on_click=st.session_state.clear)
 
     render_chatbot()

@@ -23,12 +23,10 @@
 
 #define TOPIC_ROOT      "ngapsense"
 #define TOPIC_TELEMETRY TOPIC_ROOT "/" DEVICE_ID "/telemetry"
-#define TOPIC_STATUS    TOPIC_ROOT "/" DEVICE_ID "/status"
 #define TOPIC_CMD       TOPIC_ROOT "/" DEVICE_ID "/cmd"
 #define TOPIC_CMD_ACK   TOPIC_ROOT "/" DEVICE_ID "/cmd/ack"
 
 #define TELEMETRY_INTERVAL_MS 5000UL
-#define HEARTBEAT_INTERVAL_MS 30000UL
 
 #define SERVO_PIN 25
 #define SERVO_BUTTON_PIN 26

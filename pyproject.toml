@@ -15,7 +15,7 @@ dependencies = [
     "streamlit>=1.66.1",
     "uvicorn>=0.54.0",
     "pwdlib[argon2]>=0.4.2,<1",
-    "pyjwt>=2.10.1,<3",
+    "httpx>=0.28,<1",
     "openai>=2,<3",
 ]
 

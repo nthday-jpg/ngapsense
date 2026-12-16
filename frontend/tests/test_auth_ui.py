@@ -1,5 +1,5 @@
 DATA_SNAPSHOTS = {"dashboard_data", "alerts_data", "history_snapshot", "water_alert_snapshot"}
-SESSION_KEYS = DATA_SNAPSHOTS | {"access_token", "username", "email"}
+SESSION_KEYS = DATA_SNAPSHOTS | {"user_id", "username", "email"}
 
 
 def button(app, label):
@@ -46,7 +46,7 @@ def test_registration_and_login_gate_dashboard_until_authenticated(dashboard_ses
     assert not app.exception and app.dataframe
     assert app.session_state["username"] == "admin"
     assert app.session_state["email"] == "admin@example.com"
-    assert app.session_state["access_token"]
+    assert app.session_state["user_id"]
     assert "auth_password" not in app.session_state
     assert [request.path for request in requests[:4]] == ["/auth/register", "/auth/login", "/auth/login", "/dashboard"]
 
@@ -81,15 +81,11 @@ def test_logout_clears_session_and_reloads_data_for_next_account(dashboard):
     assert [request.path for request in requests] == ["/auth/login", "/dashboard", "/alerts"]
 
 
-def test_business_401_returns_to_login_without_loading_other_data(dashboard):
-    app, state, requests = dashboard
+def test_blank_username_keeps_dashboard_visible(dashboard_session):
+    app, _, requests = dashboard_session
     app.run()
-    state["http_errors"]["/dashboard"] = 401
-    requests.clear()
-
-    app.button(key="refresh_live").click().run()
-    assert not app.exception and not app.dataframe
-    assert "Phiên đăng nhập" in app.warning[0].value
-    assert app.radio(key="auth_view").value == "Đăng nhập"
-    assert all(key not in app.session_state for key in SESSION_KEYS)
-    assert [request.path for request in requests] == ["/dashboard"]
+    login(app, username="")
+    assert not app.exception and app.dataframe
+    assert app.session_state["username"] == ""
+    assert app.session_state["user_id"] == 2
+    assert [request.path for request in requests[:3]] == ["/auth/login", "/dashboard", "/alerts"]

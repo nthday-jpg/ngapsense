@@ -9,8 +9,8 @@ def test_chat_submission_is_not_repeated_on_refresh_and_logout_clears_history(da
     assert not app.exception
     assert state["chat_requests"] == [{"message": question}]
     assert [message.name for message in app.chat_message] == ["user", "assistant"]
-    sql_panel = next(panel for panel in app.expander if panel.label == "SQL đã thực thi")
-    assert sql_panel.code[0].value == "SELECT water_level FROM public.telemetry LIMIT 1"
+    assert not app.code
+    assert app.session_state["chat_history"][-1] == ("assistant", "Mực nước gần nhất là 12 cm.")
 
     app.run()
     state["clock"] += 5

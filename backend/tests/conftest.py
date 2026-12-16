@@ -6,44 +6,34 @@ import pytest
 
 from app import mqtt
 from app.core import config
-from app.core.auth import create_access_token
 from app.db import session
 from app.services import chatbot, email_alerts
 
-JWT_SECRET = "test-jwt-secret-for-ngapsense-automated-local-tests-and-fixtures-only"
 REGISTRATION_KEY = "test-registration-key-for-ngapsense"
 
 
 @pytest.fixture(autouse=True)
-def isolated_database_config(monkeypatch, tmp_path):
+def isolated_database_config(monkeypatch):
     engine_getter = session.get_engine
-    # Tests never use a developer's real .env or database credentials.
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
-    monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
-    monkeypatch.setenv("REGISTRATION_KEY", REGISTRATION_KEY)
-    for name in tuple(config.os.environ):
-        if name.startswith(("MQTT_", "BREVO_", "LLM_", "CHATBOT_")):
-            monkeypatch.delenv(name)
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "CHATBOT_DATABASE_URL", "BREVO_API_KEY", "BREVO_SENDER_EMAIL"):
+        monkeypatch.setattr(config, name, "")
+    monkeypatch.setattr(config, "REGISTRATION_KEY", REGISTRATION_KEY)
+    monkeypatch.setattr(config, "MQTT_HOST", "broker.emqx.io")
+    monkeypatch.setattr(config, "MQTT_PORT", 1883)
+    monkeypatch.setattr(config, "MQTT_TOPIC_ROOT", "ngapsense")
     client = Mock()
-    client.loop_start.return_value = mqtt.mqtt.MQTT_ERR_SUCCESS
-    client.socket.return_value = None
+    client.publish.return_value.rc = mqtt.mqtt.MQTT_ERR_SUCCESS
     monkeypatch.setattr(mqtt.mqtt, "Client", Mock(return_value=client))
     monkeypatch.setattr(email_alerts, "Client", Mock(side_effect=AssertionError("Unexpected Brevo connection")))
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
-        monkeypatch.setenv("DATABASE_URL", f"postgresql+psycopg://test:unit-test-secret@127.0.0.1:{port}/test")
-        try:
-            yield
-        finally:
-            if engine_getter.cache_info().currsize:
-                engine_getter().dispose()
-            engine_getter.cache_clear()
-
-
-@pytest.fixture
-def admin_headers():
-    return {"Authorization": f"Bearer {create_access_token(1, JWT_SECRET)}"}
+        monkeypatch.setattr(config, "DATABASE_URL", f"postgresql+psycopg://test@127.0.0.1:{port}/test?connect_timeout=2&sslmode=disable")
+        yield
+    for get_engine in (engine_getter, chatbot.chatbot_engine):
+        if get_engine.cache_info().currsize:
+            get_engine().dispose()
+        get_engine.cache_clear()
 
 
 @pytest.fixture
@@ -53,23 +43,20 @@ def registration_key():
 
 @pytest.fixture
 def chatbot_inference(monkeypatch):
-    monkeypatch.setenv("LLM_BASE_URL", "https://inference.example.invalid/v1")
-    monkeypatch.setenv("LLM_API_KEY", "fixture-llm-key")
-    monkeypatch.setenv("LLM_MODEL", "fixture-model")
-    monkeypatch.setenv("CHATBOT_DATABASE_URL", "postgresql://ngapsense_chatbot@127.0.0.1/test")
+    monkeypatch.setattr(config, "LLM_BASE_URL", "https://inference.example.invalid/v1")
+    monkeypatch.setattr(config, "LLM_API_KEY", "fixture-llm-key")
+    monkeypatch.setattr(config, "LLM_MODEL", "fixture-model")
+    monkeypatch.setattr(config, "CHATBOT_DATABASE_URL", "postgresql://ngapsense_chatbot@127.0.0.1/test")
     infer = Mock()
     original_client = chatbot.OpenAI
 
     def mock_client(**options):
-        assert options["timeout"] == 30 and options["max_retries"] == 0
-        assert options["http_client"].follow_redirects is False
         client = original_client(**options)
 
         def complete(**request):
             assert request["model"] == "fixture-model" and request["max_completion_tokens"] > 0
-            content = infer(**request)
             return SimpleNamespace(choices=[SimpleNamespace(
-                finish_reason="stop", message=SimpleNamespace(content=content),
+                message=SimpleNamespace(content=infer(**request)),
             )])
 
         client.chat.completions.create = complete

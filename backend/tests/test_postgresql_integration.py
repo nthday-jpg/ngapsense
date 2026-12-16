@@ -10,25 +10,27 @@ from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, func, inspect, select, text
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.api.auth import password_hasher
-from app.core.config import MqttConfig
+from app import mqtt
+from app.core import config
 from app.db import init_db, reset_db
 from app.db.live_demo import DEMO_LOCK, backfill_history, load_demo_stations, run_demo, write_samples
 from app.db.session import get_engine
 from app.main import app
 from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
-from app.services import chatbot
+from app.services import chatbot, ingestion, stations
 from app.services.ingestion import ingest_message
 
 CHATBOT_ROLE_SQL = Path(chatbot.__file__).resolve().parents[1] / "db" / "chatbot_role.sql"
@@ -94,7 +96,7 @@ def empty_postgres_engine(isolated_postgresql, monkeypatch):
     finally:
         cluster.dispose()
     url = make_url(isolated_postgresql).set(database=name)
-    monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
+    monkeypatch.setattr(config, "DATABASE_URL", url.render_as_string(hide_password=False))
     return get_engine()
 
 
@@ -124,12 +126,12 @@ def chatbot_database(postgres_engine, chatbot_inference, monkeypatch):
     install_chatbot_role(postgres_engine)
     role_url = postgres_engine.url.set(drivername="postgresql", username="ngapsense_chatbot")
     dsn = role_url.render_as_string(hide_password=False)
-    monkeypatch.setenv("CHATBOT_DATABASE_URL", dsn)
+    monkeypatch.setattr(config, "CHATBOT_DATABASE_URL", dsn)
     return dsn
 
 
 def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
-    chatbot_database, chatbot_inference, admin_headers, monkeypatch,
+    chatbot_database, chatbot_inference,
 ):
     sql = """
         WITH readings AS (
@@ -140,25 +142,15 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
         )
         SELECT device_id, cm, timestamp FROM readings ORDER BY position;
     """.strip()
-    connections = []
-    connect = psycopg.connect
     question = "Liệt kê số đo tại trạm station-a."
-
-    def connect_chatbot(dsn="", **options):
-        connection = connect(dsn, **options)
-        if dsn == chatbot_database:
-            connections.append(connection)
-        return connection
-
-    monkeypatch.setattr(chatbot.psycopg, "connect", connect_chatbot)
 
     def respond(**request):
         content = request["messages"][-1]["content"]
         if content == question:
             assert "public.telemetry" in request["messages"][0]["content"]
-            return json.dumps({"sql": sql, "message": None})
+            return json.dumps({"sql": sql, "message": ""})
         data = json.loads(content)
-        assert len(connections) == 1 and connections[0].closed
+        assert chatbot.chatbot_engine().pool.checkedout() == 0
         assert data["question"] == question and data["sql"] == sql and data["truncated"] is True
         assert data["columns"] == ["device_id", "cm", "timestamp"]
         assert len(data["rows"]) == 50
@@ -167,16 +159,16 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
         return "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước."
 
     chatbot_inference.side_effect = respond
-    with TestClient(app, headers=admin_headers) as client:
+    with TestClient(app) as client:
         response = client.post("/chat", json={"message": question})
     assert response.status_code == 200
-    assert response.json() == {"answer": "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước.", "sql": sql}
+    assert response.json() == {"answer": "Có 50 dòng được hiển thị. Dòng đầu thiếu số đo mực nước."}
     assert chatbot_inference.call_count == 2
 
 
 def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
     for sql in (
-        "UPDATE public.stations SET mqtt_online = true",
+        "UPDATE public.stations SET last_seen_at = now()",
         "SELECT password_hash FROM public.users",
         "SELECT email FROM public.users",
     ):
@@ -187,36 +179,31 @@ def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
         connection.read_only = True
         connection.execute("CREATE TEMP TABLE denied (id integer)")
 
-    assert chatbot._read_query(chatbot_database, "SELECT current_setting('transaction_read_only') AS mode") == (
-        ["mode"], [("on",)], False,
-    )
+    assert chatbot.read_query(
+        "SELECT current_user, current_setting('transaction_read_only'), current_setting('statement_timeout')"
+    )["rows"] == [
+        ["ngapsense_chatbot", "on", "3s"],
+    ]
 
 
-def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_database, chatbot_inference, admin_headers):
-    with TestClient(app, headers=admin_headers) as client:
+def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_database, chatbot_inference):
+    with TestClient(app) as client:
         for sql in (
             "SELECT missing_column FROM public.telemetry",
             "SELECT 1; SELECT 2",
-            "WITH changed AS (UPDATE public.stations SET mqtt_online = true RETURNING *) SELECT * FROM changed",
+            "WITH changed AS (UPDATE public.stations SET last_seen_at = now() RETURNING *) SELECT * FROM changed",
             "SELECT pg_sleep(4)",
         ):
             chatbot_inference.reset_mock()
-            chatbot_inference.return_value = json.dumps({"sql": sql, "message": None})
+            chatbot_inference.return_value = json.dumps({"sql": sql, "message": ""})
             response = client.post("/chat", json={"message": "Mực nước?"})
-            assert response.status_code == 200 and response.json()["sql"] is None
-            assert response.json()["answer"].startswith("Truy vấn vượt quá" if "pg_sleep" in sql else "Không thực hiện")
+            assert response.status_code == 200 and set(response.json()) == {"answer"}
+            assert response.json()["answer"].startswith("Không thực hiện")
             assert sql not in response.text
             assert chatbot_inference.call_count == 1
         dashboard_response = client.get("/dashboard")
         assert dashboard_response.status_code == 200
         assert dashboard_response.json()[0]["device_id"] == "station-a"
-
-
-def test_chat_rejects_the_main_database_role(postgres_engine):
-    dsn = postgres_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
-    with pytest.raises(chatbot.HTTPException) as error:
-        chatbot._read_query(dsn, "SELECT 1")
-    assert error.value.status_code == 503
 
 
 def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):
@@ -235,50 +222,12 @@ def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, r
         assert sorted([first.result().status_code, second.result().status_code]) == [201, 409]
         login = api.post("/auth/login", json={"username": payload["username"], "password": payload["password"]})
         assert login.status_code == 200
-        assert api.get("/dashboard", headers={"Authorization": f"Bearer {login.json()['access_token']}"}).json() == []
+        assert api.get("/dashboard").json() == []
     with Session(postgres_engine) as db:
         assert db.scalars(select(User.username)).all() == ["admin"]
 
 
-def test_statement_timeout_and_session_settings_survive_rollback(postgres_engine):
-    with postgres_engine.begin() as connection, postgres_engine.begin() as other:
-        for session in (connection, other):
-            assert session.scalar(text("SHOW statement_timeout")) == "5s"
-            assert session.scalar(text("SHOW lock_timeout")) == "2s"
-        with pytest.raises(DBAPIError) as exc:
-            connection.execute(text("SELECT pg_sleep(10)"))
-        assert exc.value.orig.sqlstate == "57014"
-        connection.rollback()
-    with postgres_engine.connect() as connection:
-        assert connection.scalar(text("SHOW statement_timeout")) == "5s"
-        assert connection.scalar(text("SELECT 1")) == 1
-
-
-def test_lock_timeout_rolls_back_ingestion_and_rest_recovers(postgres_engine, caplog, admin_headers):
-    device = "lock-test"
-    config = MqttConfig()
-    payload = b'{"device_id":"lock-test","water_level":5,"rain_mm":null,"rain_rate":null}'
-    topic = f"ngapsense/{device}/telemetry"
-    with TestClient(app, headers=admin_headers) as api:
-        with postgres_engine.begin() as blocker:
-            # Block the telemetry insert after station creation in the ingestion transaction.
-            blocker.execute(text("LOCK TABLE telemetry IN ACCESS EXCLUSIVE MODE"))
-            ingest_message(postgres_engine, config, topic, payload, retained=False, received_at=datetime.now(UTC))
-            assert f"Could not process MQTT telemetry for {device}" in caplog.text
-            assert blocker.scalar(select(Station).where(Station.device_id == device)) is None
-        with postgres_engine.connect() as connection:
-            # The dashboard returns a temporary error while the table is locked.
-            connection.execute(text("LOCK TABLE stations IN ACCESS EXCLUSIVE MODE"))
-            response = api.get("/dashboard")
-            assert (response.status_code, response.json()) == (503, {"detail": "Database unavailable"})
-        assert postgres_engine.pool.checkedout() == 0
-        ingest_message(postgres_engine, config, topic, payload, retained=False, received_at=datetime.now(UTC))
-        assert api.get("/dashboard").json()[0]["reading"]["water_level"] == 5
-        with postgres_engine.connect() as connection:
-            assert connection.scalar(select(Telemetry.water_level).where(Telemetry.device_id == device)) == 5
-
-
-def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_postgres_engine, caplog, admin_headers):
+def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_postgres_engine, caplog):
     engine = empty_postgres_engine
     Base.metadata.create_all(engine, tables=[
         table for table in Base.metadata.sorted_tables if table is not WaterAlertRule.__table__
@@ -291,9 +240,9 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
 
     topic = "ngapsense/after-upgrade/telemetry"
     payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
-    with TestClient(app, headers=admin_headers) as api:
-        ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
-        assert "Could not process MQTT telemetry for after-upgrade" in caplog.text
+    with TestClient(app) as api:
+        ingest_message(engine, topic, payload)
+        assert "Could not store telemetry for after-upgrade" in caplog.text
 
         init_db.main()
         init_db.main()
@@ -302,7 +251,7 @@ def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_pos
         assert [(station["device_id"], station["reading"]["water_level"], station["current_level"]) for station in stations] == [
             ("existing", 11, 0),
         ]
-        ingest_message(engine, MqttConfig(), topic, payload, retained=False, received_at=timestamp)
+        ingest_message(engine, topic, payload)
         assert [station["current_level"] for station in api.get("/dashboard").json()] == [1, 0]
         path = "/stations/after-upgrade/water-alert"
         assert api.put(path, json={"watch_cm": 20, "warning_cm": 20, "danger_cm": 45}).status_code == 422
@@ -315,7 +264,7 @@ def test_init_creates_current_station_columns(empty_postgres_engine):
     schema = inspect(empty_postgres_engine)
     assert set(schema.get_table_names()) == set(Base.metadata.tables)
     assert {column["name"] for column in schema.get_columns("stations")} == {
-        "device_id", "mqtt_online", "last_heartbeat_at",
+        "device_id", "last_seen_at",
     }
     assert next(column["type"].timezone for column in schema.get_columns("telemetry") if column["name"] == "timestamp")
 
@@ -337,68 +286,39 @@ def test_email_migration_preserves_existing_login_and_blocks_chatbot(postgres_en
     with TestClient(app) as api:
         login = api.post("/auth/login", json={"username": "existing", "password": password})
         assert login.status_code == 200 and login.json()["email"] == ""
-        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-        assert api.put("/auth/email", headers=headers, json={"email": "new@example.com"}).status_code == 200
+        assert api.put("/auth/email", json={"user_id": login.json()["user_id"], "email": "new@example.com"}).status_code == 200
     with Session(postgres_engine) as db:
         assert db.get_one(User, user_id).email == "new@example.com"
 
 
-def test_dashboard_query_count_on_postgresql(postgres_engine, admin_headers):
-    engine = postgres_engine
-    statements = []
-
-    def count(_conn, _cursor, statement, *_rest):
-        statements.append(statement)
-
-    with TestClient(app, headers=admin_headers) as api:
-        assert api.get("/dashboard").json() == []
-        for count_stations in (1, 4, 12, 48):
-            with Session(engine) as db, db.begin():
-                profiles = load_demo_stations(db, count_stations)
-                db.flush()
-                now = datetime.now(UTC)
-                write_samples(db, profiles, now, heartbeat=False)
-            event.listen(engine, "before_cursor_execute", count)
-            try:
-                response = api.get("/dashboard")
-            finally:
-                event.remove(engine, "before_cursor_execute", count)
-            assert response.status_code == 200
-            items = response.json()
-            assert len(items) == count_stations
-            assert all(item["reading"] is not None and not item["online"] for item in items)
-            assert len(statements) == 1
-            statements.clear()
-
-
-def test_dashboard_connectivity_and_latest_match_history(postgres_engine, admin_headers):
+def test_dashboard_connectivity_and_latest_match_history(postgres_engine):
     now = datetime.now(UTC)
     with Session(postgres_engine) as db, db.begin():
         db.add_all([
             Station(device_id="empty"),
-            Station(device_id="live", mqtt_online=True, last_heartbeat_at=now),
-            Station(device_id="expired", mqtt_online=True, last_heartbeat_at=now - timedelta(seconds=90)),
-            Station(device_id="last-will", mqtt_online=False, last_heartbeat_at=now),
+            Station(device_id="live", last_seen_at=now),
+            Station(device_id="expired", last_seen_at=now - timedelta(seconds=15)),
+            Station(device_id="past-station", last_seen_at=now - timedelta(seconds=30)),
         ])
         db.flush()
         db.add_all([
             Telemetry(device_id="live", timestamp=now + timedelta(seconds=5), water_level=0),
-            Telemetry(device_id="last-will", timestamp=now, water_level=42),
-            Telemetry(device_id="last-will", timestamp=now, rain_mm=0, rain_rate=0),
-            Telemetry(device_id="last-will", timestamp=now - timedelta(seconds=5), water_level=99),
+            Telemetry(device_id="past-station", timestamp=now, water_level=42),
+            Telemetry(device_id="past-station", timestamp=now, rain_mm=0, rain_rate=0),
+            Telemetry(device_id="past-station", timestamp=now - timedelta(seconds=5), water_level=99),
         ])
 
-    with TestClient(app, headers=admin_headers) as api:
+    with TestClient(app) as api:
         response = api.get("/dashboard")
         assert response.status_code == 200
         items = response.json()
-        assert [item["device_id"] for item in items] == ["empty", "expired", "last-will", "live"]
+        assert [item["device_id"] for item in items] == ["empty", "expired", "live", "past-station"]
         # Both offsets refer to the same UTC instant. The latest timestamp tie goes to the larger ID.
         vietnam = timezone(timedelta(hours=7))
         bounds = {"start": now.astimezone(vietnam).isoformat(), "end": now.isoformat()}
-        history = api.get("/stations/last-will/history", params=bounds).json()
+        history = api.get("/stations/past-station/history", params=bounds).json()
         assert len(history) == 2
-        assert items[2]["reading"] == history[-1]
+        assert items[-1]["reading"] == history[-1]
         assert datetime.fromisoformat(history[-1]["timestamp"]) == now
 
     by_id = {item["device_id"]: item for item in items}
@@ -406,13 +326,74 @@ def test_dashboard_connectivity_and_latest_match_history(postgres_engine, admin_
     assert not by_id["expired"]["online"]
     assert by_id["live"]["online"]
     assert by_id["live"]["reading"]["water_level"] == 0
-    assert by_id["live"]["last_heartbeat_at"] != by_id["live"]["reading"]["timestamp"]
-    assert not by_id["last-will"]["online"]
-    assert by_id["last-will"]["reading"]["water_level"] is None
-    assert by_id["last-will"]["reading"]["rain_mm"] == 0
+    assert by_id["live"]["last_seen_at"] != by_id["live"]["reading"]["timestamp"]
+    assert not by_id["past-station"]["online"]
+    assert by_id["past-station"]["reading"]["water_level"] is None
+    assert by_id["past-station"]["reading"]["rain_mm"] == 0
 
 
-def test_demo_backfills_six_hours_for_the_history_api(postgres_engine, admin_headers):
+def test_postgresql_mqtt_telemetry_sets_last_seen_and_dashboard_expires(postgres_engine, monkeypatch):
+    received = datetime(2026, 12, 7, tzinfo=UTC)
+    now = received
+    clock = SimpleNamespace(now=lambda tz: now.astimezone(tz))
+    monkeypatch.setattr(ingestion, "datetime", clock)
+    monkeypatch.setattr(stations, "datetime", clock)
+
+    with TestClient(app) as api:
+        client = mqtt.mqtt.Client.return_value
+        message = SimpleNamespace(topic="ngapsense/station/telemetry", retain=False,
+                                  payload=b'{"water_level":0,"rain_mm":null,"rain_rate":null}')
+        client.on_message(client, None, message)
+        station, = api.get("/dashboard").json()
+        assert station["online"] and station["reading"]["water_level"] == 0
+        assert datetime.fromisoformat(station["last_seen_at"]) == received
+        now += timedelta(seconds=14, microseconds=999999)
+        assert api.get("/dashboard").json()[0]["online"]
+        now += timedelta(microseconds=1)
+        assert not api.get("/dashboard").json()[0]["online"]
+        assert api.post("/stations/station/command", json={"action": "led_on"}).status_code == 409
+        message.retain = True
+        client.on_message(client, None, message)
+        assert not api.get("/dashboard").json()[0]["online"]
+        message.retain = False
+        client.on_message(client, None, message)
+        assert api.get("/dashboard").json()[0]["online"]
+        bounds = {"start": received - timedelta(days=30), "end": now}
+        readings = api.get("/stations/station/history", params=bounds).json()
+        assert len(readings) == 2 and all(item["rain_mm"] is None for item in readings)
+
+
+def test_station_migration_derives_last_seen_and_preserves_existing_data(postgres_engine):
+    engine = postgres_engine
+    with engine.begin() as connection:
+        connection.exec_driver_sql("""
+            ALTER TABLE stations DROP COLUMN last_seen_at, ADD COLUMN mqtt_online boolean,
+                ADD COLUMN last_heartbeat_at timestamptz;
+            INSERT INTO stations VALUES ('observed', false, now()), ('empty', true, now());
+            INSERT INTO telemetry (device_id, timestamp, water_level)
+                VALUES ('observed', '2026-10-01 00:00:00+00', 0), ('observed', '2026-10-02 00:00:00+00', 46);
+            INSERT INTO water_alert_rules (device_id, current_level) VALUES ('observed', 3);
+            INSERT INTO alerts (device_id, level, water_level, timestamp) VALUES ('observed', 'danger', 46, now());
+            INSERT INTO users (username, password_hash, email) VALUES ('existing', 'hash', 'existing@example.com');
+        """, execution_options={"no_parameters": True})
+
+    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Cập nhật schema PostgreSQL", 1)[1]
+    migration = section.split("```sql\n", 1)[1].split("\n```", 1)[0]
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        for _ in range(2):
+            connection.exec_driver_sql(migration, execution_options={"no_parameters": True})
+    with Session(engine) as db:
+        assert db.get_one(Station, "observed").last_seen_at == datetime(2026, 10, 2, tzinfo=UTC)
+        assert db.get_one(Station, "empty").last_seen_at is None
+        assert db.scalars(select(Telemetry.water_level).order_by(Telemetry.id)).all() == [0, 46]
+        assert db.get_one(WaterAlertRule, "observed").current_level == 3
+        assert db.scalars(select(Alert.level)).all() == ["danger"]
+        assert db.scalars(select(User.email)).all() == ["existing@example.com"]
+    assert {column["name"] for column in inspect(engine).get_columns("stations")} == {"device_id", "last_seen_at"}
+
+
+def test_demo_backfills_six_hours_for_the_history_api(postgres_engine):
     now = datetime.now(UTC)
     device_id = "demo-esp32-existing"
     existing = [(now - timedelta(hours=4), 28.0), (now - timedelta(minutes=15), 31.0)]
@@ -436,7 +417,7 @@ def test_demo_backfills_six_hours_for_the_history_api(postgres_engine, admin_hea
         device_ids = [profile.device_id for profile in profiles]
 
     bounds = {"start": start.isoformat(), "end": end.isoformat()}
-    with TestClient(app, headers=admin_headers) as api:
+    with TestClient(app) as api:
         for demo_id in device_ids:
             response = api.get(f"/stations/{demo_id}/history", params=bounds)
             assert response.status_code == 200
@@ -472,8 +453,8 @@ def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine, mo
         db.execute(text("CREATE TABLE unrelated (id integer PRIMARY KEY)"))
         db.execute(text("INSERT INTO unrelated VALUES (9)"))
     with Session(engine) as db, db.begin():
-        write_samples(db, profiles, now, heartbeat=True)
-        write_samples(db, profiles, now, heartbeat=False)
+        write_samples(db, profiles, now)
+        write_samples(db, profiles, now)
         assert db.scalar(select(func.count(Telemetry.id))) == 96
         assert db.scalar(select(func.count(Alert.id))) == 48
 

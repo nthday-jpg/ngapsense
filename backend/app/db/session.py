@@ -1,27 +1,24 @@
-"""Reusable synchronous engine and request-scoped sessions; no schema creation."""
+from collections.abc import Iterator
+from functools import cache
+from typing import Annotated
 
-from collections.abc import Generator
-from functools import lru_cache
-
+from fastapi import Depends
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
-from app.core.config import get_database_url
+from app.core import config
 
 
-@lru_cache(maxsize=1)
+@cache
 def get_engine() -> Engine:
-    # Engine construction is lazy: no network connection until the first query.
-    return create_engine(
-        get_database_url(),
-        pool_pre_ping=True,
-        pool_timeout=5,
-        connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000 -c lock_timeout=2000"},
-        hide_parameters=True,
-    )
+    if not config.DATABASE_URL:
+        raise RuntimeError("Set DATABASE_URL in the root .env file.")
+    return create_engine(config.DATABASE_URL)
 
 
-def get_db() -> Generator[Session, None, None]:
-    # close() also rolls back unfinished transactions and returns the connection to the pool.
-    with Session(get_engine()) as session:
-        yield session
+def get_db() -> Iterator[Session]:
+    with Session(get_engine()) as db:
+        yield db
+
+
+DbSession = Annotated[Session, Depends(get_db)]

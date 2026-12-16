@@ -1,19 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from typing import Annotated
 
-from app.core.auth import require_auth
-from app.services.chatbot import ChatResponse, answer_question
+from fastapi import APIRouter, Body
 
-router = APIRouter(dependencies=[Depends(require_auth)], tags=["Chat"])
+from app.services.chatbot import answer_question
 
-
-class ChatRequest(BaseModel):
-    message: str
+router = APIRouter()
 
 
 @router.post("/chat")
-def chat(request: ChatRequest) -> ChatResponse:
-    message = request.message.strip()
-    if not 1 <= len(message) <= 500:
-        raise HTTPException(422, "message must contain 1 to 500 characters")
-    return answer_question(message)
+def chat(message: Annotated[str, Body(embed=True)]) -> dict[str, str]:
+    return {"answer": answer_question(message)}

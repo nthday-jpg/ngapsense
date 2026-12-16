@@ -191,7 +191,7 @@ def test_command_button_reports_result_and_never_resends(dashboard, action, resu
 
 def test_control_disables_for_demo_and_rechecks_live_station_status(dashboard):
     app, state, _ = dashboard
-    state["stations"] = [{"device_id": "demo-esp32-1", "online": True, "last_heartbeat_at": None}]
+    state["stations"] = [{"device_id": "demo-esp32-1", "online": True, "last_seen_at": None}]
     app.run()
     assert all(app.button(key=action).proto.disabled for action in ("led_on", "led_off", "led_blink", "buzzer_beep", "buzzer_stop"))
     assert any("Trạm live demo không nhận lệnh" in caption.value for caption in app.caption)

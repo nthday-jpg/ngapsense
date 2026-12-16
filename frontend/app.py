@@ -14,7 +14,7 @@ from services.monitoring import update_snapshots
 if __name__ == "__main__":
     st.set_page_config(page_title="NGAP Sense", layout="wide")
     st.html(Path(__file__).with_name("styles.css"))
-    if not st.session_state.get("access_token"):
+    if not st.session_state.get("user_id"):
         render_auth()
         st.stop()
 

@@ -1,49 +1,27 @@
 from datetime import datetime
-from typing import Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict
 
 from app.core.enums import AlertLevel
+from app.models.tables import DEFAULT_DANGER_CM, DEFAULT_WARNING_CM, DEFAULT_WATCH_CM
 from app.schemas.telemetry import TelemetryData
 
 
 class StationData(BaseModel):
     device_id: str
     online: bool
-    last_heartbeat_at: datetime | None
+    last_seen_at: datetime | None
     reading: TelemetryData | None
     current_level: int
 
 
-class StatusPayload(BaseModel):
-    online: StrictBool
-
-
-class WaterThresholds(BaseModel):
-    watch_cm: float
-    warning_cm: float
-    danger_cm: float
-
-
-class WaterAlertSettings(WaterThresholds):
+class WaterAlertSettings(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    watch_cm: float = DEFAULT_WATCH_CM
+    warning_cm: float = DEFAULT_WARNING_CM
+    danger_cm: float = DEFAULT_DANGER_CM
     current_level: int = 0
-
-
-CommandAction = Literal["led_on", "led_off", "led_blink", "buzzer_beep", "buzzer_stop"]
-
-
-class CommandRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: CommandAction
-
-
-class CommandResult(TypedDict):
-    command_id: str
-    result: Literal["success", "error", "timeout"]
-    error: NotRequired[str]
 
 
 class AlertEvent(BaseModel):

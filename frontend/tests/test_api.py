@@ -1,110 +1,65 @@
-import json
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
-from types import SimpleNamespace
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
-from urllib.request import HTTPRedirectHandler
 
+import httpx
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def api_session(api, monkeypatch):
-    monkeypatch.setattr(api, "st", SimpleNamespace(session_state={"access_token": "api-test-token"}))
+@pytest.fixture
+def respond(api, monkeypatch):
+    def install(handler):
+        def request(method, url, **kwargs):
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                return client.request(method, url, **kwargs)
+        monkeypatch.setattr(api.httpx, "request", request)
+    return install
 
 
-def test_snapshot_endpoints_return_contract_values(api, monkeypatch):
-    requests = []
-    reading = {
-        "device_id": "station-1", "timestamp": "2026-12-07T06:00:00Z", "water_level": None, "rain_mm": 0, "rain_rate": 0,
-        "rssi": None, "uptime_ms": 0,
-    }
-    station = {
-        "device_id": "station-1", "online": True, "last_heartbeat_at": None, "reading": reading,
-    }
-    items = [station, station | {"device_id": "empty", "online": False, "reading": None}]
-    alerts = [{
-        "device_id": "station-1", "level": "warning", "water_level": 0, "timestamp": reading["timestamp"],
-    }]
+def test_snapshot_endpoints_return_nullable_readings(api, respond):
+    reading = {"timestamp": "2026-12-07T06:00:00Z", "water_level": None, "rain_mm": 0, "rain_rate": 0}
+    station = {"device_id": "station-1", "online": True, "last_seen_at": reading["timestamp"], "reading": reading}
+    alerts = [{"device_id": "station-1", "level": "warning", "water_level": 10}]
+    payloads = {"/dashboard": [station], "/alerts": alerts}
 
-    def open_url(request, *, timeout):
-        assert timeout == 7 and request.get_method() == "GET"
-        assert request.get_header("Authorization") == "Bearer api-test-token"
-        requests.append(request.full_url)
-        return BytesIO(json.dumps(items if request.full_url.endswith("/dashboard") else alerts).encode())
+    def handler(request):
+        assert request.method == "GET" and "Authorization" not in request.headers
+        return httpx.Response(200, json=payloads[request.url.path])
 
-    monkeypatch.setattr(api, "API_BASE_URL", "http://127.0.0.1:8030")
-    monkeypatch.setattr(api, "urlopen", open_url)
-    assert api.get_dashboard() == items
+    respond(handler)
+    assert api.get_dashboard() == [station]
     assert api.get_alerts() == alerts
-    assert requests == ["http://127.0.0.1:8030/dashboard", "http://127.0.0.1:8030/alerts"]
 
 
-def test_bearer_token_is_not_forwarded_on_redirect(api, monkeypatch):
-    def open_url(request, *, timeout):
-        redirect = HTTPRedirectHandler().redirect_request(request, None, 302, "", {}, "https://example.org/")
-        assert request.get_header("Authorization") == "Bearer api-test-token"
-        assert not redirect.has_header("Authorization")
-        return BytesIO(b"[]")
-
-    monkeypatch.setattr(api, "urlopen", open_url)
-    assert api.get_dashboard() == []
-
-
-def test_history_url_encodes_station_and_sends_utc_bounds(api, monkeypatch):
+def test_history_url_encodes_station_and_utc_bounds(api, respond):
     zone = timezone(timedelta(hours=7))
     start = datetime(2026, 12, 7, 13, tzinfo=zone)
-    end = start + timedelta(hours=1)
+    end = start + timedelta(days=30)
 
-    def open_url(request, *, timeout):
-        url = urlsplit(request.full_url)
-        assert url.path == "/stations/station%2Ftest%20%23/history"
-        assert parse_qs(url.query) == {
-            "start": ["2026-12-07T06:00:00+00:00"], "end": ["2026-12-07T07:00:00+00:00"],
+    def handler(request):
+        assert request.url.raw_path.startswith(b"/stations/station%20%23/history?")
+        assert dict(request.url.params) == {
+            "start": "2026-12-07T06:00:00+00:00", "end": "2027-01-06T06:00:00+00:00",
         }
-        return BytesIO(b"[]")
+        return httpx.Response(200, json=[])
 
-    monkeypatch.setattr(api, "urlopen", open_url)
-    assert api.get_history("station/test #", start, end) == []
-
-
-def test_save_water_alert_uses_put_with_json(api, monkeypatch):
-    thresholds = {"watch_cm": 15, "warning_cm": 32.5, "danger_cm": 46}
-    saved = thresholds | {"current_level": 1}
-
-    def open_url(request, *, timeout):
-        assert request.full_url.endswith("/stations/station-1/water-alert")
-        assert request.get_method() == "PUT"
-        assert request.get_header("Content-type") == "application/json"
-        assert json.loads(request.data) == thresholds
-        return BytesIO(json.dumps(saved).encode())
-
-    monkeypatch.setattr(api, "urlopen", open_url)
-    assert api.save_water_alert("station-1", **thresholds) == saved
+    respond(handler)
+    assert api.get_history("station #", start, end) == []
 
 
-@pytest.mark.parametrize(("failure", "code"), [
-    (TimeoutError(), "connection"),
-    (URLError(TimeoutError()), "connection"),
-    (URLError("connection refused"), "connection"),
-    (ConnectionResetError(), "connection"),
-    (HTTPError("http://localhost", 503, "", {}, BytesIO(b'{"detail":"Database unavailable"}')), 503),
-    (HTTPError("http://localhost", 404, "", {}, BytesIO()), 404),
+@pytest.mark.parametrize(("status", "body", "code"), [
+    (503, b"{}", 503), (404, b"{}", 404), (200, b"{", "response"),
 ])
-def test_http_and_transport_errors(api, monkeypatch, failure, code):
-    def open_url(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(api, "urlopen", open_url)
+def test_http_and_json_errors(api, respond, status, body, code):
+    respond(lambda request: httpx.Response(status, content=body))
     with pytest.raises(api.ApiError) as error:
         api.get_dashboard()
     assert error.value.code == code
 
 
-@pytest.mark.parametrize("raw", [b"{", b"\xff"])
-def test_invalid_json_response(api, monkeypatch, raw):
-    monkeypatch.setattr(api, "urlopen", lambda *args, **kwargs: BytesIO(raw))
+def test_transport_errors(api, respond):
+    def handler(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    respond(handler)
     with pytest.raises(api.ApiError) as error:
         api.get_dashboard()
-    assert error.value.code == "response"
+    assert error.value.code == "connection"

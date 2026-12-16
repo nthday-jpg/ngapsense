@@ -14,7 +14,6 @@ def test_engine_reused_for_separate_sessions_without_opening_connections(monkeyp
     monkeypatch.setattr(psycopg, "connect", connect)
     engine = session.get_engine()
     assert session.get_engine() is engine
-    assert engine.pool._pre_ping is True
     db_context = contextmanager(session.get_db)
     with db_context() as first, db_context() as second:
         assert first is not second

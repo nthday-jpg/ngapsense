@@ -52,25 +52,25 @@ def station_db():
         db.add_all([
             Station(device_id="empty"),
             Station(device_id="live"),
-            Station(device_id="last-will"),
+            Station(device_id="past-station"),
             Station(device_id="telemetry-only"),
             Station(device_id="rain-only"),
         ])
         db.flush()
         db.add_all([
-            telemetry("last-will", 60, water_level=42.5),
-            telemetry("last-will", 15, water_level=50.0, rain_mm=1.68),
-            telemetry("last-will", 121, water_level=27.0, rain_mm=0.0),
-            telemetry("last-will", 120, water_level=32.0, rain_mm=0.0),
-            telemetry("last-will", 90, water_level=38.0),
-            telemetry("last-will", 75, rain_mm=0.56),
-            telemetry("last-will", 60, water_level=43.0),
-            telemetry("last-will", 15, rain_mm=1.96),
+            telemetry("past-station", 60, water_level=42.5),
+            telemetry("past-station", 15, water_level=50.0, rain_mm=1.68),
+            telemetry("past-station", 121, water_level=27.0, rain_mm=0.0),
+            telemetry("past-station", 120, water_level=32.0, rain_mm=0.0),
+            telemetry("past-station", 90, water_level=38.0),
+            telemetry("past-station", 75, rain_mm=0.56),
+            telemetry("past-station", 60, water_level=43.0),
+            telemetry("past-station", 15, rain_mm=1.96),
             telemetry("live", 80, water_level=99.0, rain_mm=2.24),
             telemetry("telemetry-only", 0, water_level=21.0),
             telemetry("rain-only", 0, rain_mm=0.0),
-            Alert(device_id="last-will", level=AlertLevel.WATCH, water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
-            Alert(device_id="last-will", level=AlertLevel.WARNING, water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
+            Alert(device_id="past-station", level=AlertLevel.WATCH, water_level=32.0, timestamp=NOW - timedelta(minutes=2)),
+            Alert(device_id="past-station", level=AlertLevel.WARNING, water_level=51.0, timestamp=NOW - timedelta(seconds=30)),
             Alert(device_id="live", level=AlertLevel.DANGER, water_level=80.0, timestamp=NOW),
         ])
 
@@ -81,13 +81,13 @@ def station_db():
 
 
 @pytest.fixture
-def client(monkeypatch, station_db, admin_headers):
+def client(monkeypatch, station_db):
     def override_db():
         with station_db() as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
-    with TestClient(app, headers=admin_headers) as http:
+    with TestClient(app) as http:
         yield http
 
 
@@ -96,12 +96,10 @@ def command_station(station_db, client):
     now = datetime.now(UTC)
     with station_db.begin() as db:
         live = db.get_one(Station, "live")
-        live.mqtt_online = True
-        live.last_heartbeat_at = now
+        live.last_seen_at = now
         db.add_all([
-            Station(device_id="expired", mqtt_online=True, last_heartbeat_at=now - timedelta(seconds=90)),
-            Station(device_id="disconnected", mqtt_online=False, last_heartbeat_at=now),
-            Station(device_id=f"{DEMO_PREFIX}1", mqtt_online=True, last_heartbeat_at=now),
+            Station(device_id="expired", last_seen_at=now - timedelta(seconds=15)),
+            Station(device_id=f"{DEMO_PREFIX}1", last_seen_at=now),
         ])
     return app.state.mqtt_ingestion
 
@@ -113,21 +111,20 @@ def deliver_ack(client, device_id, payload, *, retain=False):
 
 
 @pytest.mark.parametrize(("action", "ack"), [
-    ("led_on", {"result": "success"}),
-    ("led_off", {"result": "success"}),
-    ("buzzer_beep", {"result": "success"}),
-    ("led_blink", {"result": "success"}),
-    ("buzzer_stop", {"result": "success"}),
+    ("led_on", {"result": "success", "error": ""}),
+    ("led_off", {"result": "success", "error": ""}),
+    ("buzzer_beep", {"result": "success", "error": ""}),
+    ("led_blink", {"result": "success", "error": ""}),
+    ("buzzer_stop", {"result": "success", "error": ""}),
     ("buzzer_beep", {"result": "error", "error": "buzzer_interrupted"}),
 ])
 def test_command_publishes_and_returns_matching_ack(client, command_station, monkeypatch, action, ack):
     mqtt_client = command_station.client
-    mqtt_client.is_connected.return_value = True
     ingest = Mock()
     monkeypatch.setattr(mqtt, "ingest_message", ingest)
 
-    def publish(topic, payload, *, qos, retain):
-        assert topic == "ngapsense/live/cmd" and qos == 0 and retain is False
+    def publish(topic, payload):
+        assert topic == "ngapsense/live/cmd"
         command = json.loads(payload)
         assert command == {"command_id": command["command_id"], "action": action}
         assert UUID(command["command_id"]).version == 4
@@ -139,22 +136,20 @@ def test_command_publishes_and_returns_matching_ack(client, command_station, mon
     assert response.status_code == 200
     command_id = json.loads(mqtt_client.publish.call_args.args[1])["command_id"]
     assert response.json() == {"command_id": command_id, **ack}
-    assert not command_station._pending
+    assert not command_station.pending
     ingest.assert_not_called()
 
 
 def test_command_times_out_with_only_unmatched_acks(client, command_station, monkeypatch):
     mqtt_client = command_station.client
-    mqtt_client.is_connected.return_value = True
     monkeypatch.setattr(mqtt, "COMMAND_TIMEOUT_SECONDS", 0.01)
 
-    def publish(topic, payload, *, qos, retain):
-        ack = {"command_id": json.loads(payload)["command_id"], "result": "success"}
+    def publish(topic, payload):
+        ack = {"command_id": json.loads(payload)["command_id"], "result": "success", "error": ""}
         deliver_ack(mqtt_client, "other", ack)
         deliver_ack(mqtt_client, "live", ack | {"command_id": "other"})
         deliver_ack(mqtt_client, "live", ack, retain=True)
-        deliver_ack(mqtt_client, "live", ack | {"result": "timeout"})
-        deliver_ack(mqtt_client, "live", ack | {"result": "error"})
+        deliver_ack(mqtt_client, "live", ack | {"result": "timeout", "error": "ack_timeout"})
         mqtt_client.on_message(mqtt_client, None, SimpleNamespace(
             topic="ngapsense/live/cmd/ack", payload=b"{", retain=False,
         ))
@@ -164,9 +159,9 @@ def test_command_times_out_with_only_unmatched_acks(client, command_station, mon
     response = client.post("/stations/live/command", json={"action": "led_on"})
     assert response.status_code == 200
     command_id = json.loads(mqtt_client.publish.call_args.args[1])["command_id"]
-    assert response.json() == {"command_id": command_id, "result": "timeout"}
-    deliver_ack(mqtt_client, "live", {"command_id": command_id, "result": "success"})
-    assert not command_station._pending
+    assert response.json() == {"command_id": command_id, "result": "timeout", "error": "ack_timeout"}
+    deliver_ack(mqtt_client, "live", {"command_id": command_id, "result": "success", "error": ""})
+    assert not command_station.pending
 
 
 def test_command_handles_mqtt_unavailable(client, command_station):
@@ -176,17 +171,15 @@ def test_command_handles_mqtt_unavailable(client, command_station):
     response = client.post("/stations/live/command", json={"action": "buzzer_beep"})
     assert (response.status_code, response.json()) == (503, {"detail": "MQTT unavailable"})
     mqtt_client.publish.assert_called_once()
-    assert not command_station._pending
+    assert not command_station.pending
 
 
 @pytest.mark.parametrize(("device", "payload", "status"), [
     ("unknown", {"action": "led_on"}, 404),
     ("empty", {"action": "led_on"}, 409),
     ("expired", {"action": "led_on"}, 409),
-    ("disconnected", {"action": "led_on"}, 409),
     (f"{DEMO_PREFIX}1", {"action": "led_on"}, 409),
     ("live", {"action": "servo_open"}, 422),
-    ("live", {"action": "led_on", "command_id": "custom"}, 422),
 ])
 def test_invalid_or_ineligible_commands_are_not_published(client, command_station, device, payload, status):
     response = client.post(f"/stations/{device}/command", json=payload)
@@ -197,13 +190,13 @@ def test_invalid_or_ineligible_commands_are_not_published(client, command_statio
 def test_recent_alerts_are_global_limited_and_ordered(client, station_db):
     with station_db.begin() as db:
         db.add_all([
-            Alert(device_id="live" if i % 2 else "last-will", level=AlertLevel.WARNING, water_level=i, timestamp=NOW)
+            Alert(device_id="live" if i % 2 else "past-station", level=AlertLevel.WARNING, water_level=i, timestamp=NOW)
             for i in range(105)
         ])
     response = client.get("/alerts")
     assert response.status_code == 200
     alerts = response.json()
-    assert {alert["device_id"] for alert in alerts} == {"live", "last-will"}
+    assert {alert["device_id"] for alert in alerts} == {"live", "past-station"}
     assert [alert["water_level"] for alert in alerts] == list(range(104, 4, -1))
 
 
@@ -222,10 +215,10 @@ def test_history_preserves_nullable_measurements(client, device_id, measurements
 
 
 def test_history_filters_station_and_includes_bounds_in_timestamp_and_id_order(client):
-    response = client.get("/stations/last-will/history", params=BOUNDS)
+    response = client.get("/stations/past-station/history", params=BOUNDS)
     assert response.status_code == 200
     data = response.json()
-    assert {reading["device_id"] for reading in data} == {"last-will"}
+    assert {reading["device_id"] for reading in data} == {"past-station"}
     assert [(item["timestamp"], item["water_level"], item["rain_mm"], item["rain_rate"])
             for item in data] == [
         (START, 32.0, 0.0, 0.0),
@@ -237,15 +230,15 @@ def test_history_filters_station_and_includes_bounds_in_timestamp_and_id_order(c
 
 
 def test_history_allows_equal_bounds(client):
-    response = client.get("/stations/last-will/history", params={"start": END, "end": END})
+    response = client.get("/stations/past-station/history", params={"start": END, "end": END})
     assert response.status_code == 200
     assert [item["timestamp"] for item in response.json()] == [END, END]
 
 
-def test_history_accepts_exactly_24_hours(client):
+def test_history_accepts_30_days_and_timezone_free_bounds(client):
     response = client.get(
-        "/stations/last-will/history",
-        params={"start": "2026-12-05T00:59:00Z", "end": END},
+        "/stations/past-station/history",
+        params={"start": "2026-11-06T00:59:00", "end": END},
     )
     assert response.status_code == 200
     assert response.json()[-1]["timestamp"] == END
@@ -266,13 +259,10 @@ def test_station_without_readings_returns_empty_history(client):
     {"end": END},
     {"start": END, "end": START},
     {"start": "2026-02-30T01:00:00Z", "end": END},
-    {"start": "2026-12-06T00:58:00", "end": END},
-    {"start": START, "end": "2026-12-06T00:59:00"},
-    {"start": "2026-12-05T07:58:59+07:00", "end": END},
     {"start": "invalid", "end": END},
 ])
 def test_invalid_history_range_returns_validation_details(client, params):
-    response = client.get("/stations/last-will/history", params=params)
+    response = client.get("/stations/past-station/history", params=params)
     assert response.status_code == 422
     assert response.json()["detail"]
 
@@ -282,15 +272,15 @@ def test_invalid_history_range_returns_validation_details(client, params):
     (ProgrammingError, 500, "Internal server error"),
 ])
 def test_station_database_errors_have_safe_responses_and_logs(
-    monkeypatch, caplog, error_type, expected, detail, admin_headers,
+    monkeypatch, caplog, error_type, expected, detail,
 ):
     db = Mock(spec=Session)
     secret = "postgresql://test:unit-test-secret@localhost/test"
-    db.execute.side_effect = error_type("SELECT sensitive_sql", {"password": "private-param"}, RuntimeError(secret))
+    db.scalars.side_effect = error_type("SELECT sensitive_sql", {"password": "private-param"}, RuntimeError(secret))
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
 
-    with TestClient(app, headers=admin_headers) as client:
+    with TestClient(app) as client:
         response = client.get("/dashboard")
         assert (response.status_code, response.json()) == (expected, {"detail": detail})
-    assert f"/dashboard ({error_type.__name__})" in caplog.text
+    assert f"Database request failed ({error_type.__name__})" in caplog.text
     assert not any(value in caplog.text for value in (secret, "sensitive_sql", "private-param"))

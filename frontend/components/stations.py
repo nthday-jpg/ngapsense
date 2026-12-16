@@ -45,13 +45,13 @@ def render_station_table(stations: dict | None, now: datetime, stale: bool) -> N
 
 def render_station_details(station: dict, stale: bool) -> None:
     with st.expander(f"Chi tiết trạm · {station['device_id']}"):
-        connection, heartbeat, received, wifi = st.columns(4)
+        connection, last_seen, received, wifi = st.columns(4)
         if stale:
             connection.write(f"Trạng thái lần cuối · {'Online' if station['online'] else 'Offline'}")
         else:
             connection.write(":green[● Trạm đang kết nối]" if station["online"] else ":orange[● Trạm offline]")
-        heartbeat.write("**Heartbeat gần nhất (UTC+7)**")
-        heartbeat.caption(local_time(station["last_heartbeat_at"]))
+        last_seen.write("**Lần nhận telemetry gần nhất (UTC+7)**")
+        last_seen.caption(local_time(station["last_seen_at"]))
         reading = station["reading"]
         received.write("**Số đo gần nhất (UTC+7)**")
         received.caption(local_time(reading["timestamp"] if reading is not None else None))

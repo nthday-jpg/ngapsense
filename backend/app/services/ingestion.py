@@ -1,65 +1,38 @@
 import logging
-import re
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import Engine
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import DEMO_PREFIX, MqttConfig
+from app.core import config
 from app.models.tables import Station, Telemetry
-from app.schemas.stations import StatusPayload
 from app.schemas.telemetry import TelemetryPayload
-from app.services.water_alerts import WaterAlertTransition, evaluate_readings
+from app.services.water_alerts import WaterAlertTransition, evaluate_reading
 
 logger = logging.getLogger(__name__)
-MAX_PAYLOAD_BYTES = 4096
-MQTT_DEVICE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
 def ingest_message(
-    engine: Engine, config: MqttConfig, topic: str, raw_payload: bytes, *, retained: bool, received_at: datetime,
+    engine: Engine, topic: str, raw_payload: bytes, *, retained: bool = False,
 ) -> WaterAlertTransition | None:
-    prefix = f"{config.topic_root}/"
+    prefix = f"{config.MQTT_TOPIC_ROOT}/"
     device_id, _, kind = topic.removeprefix(prefix).partition("/")
-    if (
-        not topic.startswith(prefix)
-        or kind not in {"telemetry", "status"}
-        or device_id.startswith(DEMO_PREFIX)
-        or device_id in {".", ".."}
-        or not MQTT_DEVICE_ID.fullmatch(device_id)
-    ):
-        return None
-
-    if retained and kind == "telemetry":
-        return None
-    if len(raw_payload) > MAX_PAYLOAD_BYTES:
+    if retained or not topic.startswith(prefix) or kind != "telemetry" or device_id.startswith(config.DEMO_PREFIX):
         return None
 
     try:
-        station = insert(Station).values(device_id=device_id)
+        payload = TelemetryPayload.model_validate_json(raw_payload)
+        received_at = datetime.now(UTC)
         with Session(engine) as db, db.begin():
-            if kind == "telemetry":
-                payload = TelemetryPayload.model_validate_json(raw_payload)
-                db.execute(station.on_conflict_do_nothing(index_elements=[Station.device_id]))
-                db.add(Telemetry(device_id=device_id, timestamp=received_at, **payload.model_dump(exclude={"boot"})))
-                if payload.water_level is None:
-                    return None
-                return evaluate_readings(
-                    db, {device_id: payload.water_level}, received_at, reapply_unchanged=payload.boot,
-                ).get(device_id)
-
-            status = StatusPayload.model_validate_json(raw_payload)
-            if status.online and retained:
-                db.execute(station.on_conflict_do_nothing(index_elements=[Station.device_id]))
-            else:
-                update: dict[str, bool | datetime] = {"mqtt_online": status.online}
-                if status.online:
-                    update["last_heartbeat_at"] = received_at
-                db.execute(station.values(**update).on_conflict_do_update(
-                    index_elements=[Station.device_id], set_=update,
-                ))
+            station = db.get(Station, device_id)
+            if station is None:
+                station = Station(device_id=device_id)
+                db.add(station)
+            station.last_seen_at = received_at
+            db.flush()
+            db.add(Telemetry(device_id=device_id, timestamp=received_at, **payload.model_dump(exclude={"boot"})))
+            return evaluate_reading(db, device_id, payload.water_level, received_at, boot=payload.boot)
     except (ValueError, SQLAlchemyError) as error:
-        logger.warning("Could not process MQTT %s for %s (%s)", kind, device_id, type(error).__name__)
-    return None
+        logger.warning("Could not store telemetry for %s (%s)", device_id, type(error).__name__)
+        return None

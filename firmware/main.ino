@@ -1,4 +1,5 @@
-#include <string.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
 
 #include "config.h"
 #include "wifi_connection.h"
@@ -12,9 +13,7 @@
 
 WiFiClient netClient;
 PubSubClient mqttClient(netClient);
-
 unsigned long lastTelemetry = 0;
-unsigned long lastHeartbeat = 0;
 bool bootPending = true;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
@@ -25,7 +24,6 @@ void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
 
 void setup() {
   Serial.begin(115200);
-  delay(100);
 
   setupWaterSensor();
   setupRainSensor();
@@ -37,59 +35,45 @@ void setup() {
   setupMqtt(mqttClient, onMqttMessage);
 }
 
+void publishTelemetry() {
+  float waterLevel = readWaterLevel();
+  bool waterAvailable = waterLevel != WATER_LEVEL_UNAVAILABLE;
+  float rainTotal;
+  float rainRate;
+  readRainSensor(rainTotal, rainRate);
+
+  nlohmann::json telemetry = {
+      {"water_level", waterAvailable ? nlohmann::json(waterLevel) : nlohmann::json(nullptr)},
+      {"rain_mm", rainTotal},
+      {"rain_rate", rainRate},
+      {"rssi", WiFi.RSSI()},
+      {"uptime_ms", millis()},
+      {"boot", bootPending && waterAvailable},
+  };
+  const std::string payload = telemetry.dump();
+  if (mqttClient.publish(TOPIC_TELEMETRY, payload.c_str())) {
+    if (waterAvailable) {
+      bootPending = false;
+    }
+    Serial.printf("MQTT telemetry sent: %s\n", payload.c_str());
+  } else {
+    Serial.println("Telemetry publish failed");
+  }
+}
+
 void loop() {
-  publishBuzzerAckIfFinished(mqttClient);
-  bool wasConnected = mqttClient.connected();
   bool wifiConnected = ensureWiFi();
   if (wifiConnected && ensureMqtt(mqttClient)) {
+    publishBuzzerAckIfFinished(mqttClient);
     mqttClient.loop();
   }
 
-  bool mqttConnected = wifiConnected && mqttClient.connected();
   unsigned long now = millis();
   updateLed(now);
   updateBuzzer(now);
-  if (mqttConnected && !wasConnected) {
-    lastHeartbeat = now;  // The retained announcement was just sent.
-  }
-  if (mqttConnected && now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
-    lastHeartbeat = now;
-    if (!mqttClient.publish(TOPIC_STATUS, ONLINE_STATUS, true)) {
-      Serial.println("MQTT heartbeat publish failed");
-    }
-  }
-
-  if (now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
+  if (wifiConnected && mqttClient.connected() && now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
     lastTelemetry = now;
-    if (mqttConnected) {
-      const float waterLevel = readWaterLevel();
-      float rainTotal;
-      float rainRate;
-      readRainSensor(rainTotal, rainRate);
-      nlohmann::json telemetry = {
-          {"water_level", waterLevel == WATER_LEVEL_UNAVAILABLE
-                              ? nlohmann::json(nullptr)
-                              : nlohmann::json(waterLevel)},
-          {"rain_mm", rainTotal},
-          {"rain_rate", rainRate},
-          {"rssi", WiFi.RSSI()},
-          {"uptime_ms", millis()},
-      };
-      const bool reportsBoot = bootPending && waterLevel != WATER_LEVEL_UNAVAILABLE;
-      if (reportsBoot) {
-        telemetry["boot"] = true;
-      }
-      const std::string payload = telemetry.dump();
-      if (mqttClient.publish(TOPIC_TELEMETRY, payload.c_str(), false)) {
-        if (reportsBoot) {
-          bootPending = false;
-        }
-        Serial.printf("MQTT telemetry sent: %s\n", payload.c_str());
-      } else {
-        Serial.println("Telemetry publish failed");
-      }
-    }
+    publishTelemetry();
   }
-
   delay(10);
 }

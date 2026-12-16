@@ -5,8 +5,6 @@
 
 #include "config.h"
 
-constexpr char ONLINE_STATUS[] = "{\"online\":true}";
-
 inline void setupMqtt(PubSubClient &client,
                       void (*callback)(char *, uint8_t *, unsigned int)) {
   client.setServer(MQTT_HOST, MQTT_PORT);
@@ -31,17 +29,7 @@ inline bool ensureMqtt(PubSubClient &client) {
 
   Serial.print("Connecting to MQTT broker...");
 
-  // The last-will message marks the device offline if it disconnects.
-  bool connected = client.connect(
-      DEVICE_ID,
-      nullptr,
-      nullptr,
-      TOPIC_STATUS,
-      1,
-      true,
-      "{\"online\":false}");
-
-  if (!connected) {
+  if (!client.connect(DEVICE_ID)) {
     Serial.print(" failed, rc=");
     Serial.println(client.state());
     return false;
@@ -54,9 +42,6 @@ inline bool ensureMqtt(PubSubClient &client) {
   }
 
   Serial.println(" connected");
-  if (!client.publish(TOPIC_STATUS, ONLINE_STATUS, true)) {
-    Serial.println("MQTT online announcement failed");
-  }
   return true;
 }
 

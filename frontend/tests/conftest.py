@@ -1,10 +1,9 @@
 import json
 from datetime import UTC, datetime, timedelta
-from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -33,7 +32,7 @@ READINGS = [
     sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
 ]
 LATEST = sample("06:05:09", 12.0, 0.0, 0.0)
-TEST_TOKEN = "test-access-token"
+TEST_USER_ID = 1
 
 
 
@@ -57,14 +56,14 @@ def dashboard_session(api, monkeypatch):
     from services import monitoring
 
     snapshots = [
-        {"device_id": device, "online": device == "station-1", "last_heartbeat_at": None}
+        {"device_id": device, "online": device == "station-1", "last_seen_at": None}
         for device in ("station-1", "station-2")
     ]
     state = {
         "stations": snapshots, "clock": 100, "history": READINGS, "latest": LATEST,
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
-        "commands": [], "command_result": {"result": "success"},
+        "commands": [], "command_result": {"result": "success", "error": ""},
         "chat_requests": [], "emails": {"admin": ""},
     }
     requests = []
@@ -80,21 +79,18 @@ def dashboard_session(api, monkeypatch):
     monkeypatch.setattr(monitoring, "datetime", Clock)
     monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
 
-    def open_url(request, *, timeout):
-        url = urlsplit(request.full_url)
+    def respond(request):
+        url = urlsplit(str(request.url))
         requests.append(url)
-        authorization = request.get_header("Authorization")
-        if url.path in {"/auth/login", "/auth/register"}:
-            assert authorization is None and request.get_method() == "POST"
-        else:
-            assert authorization in {f"Bearer {TEST_TOKEN}", "Bearer other-test-token"}
+        assert "Authorization" not in request.headers
+        timeout = request.extensions["timeout"]["read"]
         if state["unavailable"] or url.path in state["transport_errors"]:
-            raise URLError("connection refused")
+            raise httpx.ConnectError("connection refused", request=request)
         if url.path in state["http_errors"]:
-            raise HTTPError(request.full_url, state["http_errors"][url.path], "", {}, BytesIO())
+            return httpx.Response(state["http_errors"][url.path], json={})
 
         if url.path == "/auth/register":
-            payload = json.loads(request.data)
+            payload = json.loads(request.content)
             assert payload == {
                 "username": "admin", "password": "valid-password", "registration_key": "test-key",
                 "email": "admin@example.com",
@@ -102,15 +98,17 @@ def dashboard_session(api, monkeypatch):
             state["emails"][payload["username"]] = payload["email"]
             body = {"username": payload["username"]}
         elif url.path == "/auth/login":
-            payload = json.loads(request.data)
+            payload = json.loads(request.content)
             assert set(payload) == {"username", "password"}
             if payload["password"] != "valid-password":
-                raise HTTPError(request.full_url, 401, "", {}, BytesIO())
-            token = TEST_TOKEN if payload["username"] == "admin" else "other-test-token"
-            body = {"access_token": token, "token_type": "bearer", "email": state["emails"].get(payload["username"], "")}
+                return httpx.Response(401, json={})
+            username = payload["username"]
+            user_id = TEST_USER_ID if username == "admin" else 2
+            body = {"user_id": user_id, "username": username, "email": state["emails"].get(username, "")}
         elif url.path == "/auth/email":
-            assert request.get_method() == "PUT"
-            body = json.loads(request.data)
+            assert request.method == "PUT"
+            body = json.loads(request.content)
+            assert body.pop("user_id") == TEST_USER_ID
             assert set(body) == {"email"}
             state["emails"]["admin"] = body["email"]
         elif url.path == "/dashboard":
@@ -124,21 +122,21 @@ def dashboard_session(api, monkeypatch):
         elif url.path == "/alerts":
             body = state["alerts"]
         elif url.path == "/chat":
-            assert request.get_method() == "POST" and timeout == 75
-            assert request.get_header("Content-type") == "application/json"
-            state["chat_requests"].append(json.loads(request.data))
-            body = {"answer": "Mực nước gần nhất là 12 cm.", "sql": "SELECT water_level FROM public.telemetry LIMIT 1"}
+            assert request.method == "POST" and timeout == 75
+            assert request.headers["content-type"] == "application/json"
+            state["chat_requests"].append(json.loads(request.content))
+            body = {"answer": "Mực nước gần nhất là 12 cm."}
         else:
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":
-                if request.get_method() == "PUT":
-                    state["water_alerts"][device] = json.loads(request.data)
+                if request.method == "PUT":
+                    state["water_alerts"][device] = json.loads(request.content)
                 defaults = {"watch_cm": 10.0, "warning_cm": 30.0, "danger_cm": 45.0}
                 body = state["water_alerts"].get(device, defaults) | {"current_level": 0}
             elif endpoint == "command":
-                assert request.get_method() == "POST" and timeout > 3
-                assert request.get_header("Content-type") == "application/json"
-                payload = json.loads(request.data)
+                assert request.method == "POST" and timeout > 3
+                assert request.headers["content-type"] == "application/json"
+                payload = json.loads(request.content)
                 assert set(payload) == {"action"}
                 state["commands"].append((device, payload["action"]))
                 body = {"command_id": "test-command", **state["command_result"]}
@@ -151,16 +149,20 @@ def dashboard_session(api, monkeypatch):
                 ]
             else:
                 raise AssertionError(url.path)
-        return BytesIO(json.dumps(body).encode())
+        return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(api, "urlopen", open_url)
+    def request(method, url, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            return client.request(method, url, **kwargs)
+
+    monkeypatch.setattr(api.httpx, "request", request)
     return AppTest.from_file(FRONTEND / "app.py"), state, requests
 
 
 @pytest.fixture
 def dashboard(dashboard_session):
     app, _, _ = dashboard_session
-    app.session_state["access_token"] = TEST_TOKEN
+    app.session_state["user_id"] = TEST_USER_ID
     app.session_state["username"] = "admin"
     app.session_state["email"] = ""
     return dashboard_session

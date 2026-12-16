@@ -1,201 +1,84 @@
-import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.config import DEMO_PREFIX, MqttConfig
-from app.core.enums import AlertLevel
-from app.models.tables import Alert, Base, Station, Telemetry
-from app.services.ingestion import MAX_PAYLOAD_BYTES, ingest_message
+from app.core import config
+from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
+from app.services import ingestion
+from app.services.ingestion import ingest_message
+from app.services.stations import is_online
 
-DEVICE = "esp32-test"
-RECEIVED = datetime(2026, 12, 8, tzinfo=UTC)
-SETTINGS = MqttConfig(topic_root="lab/ngapsense")
-PREFIX = f"lab/ngapsense/{DEVICE}"
-READING = dict(water_level=25.4, rain_mm=12.57, rain_rate=16.76, rssi=-55, uptime_ms=120000)
-HEARTBEAT = {"online": True}
+TOPIC = "ngapsense/station/telemetry"
+NOW = datetime(2026, 12, 7, tzinfo=UTC)
 
 
 @pytest.fixture
-def engine():
+def engine(monkeypatch):
+    monkeypatch.setattr(ingestion, "datetime", SimpleNamespace(now=lambda tz: NOW))
     engine = create_engine("sqlite://")
-    with engine.connect() as connection:
-        connection.exec_driver_sql("PRAGMA foreign_keys = ON")
-        Base.metadata.create_all(connection)
+    Base.metadata.create_all(engine)
     yield engine
     engine.dispose()
 
 
-def send(engine, payload, *, topic=f"{PREFIX}/telemetry", retained=False, at=RECEIVED):
-    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-    ingest_message(engine, SETTINGS, topic, raw, retained=retained, received_at=at)
-
-
-@pytest.mark.parametrize(("changes", "expected_alert"), [
-    ({}, AlertLevel.WATCH),
-    ({"water_level": None}, None),
-    ({"rain_mm": None, "rain_rate": None}, AlertLevel.WATCH),
-    ({"water_level": 0, "rain_mm": 0, "rain_rate": 0}, None),
-])
-def test_valid_telemetry_creates_station_and_one_record(engine, changes, expected_alert):
-    expected = READING | changes
-    send(engine, expected)
+def test_ingestion_uses_topic_id_utc_receipt_and_nullable_readings(engine):
+    payload = b'{"device_id":"ignored","timestamp":"ignored","water_level":null,"rain_mm":0,"rain_rate":0}'
+    assert ingest_message(engine, TOPIC, payload) is None
     with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is False
-        assert station.last_heartbeat_at is None
-        record = db.scalars(select(Telemetry)).one()
-        assert record.timestamp.replace(tzinfo=UTC) == RECEIVED
-        assert {key: getattr(record, key) for key in expected} == expected
-        assert db.scalar(select(Alert.level)) == expected_alert
+        station = db.get_one(Station, "station")
+        reading = db.scalars(select(Telemetry)).one()
+        assert reading.device_id == "station"
+        assert reading.timestamp.replace(tzinfo=UTC) == station.last_seen_at.replace(tzinfo=UTC) == NOW
+        assert is_online(station, NOW)
+        assert reading.water_level is None and reading.rain_mm == 0
+        assert db.scalar(select(WaterAlertRule)) is None
 
 
-@pytest.mark.parametrize("changes", [
-    {"water_level": None, "rain_mm": None, "rain_rate": None},
-    {"rain_rate": None}, {"water_level": -1}, {"rain_mm": True}, {"water_level": "25.4"},
-])
-def test_invalid_telemetry_is_rejected_without_station_creation(engine, changes):
-    send(engine, READING | changes)
+def test_live_samples_update_seen_and_repeat_without_duplication_of_alerts(engine, monkeypatch):
+    from datetime import timedelta
+
+    payload = b'{"water_level":46,"rain_mm":0,"rain_rate":0}'
+    assert ingest_message(engine, TOPIC, payload, retained=True) is None
+    assert ingest_message(engine, TOPIC, payload).level == "danger"
+    received = NOW + timedelta(seconds=5)
+    monkeypatch.setattr(ingestion, "datetime", SimpleNamespace(now=lambda tz: received))
+    assert ingest_message(engine, TOPIC, payload) is None
     with Session(engine) as db:
-        assert db.scalar(select(Station)) is db.scalar(select(Telemetry)) is None
-
-
-@pytest.mark.parametrize("payload", [
-    b"{", b"[]", b"true", b"null", b'"\xff"', b" " * (MAX_PAYLOAD_BYTES + 1),
-    {key: value for key, value in READING.items() if key != "water_level"},
-    {key: value for key, value in READING.items() if key != "rain_mm"},
-    {key: value for key, value in READING.items() if key != "rain_rate"},
-])
-def test_invalid_json_and_missing_measurements_do_not_create_station(engine, payload):
-    send(engine, payload)
-    with Session(engine) as db:
-        assert db.scalar(select(Station)) is None
-
-
-def test_duplicate_json_keys_use_the_last_value(engine):
-    send(engine, b'{"water_level":25,"water_level":90,"rain_mm":0,"rain_rate":0}')
-    send(engine, b'{"online":false,"online":true}', topic=f"{PREFIX}/status")
-    with Session(engine) as db:
-        assert db.get_one(Station, DEVICE).mqtt_online is True
-        assert db.scalars(select(Telemetry)).one().water_level == 90
-
-
-def test_backend_supplies_timestamp_and_ignores_unknown_metadata(engine):
-    send(engine, READING | {"device_id": "ignored", "timestamp": "ignored"})
-    send(engine, HEARTBEAT | {"mqtt_online": False}, topic=f"{PREFIX}/status")
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is True
-        record = db.scalars(select(Telemetry)).one()
-        assert record.timestamp.replace(tzinfo=UTC) == RECEIVED and record.device_id == DEVICE
-
-
-@pytest.mark.parametrize("topic", [
-    "ngapsense/esp32-test/telemetry", "lab/ngapsense/../status", "lab/ngapsense/bad id/status",
-    f"lab/ngapsense/{'x' * 129}/status", "lab/ngapsense/nested/station/status",
-    f"lab/ngapsense/{DEMO_PREFIX}0123456789/status",
-    f"lab/ngapsense/{DEMO_PREFIX}0123456789/telemetry",
-    f"{PREFIX}/telemetry/extra", f"{PREFIX}/alert", f"{PREFIX}/cmd/ack", "lab/ngapsense//status",
-])
-def test_unsubscribed_or_malformed_topics_are_ignored(engine, topic):
-    payload = HEARTBEAT if topic.endswith("/status") else READING
-    send(engine, payload, topic=topic)
-    with Session(engine) as db:
-        assert db.scalar(select(Station)) is None
-
-
-def test_multiple_unknown_devices_are_discovered_and_kept_separate(engine):
-    other = "station-02"
-    send(engine, {"online": True}, topic=f"lab/ngapsense/{other}/status")
-    send(engine, READING | {"water_level": 40}, topic=f"lab/ngapsense/{other}/telemetry")
-    send(engine, READING)
-    with Session(engine) as db:
-        assert {station.device_id: station.mqtt_online for station in db.scalars(select(Station))} == {
-            DEVICE: False, other: True,
-        }
-        assert dict(db.execute(select(Telemetry.device_id, Telemetry.water_level)).all()) == {
-            DEVICE: 25.4, other: 40,
-        }
-
-
-def test_retained_telemetry_is_ignored_but_identical_live_messages_are_saved(engine):
-    send(engine, READING, retained=True)
-    with Session(engine) as db:
-        assert db.scalar(select(Station)) is None
-    send(engine, READING)
-    send(engine, READING)
-    with Session(engine) as db:
+        assert db.get_one(Station, "station").last_seen_at.replace(tzinfo=UTC) == received
         assert len(db.scalars(select(Telemetry)).all()) == 2
-        assert len(db.scalars(select(Station)).all()) == 1
+        assert db.scalars(select(Alert.level)).all() == ["danger"]
 
 
-def test_failed_insert_rolls_back_new_station_and_next_message_succeeds(engine, caplog):
-    def fail_insert(*_args):
-        raise OperationalError("private-query", {}, OSError("private-message"))
+def test_ignored_topics_and_bad_json_create_no_rows(engine, monkeypatch):
+    monkeypatch.setattr(config, "MQTT_TOPIC_ROOT", "lab/ngapsense")
+    for topic, payload in (
+        ("ngapsense/station/telemetry", b"{}"),
+        ("lab/ngapsense/station/status", b'{"online":true}'),
+        ("lab/ngapsense/demo-esp32-1/telemetry", b"{}"),
+        ("lab/ngapsense/station/telemetry", b"{"),
+    ):
+        assert ingest_message(engine, topic, payload) is None
+    with Session(engine) as db:
+        assert db.scalar(select(Station)) is None
+    ingest_message(engine, "lab/ngapsense/station #2/telemetry", b'{"water_level":"0"}')
+    with Session(engine) as db:
+        assert db.scalars(select(Telemetry)).one().water_level == 0
+
+
+def test_failed_insert_rolls_back_station_and_next_message_succeeds(engine):
+    def fail_insert(*_):
+        raise OperationalError(None, None, RuntimeError("test"))
 
     event.listen(Telemetry, "before_insert", fail_insert)
     try:
-        send(engine, READING)
+        assert ingest_message(engine, TOPIC, b'{"water_level":35}') is None
     finally:
         event.remove(Telemetry, "before_insert", fail_insert)
     with Session(engine) as db:
-        assert db.scalar(select(Station)) is db.scalar(select(Telemetry)) is None
-    assert "OperationalError" in caplog.text and "private-" not in caplog.text
-    send(engine, READING)
-    with Session(engine) as db:
-        assert db.scalars(select(Telemetry)).one().device_id == DEVICE
-
-
-@pytest.mark.parametrize("changes", [
-    {"online": 1}, {"online": "true"}, {},
-])
-def test_invalid_status_is_rejected_before_creating_station(engine, changes):
-    send(engine, changes, topic=f"{PREFIX}/status")
-    with Session(engine) as db:
         assert db.scalar(select(Station)) is None
-
-
-@pytest.mark.parametrize("retained", [False, True])
-def test_last_will_preserves_heartbeat_and_telemetry(engine, retained):
-    topic = f"{PREFIX}/status"
-    send(engine, HEARTBEAT, topic=topic)
-    later = RECEIVED + timedelta(seconds=20)
-    send(engine, {"online": False}, topic=topic, retained=retained, at=later)
-    send(engine, READING, at=later)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is False
-        assert station.last_heartbeat_at == RECEIVED.replace(tzinfo=None)
-        assert db.scalars(select(Telemetry)).one().device_id == DEVICE
-
-
-def test_retained_online_can_discover_a_station_without_marking_it_online(engine):
-    send(engine, HEARTBEAT, topic=f"{PREFIX}/status", retained=True)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is False
-        assert station.last_heartbeat_at is None
-
-
-def test_live_status_renews_heartbeat_and_retained_replay_cannot_restore_offline(engine):
-    topic = f"{PREFIX}/status"
-    send(engine, HEARTBEAT, topic=topic)
-    second = RECEIVED + timedelta(seconds=30)
-    send(engine, HEARTBEAT, topic=topic, at=second)
-    later = second + timedelta(seconds=80)
-    send(engine, READING, at=later)
-    send(engine, HEARTBEAT, topic=topic, retained=True, at=later)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is True
-        assert station.last_heartbeat_at == second.replace(tzinfo=None)
-
-    send(engine, {"online": False}, topic=topic, at=later)
-    send(engine, HEARTBEAT, topic=topic, retained=True, at=later)
-    with Session(engine) as db:
-        station = db.get_one(Station, DEVICE)
-        assert station.mqtt_online is False
-        assert station.last_heartbeat_at == second.replace(tzinfo=None)
+        assert db.scalar(select(Alert)) is None
+    assert ingest_message(engine, TOPIC, b'{"water_level":35}').level == "warning"
