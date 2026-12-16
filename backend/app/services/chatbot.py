@@ -1,16 +1,14 @@
 import json
 import logging
-from functools import cache
 
 from fastapi import HTTPException
 from httpx import InvalidURL
 from openai import OpenAI, OpenAIError, omit
 from pydantic import BaseModel
-from sqlalchemy import Engine, create_engine
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core import config
+from app.db.session import get_chatbot_engine
 from app.services.stations import ONLINE_WINDOW
 
 logger = logging.getLogger(__name__)
@@ -58,17 +56,8 @@ class GeneratedQuery(BaseModel):
     message: str = ""
 
 
-@cache
-def chatbot_engine() -> Engine:
-    url = make_url(config.CHATBOT_DATABASE_URL).set(drivername="postgresql+psycopg")
-    return create_engine(url, connect_args={
-        "connect_timeout": 3,
-        "options": "-c statement_timeout=3000 -c timezone=UTC0 -c default_transaction_read_only=on",
-    })
-
-
 def read_query(sql: str) -> dict:
-    with chatbot_engine().connect().execution_options(stream_results=True) as connection:
+    with get_chatbot_engine().connect().execution_options(stream_results=True) as connection:
         result = connection.exec_driver_sql(sql)
         columns = list(result.keys())
         rows = result.fetchmany(ROW_LIMIT + 1)

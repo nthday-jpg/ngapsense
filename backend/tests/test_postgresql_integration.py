@@ -27,7 +27,7 @@ from app import mqtt
 from app.core import config
 from app.db import init_db, reset_db
 from app.db.live_demo import DEMO_LOCK, backfill_history, load_demo_stations, run_demo, write_samples
-from app.db.session import get_engine
+from app.db.session import get_chatbot_engine, get_engine
 from app.main import app
 from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
 from app.services import chatbot, ingestion, stations
@@ -150,7 +150,7 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
             assert "public.telemetry" in request["messages"][0]["content"]
             return json.dumps({"sql": sql, "message": ""})
         data = json.loads(content)
-        assert chatbot.chatbot_engine().pool.checkedout() == 0
+        assert get_chatbot_engine().pool.checkedout() == 0
         assert data["question"] == question and data["sql"] == sql and data["truncated"] is True
         assert data["columns"] == ["device_id", "cm", "timestamp"]
         assert len(data["rows"]) == 50

@@ -30,7 +30,7 @@ def isolated_database_config(monkeypatch):
         port = reserved.getsockname()[1]
         monkeypatch.setattr(config, "DATABASE_URL", f"postgresql+psycopg://test@127.0.0.1:{port}/test?connect_timeout=2&sslmode=disable")
         yield
-    for get_engine in (engine_getter, chatbot.chatbot_engine):
+    for get_engine in (engine_getter, session.get_chatbot_engine):
         if get_engine.cache_info().currsize:
             get_engine().dispose()
         get_engine.cache_clear()
