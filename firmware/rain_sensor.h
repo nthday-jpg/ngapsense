@@ -7,9 +7,11 @@ const int RAIN_PIN = 23;
 const float RAIN_MM_PER_TIP = 0.2794f;
 const unsigned long RAIN_DEBOUNCE_MS = 50UL;
 
-static bool rainRawState = HIGH;
-static bool rainStableState = HIGH;
-static unsigned long rainLastChangeMs = 0;
+// A tip closes the reed switch to GND (LOW). Track the last reading and the
+// debounced state separately, resetting the timer whenever the reading changes.
+static bool rainLastLow = false;
+static bool rainStableLow = false;
+static unsigned long rainChangedAtMs = 0;
 static uint32_t rainTips = 0;
 static uint32_t previousRainTips = 0;
 static unsigned long previousRainSampleMs = 0;
@@ -23,32 +25,29 @@ inline RainReading readRainSensor();
 
 inline void setupRainSensor() {
   pinMode(RAIN_PIN, INPUT_PULLUP);
-  rainRawState = digitalRead(RAIN_PIN);
-  rainStableState = rainRawState;
-  rainLastChangeMs = millis();
+  // Require a release before counting a tip if the switch is held at boot.
+  rainLastLow = digitalRead(RAIN_PIN) == LOW;
+  rainStableLow = rainLastLow;
+  rainChangedAtMs = millis();
   previousRainSampleMs = millis();
 }
 
 inline void updateRainSensor() {
-  const bool reading = digitalRead(RAIN_PIN);
+  const bool low = digitalRead(RAIN_PIN) == LOW;
   const unsigned long now = millis();
 
-  if (reading != rainRawState) {
-    rainRawState = reading;
-    rainLastChangeMs = now;
-    return;
+  if (low != rainLastLow) {
+    rainLastLow = low;
+    rainChangedAtMs = now;
   }
 
-  if (now - rainLastChangeMs < RAIN_DEBOUNCE_MS) {
-    return;
+  if (low != rainStableLow && now - rainChangedAtMs >= RAIN_DEBOUNCE_MS) {
+    rainStableLow = low;
+    // Count only the debounced LOW transition (tip down); releasing is ignored.
+    if (rainStableLow) {
+      ++rainTips;
+    }
   }
-
-  // Chỉ đếm một lần khi trạng thái ổn định chuyển HIGH -> LOW (nhấn xuống).
-  // Giữ nút ở LOW qua debounce sẽ không đếm lại; nhả nút không tính.
-  if (rainStableState == HIGH && rainRawState == LOW) {
-    ++rainTips;
-  }
-  rainStableState = rainRawState;
 }
 
 inline RainReading readRainSensor() {
