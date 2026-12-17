@@ -61,6 +61,7 @@ void publishTelemetry(float rainTotal, float rainDelta, float rainRate) {
 
 void loop() {
   unsigned long now = millis();
+  updateRainSensor();
   updateLed(now);
   if (now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
     lastTelemetry = now;

@@ -26,7 +26,7 @@ Task `runLocalControls()` đợi nút GPIO 26 ổn định 30 ms rồi đảo v�
 
 ### FR02 — Lượng mưa và cường độ mưa
 
-Nút **R** ở GPIO 23 nhận ngắt cạnh xuống và bỏ cạnh dội trong 50 ms. Mỗi xung hợp lệ tính 0,2794 mm. `readRainSensor()` lấy số xung mới bằng tổng hiện tại trừ tổng ở lần chốt trước. `rain_delta_mm` là lượng mưa của khoảng vừa đo và `rain_rate` là nó chia cho thời gian thực của khoảng rồi quy đổi sang mm/h. Ví dụ ba lần nhấn trong khoảng 5 giây cho 0,8382 mm và khoảng 603,5 mm/h. Firmware vẫn chốt khoảng khi mất MQTT nên các khoảng đó không xuất hiện trong lịch sử. [rain_sensor.h](firmware/rain_sensor.h), [main.ino](firmware/main.ino)
+Nút **R** ở GPIO 23 được đọc mỗi vòng `loop()`, chờ ổn định 50 ms để bỏ dội và chỉ tính một lần ở cạnh xuống HIGH → LOW. Giữ nút qua 50 ms không tính thêm; mỗi lần nhấn hợp lệ tính 0,2794 mm. `readRainSensor()` lấy số xung mới bằng tổng hiện tại trừ tổng ở lần chốt trước. `rain_delta_mm` là lượng mưa của khoảng vừa đo và `rain_rate` là nó chia cho thời gian thực của khoảng rồi quy đổi sang mm/h. Ví dụ ba lần nhấn trong khoảng 5 giây cho 0,8382 mm và khoảng 603,5 mm/h. Firmware vẫn chốt khoảng khi mất MQTT nên các khoảng đó không xuất hiện trong lịch sử. [rain_sensor.h](firmware/rain_sensor.h), [main.ino](firmware/main.ino)
 
 ### FR05 — Lịch sử và biểu đồ
 

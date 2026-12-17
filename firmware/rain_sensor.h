@@ -7,9 +7,10 @@ const int RAIN_PIN = 23;
 const float RAIN_MM_PER_TIP = 0.2794f;
 const unsigned long RAIN_DEBOUNCE_MS = 50UL;
 
-static portMUX_TYPE rainMux = portMUX_INITIALIZER_UNLOCKED;
+static bool rainRawState = HIGH;
+static bool rainStableState = HIGH;
+static unsigned long rainLastChangeMs = 0;
 static uint32_t rainTips = 0;
-static unsigned long lastRainTipMs = 0;
 static uint32_t previousRainTips = 0;
 static unsigned long previousRainSampleMs = 0;
 
@@ -20,33 +21,46 @@ struct RainReading {
 };
 inline RainReading readRainSensor();
 
-inline void ARDUINO_ISR_ATTR onRainTip() {
-  portENTER_CRITICAL_ISR(&rainMux);
-  unsigned long now = millis();
-  if (rainTips == 0 || now - lastRainTipMs >= RAIN_DEBOUNCE_MS) {
-    ++rainTips;
-    lastRainTipMs = now;
-  }
-  portEXIT_CRITICAL_ISR(&rainMux);
-}
-
 inline void setupRainSensor() {
   pinMode(RAIN_PIN, INPUT_PULLUP);
+  rainRawState = digitalRead(RAIN_PIN);
+  rainStableState = rainRawState;
+  rainLastChangeMs = millis();
   previousRainSampleMs = millis();
-  attachInterrupt(digitalPinToInterrupt(RAIN_PIN), onRainTip, FALLING);
+}
+
+inline void updateRainSensor() {
+  const bool reading = digitalRead(RAIN_PIN);
+  const unsigned long now = millis();
+
+  if (reading != rainRawState) {
+    rainRawState = reading;
+    rainLastChangeMs = now;
+    return;
+  }
+
+  if (now - rainLastChangeMs < RAIN_DEBOUNCE_MS) {
+    return;
+  }
+
+  // Chỉ đếm một lần khi trạng thái ổn định chuyển HIGH -> LOW (nhấn xuống).
+  // Giữ nút ở LOW qua debounce sẽ không đếm lại; nhả nút không tính.
+  if (rainStableState == HIGH && rainRawState == LOW) {
+    ++rainTips;
+  }
+  rainStableState = rainRawState;
 }
 
 inline RainReading readRainSensor() {
-  portENTER_CRITICAL(&rainMux);
   uint32_t tips = rainTips;
   unsigned long now = millis();
-  portEXIT_CRITICAL(&rainMux);
 
   float delta = (tips - previousRainTips) * RAIN_MM_PER_TIP;
   unsigned long elapsed = now - previousRainSampleMs;
   previousRainTips = tips;
   previousRainSampleMs = now;
-  return {tips * RAIN_MM_PER_TIP, delta, delta * 3600000.0f / elapsed};
+  float rate = elapsed > 0 ? delta * 3600000.0f / elapsed : 0.0f;
+  return {tips * RAIN_MM_PER_TIP, delta, rate};
 }
 
 #endif
