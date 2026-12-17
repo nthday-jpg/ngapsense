@@ -44,7 +44,9 @@ def test_chat_runs_both_steps_and_returns_only_answer(chatbot_inference, monkeyp
     generate_call, explain_call = chatbot_inference.call_args_list
     assert generate_call.kwargs["messages"][1]["content"] == question
     assert generate_call.kwargs["reasoning_effort"] == "low"
-    assert "last_seen_at > now() - interval '15 seconds'" in generate_call.kwargs["messages"][0]["content"]
+    prompt = generate_call.kwargs["messages"][0]["content"]
+    assert "latest telemetry timestamp" in prompt and "now() - interval '15 seconds'" in prompt
+    assert "sum rain_delta_mm" in prompt
     result = json.loads(explain_call.kwargs["messages"][1]["content"])
     assert result == {"question": question, "sql": sql, **read.return_value}
 

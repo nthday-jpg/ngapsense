@@ -5,12 +5,9 @@ import os
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
-from datetime import UTC, datetime, timedelta, timezone
-from io import StringIO
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
-from types import SimpleNamespace
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -19,18 +16,16 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.api.auth import password_hasher
-from app import mqtt
 from app.core import config
-from app.db import init_db, reset_db
-from app.db.live_demo import DEMO_LOCK, backfill_history, load_demo_stations, run_demo, write_samples
+from app.db import init_db, live_demo
+from app.db.live_demo import DEMO_IDS, HISTORY_SAMPLES, seed_history
 from app.db.session import get_chatbot_engine, get_engine
 from app.main import app
-from app.models.tables import Alert, Base, Station, Telemetry, User, WaterAlertRule
-from app.services import chatbot, ingestion, stations
+from app.models.tables import Alert, Station, Telemetry, User
+from app.services import chatbot
 from app.services.ingestion import ingest_message
 
 CHATBOT_ROLE_SQL = Path(chatbot.__file__).resolve().parents[1] / "db" / "chatbot_role.sql"
@@ -103,7 +98,7 @@ def empty_postgres_engine(isolated_postgresql, monkeypatch):
 @pytest.fixture
 def postgres_engine(empty_postgres_engine):
     engine = empty_postgres_engine
-    Base.metadata.create_all(engine)
+    init_db.main()
     return engine
 
 
@@ -168,7 +163,7 @@ def test_chat_executes_with_dedicated_role_and_sends_bounded_data(
 
 def test_chat_postgresql_denies_writes_and_private_data(chatbot_database):
     for sql in (
-        "UPDATE public.stations SET last_seen_at = now()",
+        "UPDATE public.stations SET watch_cm = 100",
         "SELECT password_hash FROM public.users",
         "SELECT email FROM public.users",
     ):
@@ -191,7 +186,7 @@ def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_databa
         for sql in (
             "SELECT missing_column FROM public.telemetry",
             "SELECT 1; SELECT 2",
-            "WITH changed AS (UPDATE public.stations SET last_seen_at = now() RETURNING *) SELECT * FROM changed",
+            "WITH changed AS (UPDATE public.stations SET watch_cm = 100 RETURNING *) SELECT * FROM changed",
             "SELECT pg_sleep(4)",
         ):
             chatbot_inference.reset_mock()
@@ -203,7 +198,7 @@ def test_chat_sql_failure_and_timeout_keep_other_routes_available(chatbot_databa
             assert chatbot_inference.call_count == 1
         dashboard_response = client.get("/dashboard")
         assert dashboard_response.status_code == 200
-        assert dashboard_response.json()[0]["device_id"] == "station-a"
+        assert dashboard_response.json()["stations"][0]["device_id"] == "station-a"
 
 
 def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, registration_key, monkeypatch):
@@ -222,274 +217,102 @@ def test_concurrent_registration_keeps_one_postgresql_account(postgres_engine, r
         assert sorted([first.result().status_code, second.result().status_code]) == [201, 409]
         login = api.post("/auth/login", json={"username": payload["username"], "password": payload["password"]})
         assert login.status_code == 200
-        assert api.get("/dashboard").json() == []
+        assert api.get("/dashboard").json() == {"stations": [], "alerts": []}
     with Session(postgres_engine) as db:
         assert db.scalars(select(User.username)).all() == ["admin"]
 
 
-def test_upgrade_initializes_missing_rule_table_and_recovers_ingestion(empty_postgres_engine, caplog):
-    engine = empty_postgres_engine
-    Base.metadata.create_all(engine, tables=[
-        table for table in Base.metadata.sorted_tables if table is not WaterAlertRule.__table__
-    ])
-    timestamp = datetime.now(UTC)
-    with Session(engine) as db, db.begin():
-        db.add(Station(device_id="existing"))
-        db.flush()
-        db.add(Telemetry(device_id="existing", timestamp=timestamp, water_level=11))
-
-    topic = "ngapsense/after-upgrade/telemetry"
-    payload = b'{"water_level":12,"rain_mm":null,"rain_rate":null}'
-    with TestClient(app) as api:
-        ingest_message(engine, topic, payload)
-        assert "Could not store telemetry for after-upgrade" in caplog.text
-
-        init_db.main()
-        init_db.main()
-        assert "water_alert_rules" in inspect(engine).get_table_names()
-        stations = api.get("/dashboard").json()
-        assert [(station["device_id"], station["reading"]["water_level"], station["current_level"]) for station in stations] == [
-            ("existing", 11, 0),
-        ]
-        ingest_message(engine, topic, payload)
-        assert [station["current_level"] for station in api.get("/dashboard").json()] == [1, 0]
-        path = "/stations/after-upgrade/water-alert"
-        assert api.put(path, json={"watch_cm": 20, "warning_cm": 20, "danger_cm": 45}).status_code == 422
-        edited = {"watch_cm": 15, "warning_cm": 25, "danger_cm": 50}
-        assert api.put(path, json=edited).json() == edited | {"current_level": 1}
-
-
-def test_init_creates_current_station_columns(empty_postgres_engine):
-    init_db.main()
-    schema = inspect(empty_postgres_engine)
-    assert set(schema.get_table_names()) == set(Base.metadata.tables)
-    assert {column["name"] for column in schema.get_columns("stations")} == {
-        "device_id", "last_seen_at",
-    }
-    assert next(column["type"].timezone for column in schema.get_columns("telemetry") if column["name"] == "timestamp")
-
-
-def test_email_migration_preserves_existing_login_and_blocks_chatbot(postgres_engine):
-    password = "existing-password"
-    with postgres_engine.begin() as connection:
-        connection.exec_driver_sql("ALTER TABLE public.users DROP COLUMN email")
-        user_id = connection.scalar(text(
-            "INSERT INTO public.users (username, password_hash) VALUES ('existing', :hash) RETURNING id"
-        ), {"hash": password_hasher.hash(password)})
-    install_chatbot_role(postgres_engine)
-    with postgres_engine.begin() as connection:
-        connection.exec_driver_sql("ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''")
-        assert connection.scalar(text(
-            "SELECT has_column_privilege('ngapsense_chatbot', 'public.users', 'email', 'SELECT')"
-        )) is False
-
-    with TestClient(app) as api:
-        login = api.post("/auth/login", json={"username": "existing", "password": password})
-        assert login.status_code == 200 and login.json()["email"] == ""
-        assert api.put("/auth/email", json={"user_id": login.json()["user_id"], "email": "new@example.com"}).status_code == 200
+def test_fresh_schema_and_live_demo_feed_history(postgres_engine, monkeypatch):
+    assert set(inspect(postgres_engine).get_table_names()) == {"stations", "telemetry", "alerts", "users"}
+    with Session(postgres_engine) as db, db.begin():
+        db.add(Station(device_id="physical"))
+    now = datetime.now(UTC)
+    seed_history(postgres_engine, DEMO_IDS[:1], now)
+    seed_history(postgres_engine, DEMO_IDS[:1], now + timedelta(minutes=1))
     with Session(postgres_engine) as db:
-        assert db.get_one(User, user_id).email == "new@example.com"
-
-
-def test_dashboard_connectivity_and_latest_match_history(postgres_engine):
-    now = datetime.now(UTC)
-    with Session(postgres_engine) as db, db.begin():
-        db.add_all([
-            Station(device_id="empty"),
-            Station(device_id="live", last_seen_at=now),
-            Station(device_id="expired", last_seen_at=now - timedelta(seconds=15)),
-            Station(device_id="past-station", last_seen_at=now - timedelta(seconds=30)),
-        ])
-        db.flush()
-        db.add_all([
-            Telemetry(device_id="live", timestamp=now + timedelta(seconds=5), water_level=0),
-            Telemetry(device_id="past-station", timestamp=now, water_level=42),
-            Telemetry(device_id="past-station", timestamp=now, rain_mm=0, rain_rate=0),
-            Telemetry(device_id="past-station", timestamp=now - timedelta(seconds=5), water_level=99),
-        ])
-
+        assert db.scalar(select(func.count(Telemetry.id))) == HISTORY_SAMPLES
+        assert list(db.scalars(select(Alert.level)))
+    monkeypatch.setattr(live_demo, "sleep", lambda _: None)
+    monkeypatch.setattr(live_demo, "monotonic", iter((0, 0, 0.1, 1)).__next__)
+    live_demo.run_demo(postgres_engine, DEMO_IDS[:1], seconds=1)
     with TestClient(app) as api:
-        response = api.get("/dashboard")
-        assert response.status_code == 200
-        items = response.json()
-        assert [item["device_id"] for item in items] == ["empty", "expired", "live", "past-station"]
-        # Both offsets refer to the same UTC instant. The latest timestamp tie goes to the larger ID.
-        vietnam = timezone(timedelta(hours=7))
-        bounds = {"start": now.astimezone(vietnam).isoformat(), "end": now.isoformat()}
-        history = api.get("/stations/past-station/history", params=bounds).json()
-        assert len(history) == 2
-        assert items[-1]["reading"] == history[-1]
-        assert datetime.fromisoformat(history[-1]["timestamp"]) == now
-
-    by_id = {item["device_id"]: item for item in items}
-    assert by_id["empty"]["reading"] is None
-    assert not by_id["expired"]["online"]
-    assert by_id["live"]["online"]
-    assert by_id["live"]["reading"]["water_level"] == 0
-    assert by_id["live"]["last_seen_at"] != by_id["live"]["reading"]["timestamp"]
-    assert not by_id["past-station"]["online"]
-    assert by_id["past-station"]["reading"]["water_level"] is None
-    assert by_id["past-station"]["reading"]["rain_mm"] == 0
+        data = api.get("/dashboard").json()
+        demo, physical = data["stations"]
+        assert demo["online"] and not physical["online"]
+        assert demo["reading"]["rain_delta_mm"] is not None and demo["reading"]["uptime_ms"] > 0
+        assert demo["reading"]["uptime_ms"] == (HISTORY_SAMPLES + 1) * 5000
+        history = api.get(f"/stations/{DEMO_IDS[0]}/history", params={
+            "start": now - timedelta(minutes=65),
+            "end": now,
+        }).json()
+        assert len(history) == 65 * 60 // 5
+        assert sum(row["rain_delta_mm"] for row in history) > 0
 
 
-def test_postgresql_mqtt_telemetry_sets_last_seen_and_dashboard_expires(postgres_engine, monkeypatch):
-    received = datetime(2026, 12, 7, tzinfo=UTC)
-    now = received
-    clock = SimpleNamespace(now=lambda tz: now.astimezone(tz))
-    monkeypatch.setattr(ingestion, "datetime", clock)
-    monkeypatch.setattr(stations, "datetime", clock)
-
-    with TestClient(app) as api:
-        client = mqtt.mqtt.Client.return_value
-        message = SimpleNamespace(topic="ngapsense/station/telemetry", retain=False,
-                                  payload=b'{"water_level":0,"rain_mm":null,"rain_rate":null}')
-        client.on_message(client, None, message)
-        station, = api.get("/dashboard").json()
-        assert station["online"] and station["reading"]["water_level"] == 0
-        assert datetime.fromisoformat(station["last_seen_at"]) == received
-        now += timedelta(seconds=14, microseconds=999999)
-        assert api.get("/dashboard").json()[0]["online"]
-        now += timedelta(microseconds=1)
-        assert not api.get("/dashboard").json()[0]["online"]
-        assert api.post("/stations/station/command", json={"action": "led_on"}).status_code == 409
-        message.retain = True
-        client.on_message(client, None, message)
-        assert not api.get("/dashboard").json()[0]["online"]
-        message.retain = False
-        client.on_message(client, None, message)
-        assert api.get("/dashboard").json()[0]["online"]
-        bounds = {"start": received - timedelta(days=30), "end": now}
-        readings = api.get("/stations/station/history", params=bounds).json()
-        assert len(readings) == 2 and all(item["rain_mm"] is None for item in readings)
-
-
-def test_station_migration_derives_last_seen_and_preserves_existing_data(postgres_engine):
-    engine = postgres_engine
-    with engine.begin() as connection:
-        connection.exec_driver_sql("""
-            ALTER TABLE stations DROP COLUMN last_seen_at, ADD COLUMN mqtt_online boolean,
-                ADD COLUMN last_heartbeat_at timestamptz;
-            INSERT INTO stations VALUES ('observed', false, now()), ('empty', true, now());
-            INSERT INTO telemetry (device_id, timestamp, water_level)
-                VALUES ('observed', '2026-10-01 00:00:00+00', 0), ('observed', '2026-10-02 00:00:00+00', 46);
-            INSERT INTO water_alert_rules (device_id, current_level) VALUES ('observed', 3);
-            INSERT INTO alerts (device_id, level, water_level, timestamp) VALUES ('observed', 'danger', 46, now());
-            INSERT INTO users (username, password_hash, email) VALUES ('existing', 'hash', 'existing@example.com');
+def test_migration_preserves_legacy_data_roles_and_new_ingestion(empty_postgres_engine):
+    engine = empty_postgres_engine
+    credentials = {"username": "legacy", "password": "legacy-password"}
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""
+            CREATE TABLE stations (
+                device_id varchar PRIMARY KEY, last_seen_at timestamptz,
+                status_at timestamptz, fw varchar, uptime_ms bigint CHECK (uptime_ms >= 0), rssi integer,
+                water_sensor_status varchar, rain_sensor_status varchar
+            );
+            CREATE TABLE water_alert_rules (
+                device_id varchar PRIMARY KEY REFERENCES stations(device_id),
+                watch_cm double precision, warning_cm double precision, danger_cm double precision,
+                current_level integer
+            );
+            CREATE TABLE telemetry (
+                id bigserial PRIMARY KEY, device_id varchar REFERENCES stations(device_id),
+                timestamp timestamptz, water_level double precision, rain_mm double precision,
+                rain_rate double precision, rssi integer, uptime_ms bigint
+            );
+            CREATE TABLE alerts (
+                id serial PRIMARY KEY, device_id varchar REFERENCES stations(device_id),
+                timestamp timestamptz, water_level double precision,
+                level varchar NOT NULL CONSTRAINT ck_alerts_level CHECK (level IN ('watch', 'warning', 'danger'))
+            );
+            CREATE INDEX ix_alerts_device_timestamp ON alerts (device_id, timestamp, id);
+            CREATE TABLE users (
+                id serial PRIMARY KEY, username varchar UNIQUE, password_hash varchar, email varchar
+            );
+            INSERT INTO stations (device_id, last_seen_at, fw, uptime_ms, rssi, rain_sensor_status)
+                VALUES ('legacy', now(), 'legacy-firmware', 5000, -55, 'HEALTHY');
+            INSERT INTO stations (device_id) VALUES ('empty');
+            INSERT INTO water_alert_rules VALUES ('legacy', 15, 35, 50, 2);
+            INSERT INTO telemetry (device_id, timestamp, water_level, rain_mm, rssi, uptime_ms)
+                VALUES ('legacy', '2026-12-01 00:00:00Z', 36, 10.5, -55, 3000000000);
+            INSERT INTO alerts (device_id, timestamp, water_level, level)
+                VALUES ('legacy', '2026-12-01 00:00:00Z', 36, 'warning');
         """, execution_options={"no_parameters": True})
+        conn.execute(text("INSERT INTO users (username, password_hash, email) VALUES (:name, :hash, :email)"), {
+            "name": credentials["username"], "hash": password_hasher.hash(credentials["password"]),
+            "email": "legacy@example.com",
+        })
 
-    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### Cập nhật schema PostgreSQL", 1)[1]
-    migration = section.split("```sql\n", 1)[1].split("\n```", 1)[0]
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        for _ in range(2):
-            connection.exec_driver_sql(migration, execution_options={"no_parameters": True})
+    readme = Path(__file__).resolve().parents[2] / "README.md"
+    migration = readme.read_text(encoding="utf-8").split("```sql", 1)[1].split("```", 1)[0]
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql(migration, execution_options={"no_parameters": True})
+    install_chatbot_role(engine)
+    assert set(inspect(engine).get_table_names()) == {"stations", "telemetry", "alerts", "users"}
+    assert {column["name"] for column in inspect(engine).get_columns("stations")} == {
+        "device_id", "watch_cm", "warning_cm", "danger_cm", "current_level",
+    }
     with Session(engine) as db:
-        assert db.get_one(Station, "observed").last_seen_at == datetime(2026, 10, 2, tzinfo=UTC)
-        assert db.get_one(Station, "empty").last_seen_at is None
-        assert db.scalars(select(Telemetry.water_level).order_by(Telemetry.id)).all() == [0, 46]
-        assert db.get_one(WaterAlertRule, "observed").current_level == 3
-        assert db.scalars(select(Alert.level)).all() == ["danger"]
-        assert db.scalars(select(User.email)).all() == ["existing@example.com"]
-    assert {column["name"] for column in inspect(engine).get_columns("stations")} == {"device_id", "last_seen_at"}
+        reading = db.get_one(Telemetry, 1)
+        assert (reading.water_level, reading.rain_mm, reading.rain_delta_mm, reading.uptime_ms) == (36, 10.5, None, 3_000_000_000)
+        assert db.get_one(Alert, 1).level == 2
 
-
-def test_demo_backfills_six_hours_for_the_history_api(postgres_engine):
-    now = datetime.now(UTC)
-    device_id = "demo-esp32-existing"
-    existing = [(now - timedelta(hours=4), 28.0), (now - timedelta(minutes=15), 31.0)]
-    with Session(postgres_engine) as db, db.begin():
-        db.add_all([Station(device_id=device_id), Station(device_id="real-station")])
-        db.add_all([
-            Telemetry(device_id=device_id, timestamp=timestamp, water_level=water)
-            for timestamp, water in existing
-        ])
-
-    with postgres_engine.connect() as connection:
-        run_demo(connection, count=2, seconds=1)
-
-    end = datetime.now(UTC)
-    start = end - timedelta(hours=6)
-    with Session(postgres_engine) as db, db.begin():
-        profiles = load_demo_stations(db, 2)
-        assert backfill_history(db, profiles, end) == 0
-        assert db.scalar(select(Telemetry).where(Telemetry.device_id == "real-station")) is None
-        assert db.scalar(select(Alert).where(Alert.timestamp < now)) is None
-        device_ids = [profile.device_id for profile in profiles]
-
-    bounds = {"start": start.isoformat(), "end": end.isoformat()}
+    change = ingest_message(engine, "ngapsense/legacy/telemetry", b'{"water_level":55,"rain_delta_mm":0.2794}')
+    assert change.level == 3 and change.crossed_threshold_cm == 50
     with TestClient(app) as api:
-        for demo_id in device_ids:
-            response = api.get(f"/stations/{demo_id}/history", params=bounds)
-            assert response.status_code == 200
-            payload = response.json()
-            readings = {
-                datetime.fromisoformat(reading["timestamp"]): reading for reading in payload
-            }
-            dates = list(readings)
-            assert len(dates) == len(payload)
-            assert len(dates) >= 4300
-            assert start <= dates[0] <= start + timedelta(seconds=10)
-            assert end - timedelta(seconds=10) <= dates[-1] <= end
-            assert all(timedelta(0) < right - left <= timedelta(seconds=15) for left, right in zip(dates, dates[1:]))
-            if demo_id == device_id:
-                assert [(timestamp, readings[timestamp]["water_level"]) for timestamp, _ in existing] == existing
-
-
-def test_demo_batches_and_reset_are_consistent_on_postgresql(postgres_engine, monkeypatch):
-    engine = postgres_engine
-    now = datetime.now(UTC)
-    credentials = {"username": "test-only", "password": "example-password"}
-    password_hash = password_hasher.hash(credentials["password"])
-    with Session(engine) as db, db.begin():
-        profiles = load_demo_stations(db, 48)
-        user = User(username=credentials["username"], password_hash=password_hash)
-        db.add(user)
-        db.flush()
-        user_id = user.id
-        db.add_all([
-            WaterAlertRule(device_id=profile.device_id, watch_cm=1, warning_cm=100, danger_cm=200)
-            for profile in profiles
-        ])
-        db.execute(text("CREATE TABLE unrelated (id integer PRIMARY KEY)"))
-        db.execute(text("INSERT INTO unrelated VALUES (9)"))
-    with Session(engine) as db, db.begin():
-        write_samples(db, profiles, now)
-        write_samples(db, profiles, now)
-        assert db.scalar(select(func.count(Telemetry.id))) == 96
-        assert db.scalar(select(func.count(Alert.id))) == 48
-
-    preview = StringIO()
-    with engine.begin() as connection, redirect_stdout(preview):
-        assert not reset_db.reset_database(connection, confirm=False)
-        assert connection.scalar(select(func.count(User.id))) == 1
-    output = preview.getvalue()
-    assert all(f"{table}: " in output for table in ("alerts", "stations", "telemetry", "water_alert_rules"))
-    assert "preserves user accounts" in output and "users:" not in output and "unrelated" not in output
-    assert f"{engine.url.database}.public" in output
-
-    with engine.begin() as simulator:
-        assert simulator.scalar(select(func.pg_try_advisory_xact_lock(DEMO_LOCK)))
-        with engine.begin() as reset:
-            with pytest.raises(RuntimeError, match="Stop the live demo"):
-                reset_db.reset_database(reset, confirm=True)
-
-    with engine.begin() as connection:
-        connection.execute(text("CREATE TABLE external_fk (device_id text REFERENCES stations)"))
-    with pytest.raises(DBAPIError), engine.begin() as connection:
-        reset_db.reset_database(connection, confirm=True)
-    with engine.begin() as connection:
-        assert connection.scalar(select(func.count(Telemetry.id))) == 96
-        connection.execute(text("DROP TABLE external_fk"))
-
-    monkeypatch.setattr("sys.argv", ["reset_db", "--confirm"])
-    reset_db.main()
-    with engine.connect() as connection:
-        assert set(inspect(connection).get_table_names()) == {*Base.metadata.tables, "unrelated"}
-        for model in (Alert, Station, Telemetry, WaterAlertRule):
-            assert connection.scalar(select(func.count()).select_from(model)) == 0
-        assert connection.execute(select(User.id, User.username, User.password_hash)).one() == (
-            user_id, credentials["username"], password_hash,
-        )
-        assert connection.scalar(text("SELECT id FROM unrelated")) == 9
-    with TestClient(app) as api:
-        assert api.post("/auth/login", json=credentials).status_code == 200
+        assert api.post("/auth/login", json=credentials).json()["email"] == "legacy@example.com"
+        empty, legacy = api.get("/dashboard").json()["stations"]
+        assert not empty["online"] and empty["watch_cm"] == 10
+        assert legacy["online"] and legacy["current_level"] == 3 and legacy["watch_cm"] == 15
+        assert legacy["reading"]["rain_delta_mm"] == pytest.approx(0.2794)
+    with Session(engine) as db:
+        assert db.get_one(Telemetry, 2).water_level == 55

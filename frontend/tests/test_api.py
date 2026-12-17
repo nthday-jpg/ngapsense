@@ -14,19 +14,18 @@ def respond(api, monkeypatch):
     return install
 
 
-def test_snapshot_endpoints_return_nullable_readings(api, respond):
+def test_dashboard_returns_stations_and_alerts(api, respond):
     reading = {"timestamp": "2026-12-07T06:00:00Z", "water_level": None, "rain_mm": 0, "rain_rate": 0}
-    station = {"device_id": "station-1", "online": True, "last_seen_at": reading["timestamp"], "reading": reading}
-    alerts = [{"device_id": "station-1", "level": "warning", "water_level": 10}]
-    payloads = {"/dashboard": [station], "/alerts": alerts}
+    station = {"device_id": "station-1", "online": True, "reading": reading}
+    alerts = [{"device_id": "station-1", "level": 2, "water_level": 10}]
+    payload = {"stations": [station], "alerts": alerts}
 
     def handler(request):
-        assert request.method == "GET" and "Authorization" not in request.headers
-        return httpx.Response(200, json=payloads[request.url.path])
+        assert request.url.path == "/dashboard" and request.method == "GET" and "Authorization" not in request.headers
+        return httpx.Response(200, json=payload)
 
     respond(handler)
-    assert api.get_dashboard() == [station]
-    assert api.get_alerts() == alerts
+    assert api.get_dashboard() == payload
 
 
 def test_history_url_encodes_station_and_utc_bounds(api, respond):

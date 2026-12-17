@@ -1,160 +1,160 @@
 # NgậpSense
 
-NgậpSense là Proof of Concept để học tập, trình diễn và vấn đáp. ESP32 đo mực nước và mưa, gửi MQTT cho FastAPI, FastAPI lưu PostgreSQL, còn Streamlit dùng REST để hiển thị dữ liệu và điều khiển thiết bị. Đây là bản demo. API nghiệp vụ mở, không yêu cầu xác thực và không phù hợp để triển khai production.
+Proof of Concept quan trắc ngập. ESP32 gửi số đo qua MQTT. FastAPI lưu PostgreSQL và nhận thao tác từ Streamlit qua REST. Streamlit giữ phiên đăng nhập cho buổi trình diễn. Các endpoint nghiệp vụ mở trong môi trường demo.
 
 ## Cấu hình và chạy
 
-Cần Python 3.13 trở lên, uv và PostgreSQL. Sao chép [mẫu cấu hình](.env.example) thành `.env` tại thư mục gốc. Backend và Streamlit đọc tệp này khi khởi động. Biến môi trường đã đặt được ưu tiên.
+Cần Python 3.13 trở lên, uv và PostgreSQL. Sao chép [.env.example](.env.example) thành `.env` ở thư mục gốc. Biến môi trường đã đặt được ưu tiên. Dùng `sslmode=require` trong URL PostgreSQL nếu nhà cung cấp yêu cầu.
 
-| Biến | Dùng để |
+| Biến | Mục đích |
 | --- | --- |
-| `DATABASE_URL` | Kết nối PostgreSQL của backend. Dùng URL `postgresql+psycopg://…` và `sslmode=require` nếu nhà cung cấp yêu cầu. |
-| `REGISTRATION_KEY` | Mã nhóm đặt để tạo tài khoản mới trên giao diện. |
-| `MQTT_HOST`, `MQTT_PORT`, `MQTT_TOPIC_ROOT` | Mặc định là `broker.emqx.io`, `1883`, `ngapsense`. Đồng bộ với firmware. |
-| `API_BASE_URL` | Địa chỉ FastAPI. Streamlit mặc định dùng `http://127.0.0.1:8000`. |
-| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Tùy chọn. Khóa Brevo và email người gửi đã được xác minh. |
-| `CHATBOT_DATABASE_URL` | Tùy chọn. URL PostgreSQL của tài khoản chỉ đọc dành riêng cho chatbot. |
-| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | Tùy chọn. API và tên model tương thích OpenAI Chat Completions. |
+| `DATABASE_URL` | Kết nối PostgreSQL của ứng dụng bằng `postgresql+psycopg://…`. |
+| `REGISTRATION_KEY` | Mã để đăng ký tài khoản trên giao diện. |
+| `MQTT_HOST`, `MQTT_PORT`, `MQTT_TOPIC_ROOT` | Mặc định `broker.emqx.io`, `1883`, `ngapsense`. Đồng bộ với firmware. |
+| `API_BASE_URL` | URL FastAPI mà Streamlit gọi, mặc định `http://127.0.0.1:8000`. |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Khóa Brevo và email người gửi đã xác minh. Để trống nếu trình diễn không gửi thư. |
+| `CHATBOT_DATABASE_URL` | URL PostgreSQL của role chỉ đọc dành cho chatbot. |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | Cấu hình model tương thích OpenAI Chat Completions. |
 
-Với database mới, chạy từ thư mục gốc.
+Tạo một database demo trống trong PostgreSQL, trỏ `DATABASE_URL` tới đó rồi chạy từ thư mục gốc.
 
 ```powershell
 uv sync --locked --group ai
 uv run --locked --directory backend python -m app.db.init_db
 ```
 
-Nhóm `ai` cài thư viện để chạy phần dự báo. Có thể bỏ nhóm này nếu chỉ trình diễn giám sát. Với database đã chạy bản dùng heartbeat, thực hiện [cập nhật schema](#cập-nhật-schema-postgresql) trước.
+Với database đang dùng schema cũ, xem [migration](#migration-từ-schema-9388c1f). `init_db` chỉ tạo bảng thiếu. Nhóm dependency `ai` dùng để tải và chạy mô hình có sẵn.
 
-Mở hai terminal tại thư mục gốc.
+Chạy hai lệnh sau trong hai terminal.
 
 ```powershell
 uv run --locked uvicorn app.main:app --app-dir backend --workers 1 --port 8000
 uv run --locked streamlit run frontend/app.py --server.port 8501
 ```
 
-Mở `http://localhost:8501`. Tài liệu REST nằm ở `http://localhost:8000/docs`. Dùng một FastAPI worker cho mỗi cặp database và topic root để telemetry chỉ được lưu một lần.
+Mở `http://localhost:8501`. Tài liệu REST ở `http://localhost:8000/docs`. Chạy một tiến trình FastAPI cho mỗi cặp database và topic root để tránh lưu lặp telemetry.
 
-## Tài khoản và REST
+## Firmware và MQTT
 
-1. Chọn **Đăng ký**, nhập username, password, xác nhận mật khẩu, mã đăng ký và email nếu cần nhận cảnh báo. PostgreSQL giữ username duy nhất và bản băm mật khẩu từ pwdlib.
-2. Chọn **Đăng nhập**. FastAPI tìm tài khoản theo username, kiểm tra bản băm và trả `user_id`, `username`, `email`. Streamlit dùng `user_id` trong phiên để mở dashboard. Luồng này không dùng JWT.
-3. Trong **Tài khoản**, nhập email mới và bấm **Lưu email**. Gửi chuỗi rỗng để bỏ địa chỉ nhận. **Đăng xuất** xóa phiên Streamlit, gồm thông tin tài khoản, bản ghi đã tải và hội thoại.
+Đặt `DEVICE_ID` riêng và đồng bộ broker, port, topic root trong [config.h](firmware/config.h). Chạy `uv run --locked python firmware/bundle.py`. Đưa `firmware/dist/wokwi_sketch.ino`, [diagram.json](firmware/diagram.json) và [libraries.txt](firmware/libraries.txt) vào dự án ESP32 Wokwi.
 
-| Endpoint | Request hoặc kết quả |
+| Topic | Ví dụ payload |
 | --- | --- |
-| `POST /auth/register` | `username`, `password`, `registration_key`, `email` tùy chọn nhận giá trị mặc định rỗng. Tạo thành công trả HTTP 201. Mã sai trả 403 và username trùng trả 409. |
-| `POST /auth/login` | `username`, `password`. Trả `user_id`, `username`, `email` hoặc HTTP 401 khi sai thông tin. |
-| `PUT /auth/email` | `{"user_id":1,"email":"…"}`. Cập nhật theo ID và trả email đã lưu. |
-| `GET /dashboard` | Mỗi trạm gồm `device_id`, `last_seen_at`, `online`, `reading` và `current_level`. |
-| `GET /alerts` | Tối đa 100 sự kiện mới nhất toàn hệ thống. |
-| `GET /stations/{device_id}/history` | Nhận `start` và `end`, lấy cả hai đầu mút, sắp theo timestamp rồi ID. Mốc thiếu offset được hiểu là UTC. |
-| `GET/PUT /stations/{device_id}/water-alert` | Đọc hoặc ghi `watch_cm`, `warning_cm`, `danger_cm`. Response có thêm `current_level`. |
-| `POST /stations/{device_id}/command` | `{"action":"led_on"}`. Trả kết quả xác nhận của thiết bị hoặc timeout. |
-| `POST /chat` | `{"message":"Hôm nay có bao nhiêu cảnh báo?"}`. Trả `{"answer":"…"}`. |
+| `ngapsense/{device_id}/telemetry` | `{"water_level":18.5,"rain_mm":0.5588,"rain_delta_mm":0.2794,"rain_rate":201.168,"uptime_ms":50000,"boot":false}` |
+| `ngapsense/{device_id}/cmd` | `{"action":"led_on"}` hoặc `{"action":"set_alert_level","level":3}` |
 
-## MQTT và Wokwi
+Cả hai topic dùng QoS 0, không retain. Streamlit báo **Đã gửi lệnh** khi FastAPI publish thành công. Trạm offline và trạm `demo-esp32-…` không nhận lệnh từ API.
 
-Trong [firmware/config.h](firmware/config.h), đặt `DEVICE_ID` riêng và đồng bộ broker, port, topic root với FastAPI. Chạy `uv run --locked python firmware/bundle.py`, rồi đưa `firmware/dist/wokwi_sketch.ino`, [diagram.json](firmware/diagram.json) và [libraries.txt](firmware/libraries.txt) vào dự án ESP32 Wokwi. Broker công cộng phù hợp cho mô phỏng với topic root riêng.
-
-| Topic dưới `{root}/{device_id}/` | Nội dung |
+| Linh kiện | GPIO và thao tác |
 | --- | --- |
-| `telemetry` | ESP32 gửi mỗi 5 giây. Ví dụ `{"water_level":null,"rain_mm":0,"rain_rate":0,"rssi":-55,"uptime_ms":120000,"boot":false}`. |
-| `cmd` | Backend gửi `{"command_id":"…","action":"led_on"}` hoặc lệnh tự động `{"command_id":"…","action":"set_alert_level","level":"danger"}`. |
-| `cmd/ack` | ESP32 xác nhận lệnh thủ công. Ví dụ `{"command_id":"…","result":"success","error":""}`. |
+| HC-SR04 | TRIG 5, ECHO 18. Mực nước tính bằng 100 cm trừ khoảng cách tới mặt nước. Timeout hoặc kết quả ngoài dải cảm biến gửi `null`. |
+| Nút gàu lật | GPIO 23, phím **R**. Mỗi xung qua debounce 50 ms tương ứng 0,2794 mm. |
+| Servo và nút | Servo PWM 25, nút GPIO 26, phím **S** đổi giữa 0° và 180° kể cả khi mất mạng. |
+| LED | GPIO 32. Các lệnh `led_on`, `led_off`, `led_blink`. |
+| Piezo | GPIO 27. `buzzer_beep` phát 500 ms, `buzzer_stop` tắt. Hai lệnh này chỉ tác động còi. |
 
-Ba topic dùng QoS 0 và không retain. Backend lấy mã trạm từ topic và bỏ qua telemetry retained. Mỗi telemetry mới cập nhật `last_seen_at` theo giờ UTC của backend và thêm một bản ghi số đo. Trạm **online** khi lần nhận gần nhất cách hiện tại **dưới 15 giây**, kể cả khi một cảm biến báo `null`. FastAPI tính `online` lúc truy vấn. Streamlit tải dashboard mỗi 5 giây, cảnh báo mỗi 30 giây, và giữ dữ liệu lần tải thành công nếu API tạm gián đoạn.
+Firmware chốt khoảng đo mưa khoảng 5 giây, kể cả khi không kết nối MQTT. `rain_mm` tích lũy từ lúc khởi động, `rain_delta_mm` bằng số xung mới nhân 0,2794 mm và `rain_rate = rain_delta_mm × 3600000 / elapsed_ms`. Mưa trong mẫu gửi hụt không có mặt trong lịch sử. Giá trị 0 biểu thị một khoảng đã đo và không có xung.
 
-| Linh kiện Wokwi | GPIO hoặc thao tác |
+## Dữ liệu, dashboard và dự báo
+
+| Bảng | Cột |
 | --- | --- |
-| HC-SR04 | TRIG 5, ECHO 18. Mực nước xấp xỉ 100 cm trừ khoảng cách đến mặt nước. |
-| Nút mô phỏng gàu lật | GPIO 23, nhấn **R**. Mỗi xung hợp lệ tính 0,2794 mm. |
-| Servo và nút | PWM 25, nút GPIO 26, nhấn **S** để đổi góc 0° hoặc 180°. |
-| LED đỏ | GPIO 32, qua điện trở 220 Ω. |
-| Piezo buzzer | GPIO 27. |
-
-### Điều khiển và ACK
-
-Chọn trạm ESP32 online trên Streamlit. Năm lệnh là `led_on`, `led_off`, `led_blink`, `buzzer_beep` và `buzzer_stop`. FastAPI tạo UUID và đợi ACK tối đa 3 giây. ESP32 trả `success` với `error:""` hoặc `error` với lý do như `buzzer_unavailable` hay `buzzer_interrupted`. ACK của `buzzer_beep` được gửi sau khi tiếng bíp kết thúc. Khi chưa nhận ACK, FastAPI trả `result:"timeout"`, `error:"ack_timeout"`. Trạm offline và trạm live demo không nhận lệnh từ API.
-
-## PostgreSQL, lịch sử và dự báo
-
-| Bảng | Cột ứng dụng sử dụng |
-| --- | --- |
-| `stations` | `device_id` là khóa chính, `last_seen_at` là mốc UTC hoặc `NULL` nếu chưa nhận telemetry. |
-| `telemetry` | `id`, `device_id`, `timestamp`, `water_level` (cm), `rain_mm` (mm), `rain_rate` (mm/h), `rssi` (dBm), `uptime_ms`. |
-| `alerts` | `id`, `device_id`, `timestamp`, `level`, `water_level`. |
-| `water_alert_rules` | `device_id`, `watch_cm`, `warning_cm`, `danger_cm`, `current_level`. |
+| `stations` | `device_id` (PK), `watch_cm`, `warning_cm`, `danger_cm`, `current_level`. |
+| `telemetry` | `id` (Integer PK), `device_id` (FK), `timestamp`, `water_level`, `rain_mm`, `rain_delta_mm`, `rain_rate`, `uptime_ms`. |
+| `alerts` | `id`, `device_id` (FK), `level` (Integer), `water_level`, `timestamp`. |
 | `users` | `id`, `username` duy nhất, `password_hash`, `email`. |
 
-Các bảng đo và cảnh báo tham chiếu trạm qua `device_id`. Chỉ mục theo trạm, timestamp và ID hỗ trợ truy vấn lịch sử và đọc số đo mới nhất. Backend dùng SQLAlchemy ORM với một engine chung và session theo request hoặc bản tin. Dữ liệu lưu theo UTC và hiển thị theo giờ Việt Nam.
+Backend lưu thời điểm nhận mẫu theo UTC. Chỉ mục `telemetry(device_id, timestamp, id)` phục vụ đọc mẫu mới nhất và lọc lịch sử. Trạm online nếu mẫu mới nhất cách hiện tại dưới 15 giây, kể cả khi mực nước của mẫu là `null`. Streamlit tải `/dashboard` mỗi 5 giây và giữ lần tải lịch sử theo trạm và khoảng thời gian đã chọn cho tới khi người xem đổi lựa chọn hoặc bấm **Làm mới lịch sử**.
 
-Lịch sử hỗ trợ 15 phút, 1 giờ, 6 giờ, 24 giờ, 7 ngày và 30 ngày. Mẫu nước thiếu được giữ là `null`. `rain_mm` tích lũy từ lúc ESP32 khởi động, còn `rain_rate` dùng cửa sổ 60 giây. Biểu đồ lượng mưa cộng **chênh lệch** giữa các cặp counter hợp lệ trong khoảng đã chọn. Khoảng mất mẫu và lần khởi động lại có thể làm tổng ghi nhận thấp hơn mưa thực tế.
+Biểu đồ Plotly hiển thị giờ Việt Nam. Tổng mưa cộng `rain_delta_mm` của các mẫu nhận được trong khoảng truy vấn. Khoảng không có quan sát có thể khiến tổng thấp hơn thực tế. Khi đổi trạm, cấu hình ngưỡng, lịch sử và lệnh điều khiển đều theo trạm mới.
 
-Để dự báo, chọn trạm rồi bấm **Dự báo mực nước sau 30 phút**. Streamlit lấy lịch sử 65 phút gần nhất và dùng mô hình Random Forest có sẵn trong [AI/](AI/). Thời điểm dự báo tính từ số đo mới nhất. Đặc trưng thiếu được điền 0 ở đầu vào của mô hình. Kết quả chỉ để trình diễn và không kích hoạt cảnh báo.
+Bấm **Dự báo mực nước sau 30 phút** để chạy Random Forest từ [AI/](AI/). Streamlit lấy 65 phút lịch sử. Mốc dự báo là 30 phút sau mẫu cuối. Đầu vào mưa cho các cửa sổ 5/15/60 phút lấy từ `rain_delta_mm`. Các feature, gói mô hình, cách xử lý feature thiếu và giao diện dự báo giữ nguyên. Dự báo chỉ để hiển thị.
 
-### Cập nhật schema PostgreSQL
+| Endpoint | Dữ liệu |
+| --- | --- |
+| `GET /dashboard` | `stations` gồm ngưỡng, `current_level`, `online`, `reading`. `alerts` có tối đa 100 sự kiện mới nhất. |
+| `GET /stations/{device_id}/history` | `start`, `end` theo ISO 8601. Bao gồm hai đầu mút, sắp theo timestamp rồi ID. Mốc thiếu offset được hiểu là UTC. |
+| `PUT /stations/{device_id}/water-alert` | `watch_cm`, `warning_cm`, `danger_cm`. |
+| `POST /stations/{device_id}/command` | `{"action":"led_on"}` và trả `{"status":"sent"}` nếu publish thành công. |
+| `POST /auth/register` | `username`, `password`, `registration_key`, `email` tùy chọn. Mật khẩu băm bằng Argon2 qua pwdlib. |
+| `POST /auth/login` | `username`, `password`. Trả `user_id`, `username`, `email`. |
+| `PUT /auth/email` | `user_id`, `email`. Chuỗi rỗng bỏ địa chỉ nhận. |
+| `POST /chat` | `{"message":"Hôm nay có bao nhiêu cảnh báo?"}` và trả `{"answer":"…"}`. |
 
-`init_db` chỉ tạo bảng thiếu. Với database còn cột `mqtt_online` và `last_heartbeat_at`, sao lưu database rồi dừng FastAPI và live demo đang ghi. Mở `psql` trên đúng database bằng tài khoản có quyền sửa bảng. Nếu chạy từ máy local với Render, dùng External Database URL.
+### Migration từ schema 9388c1f
 
-Chạy transaction dưới đây một lần. Nó lấy thời điểm telemetry mới nhất cho từng trạm và giữ lại số đo, tài khoản, ngưỡng và sự kiện. Trạm chưa có telemetry giữ `last_seen_at = NULL`.
+Sao lưu PostgreSQL, xác minh tên database và dừng tiến trình FastAPI, live demo đang ghi. Chạy transaction một lần bằng tài khoản sở hữu bảng. Với Render, dùng External Database URL khi kết nối từ máy local. Migration giữ tài khoản, telemetry, lịch sử cảnh báo và cấu hình ngưỡng. Các bản ghi cũ có `rain_delta_mm = NULL` vì firmware trước đó chỉ ghi counter. Cột và sequence ID telemetry phải còn nằm trong phạm vi Integer của PostgreSQL.
 
 ```sql
--- Apply to an existing database created with mqtt_online and last_heartbeat_at.
 BEGIN;
 
-ALTER TABLE public.stations ADD COLUMN IF NOT EXISTS last_seen_at timestamptz;
+ALTER TABLE public.stations
+    ADD COLUMN watch_cm double precision NOT NULL DEFAULT 10,
+    ADD COLUMN warning_cm double precision NOT NULL DEFAULT 30,
+    ADD COLUMN danger_cm double precision NOT NULL DEFAULT 45,
+    ADD COLUMN current_level integer NOT NULL DEFAULT 0;
+
 UPDATE public.stations AS station
-SET last_seen_at = telemetry.latest
-FROM (SELECT device_id, max(timestamp) AS latest FROM public.telemetry GROUP BY device_id) AS telemetry
-WHERE station.device_id = telemetry.device_id AND station.last_seen_at IS NULL;
+SET watch_cm = rule.watch_cm,
+    warning_cm = rule.warning_cm,
+    danger_cm = rule.danger_cm,
+    current_level = rule.current_level
+FROM public.water_alert_rules AS rule
+WHERE station.device_id = rule.device_id;
 
 ALTER TABLE public.stations
-    DROP COLUMN IF EXISTS mqtt_online,
-    DROP COLUMN IF EXISTS last_heartbeat_at;
+    DROP COLUMN last_seen_at,
+    DROP COLUMN IF EXISTS status_at,
+    DROP COLUMN IF EXISTS fw,
+    DROP COLUMN IF EXISTS uptime_ms,
+    DROP COLUMN IF EXISTS rssi,
+    DROP COLUMN IF EXISTS water_sensor_status,
+    DROP COLUMN IF EXISTS rain_sensor_status;
+DROP TABLE public.water_alert_rules;
 
 ALTER TABLE public.telemetry
-    DROP CONSTRAINT IF EXISTS ck_telemetry_water_level,
-    DROP CONSTRAINT IF EXISTS ck_telemetry_rain_mm,
-    DROP CONSTRAINT IF EXISTS ck_telemetry_rain_rate,
-    DROP CONSTRAINT IF EXISTS ck_telemetry_rain_pair,
-    DROP CONSTRAINT IF EXISTS ck_telemetry_has_measurement,
-    DROP CONSTRAINT IF EXISTS ck_telemetry_uptime_ms;
+    ADD COLUMN rain_delta_mm double precision,
+    DROP COLUMN rssi,
+    ALTER COLUMN id TYPE integer;
+ALTER SEQUENCE public.telemetry_id_seq AS integer;
 
-ALTER TABLE public.alerts DROP CONSTRAINT IF EXISTS ck_alerts_water_level;
-ALTER TABLE public.water_alert_rules
-    DROP CONSTRAINT IF EXISTS ck_water_alert_rules_thresholds,
-    ADD CONSTRAINT ck_water_alert_rules_thresholds
-        CHECK (0 < watch_cm AND watch_cm < warning_cm AND warning_cm < danger_cm);
+ALTER TABLE public.alerts
+    DROP CONSTRAINT ck_alerts_level,
+    ALTER COLUMN level TYPE integer USING (
+        CASE level WHEN 'watch' THEN 1 WHEN 'warning' THEN 2 WHEN 'danger' THEN 3 END
+    );
+DROP INDEX public.ix_alerts_device_timestamp;
+CREATE INDEX ix_alerts_timestamp ON public.alerts (timestamp, id);
 
 COMMIT;
 ```
 
-Khởi động lại backend, Streamlit và live demo đang dùng sau khi nâng cấp. Nạp lại firmware để ACK có đủ ba trường. Với schema cũ hơn còn dùng ngưỡng đơn hoặc chưa có `users.email`, cập nhật các cột đó trước khi chạy transaction.
+Cập nhật FastAPI, Streamlit và firmware cùng đợt với migration. Nếu dùng chatbot, chạy lại [chatbot_role.sql](backend/app/db/chatbot_role.sql) trên database đã cập nhật.
 
-## Cảnh báo mực nước và email
+## Cảnh báo và email
 
-Trong **Trung tâm thông báo**, chọn ngưỡng theo trạm với `0 < watch_cm < warning_cm < danger_cm`. Mặc định là 10, 30 và 45 cm. Ngưỡng mới áp dụng từ số đo nước hợp lệ tiếp theo.
+Ngưỡng theo trạm phải thỏa `0 < watch_cm < warning_cm < danger_cm`. Ngưỡng mới áp dụng ở mẫu nước hợp lệ tiếp theo.
 
-| Mức | Mực nước mặc định | LED | Buzzer | Servo |
+| Mức | Mực nước mặc định | LED | Còi | Servo |
 | --- | --- | --- | --- | --- |
-| Normal (0) | < 10 cm | Tắt | Tắt | Giữ góc |
+| Normal (0) | Dưới 10 cm | Tắt | Tắt | Giữ góc |
 | Watch (1) | 10 đến dưới 30 cm | Sáng | Tắt | Giữ góc |
 | Warning (2) | 30 đến dưới 45 cm | Nhấp nháy | Tắt | Giữ góc |
 | Danger (3) | Từ 45 cm | Nhấp nháy | 500 ms mỗi 5 giây | Mở |
 
-Mỗi mẫu nước hợp lệ xác định cấp độ mới. Khi mức tăng, transaction lưu số đo, mức mới và một sự kiện tại cấp đích. Mẫu `null` giữ mức đang lưu. Sau commit, backend gửi lệnh thiết bị khi đổi mức hoặc khi mẫu nước hợp lệ đầu tiên sau reboot có `boot:true`. Lệnh tự động được gửi theo kiểu không chờ ACK. Các mẫu cùng mức giữ thao tác tắt LED hoặc buzzer thủ công và không tạo thêm sự kiện hay email.
+Backend lưu telemetry và cập nhật cấp trong cùng transaction. Nước `null` giữ cấp hiện tại. Sau commit, backend gửi lệnh khi đổi cấp hoặc ở mẫu nước hợp lệ đầu tiên báo `boot:true`. Cùng cấp giữ thao tác thủ công trên LED và còi. Chỉ tăng cấp mới lưu sự kiện và chuyển việc gửi cho worker.
 
-Khi tăng mức từ telemetry MQTT và đã cấu hình Brevo, một worker gửi email qua HTTPS cho từng tài khoản có email khác rỗng. Thư lỗi được ghi log và worker gửi tiếp cho tài khoản sau. Email và lệnh tự động không thuộc transaction đã lưu cảnh báo.
+Email gửi qua **Brevo HTTPS API** đến từng tài khoản có email. Worker ghi log thư lỗi và tiếp tục với người nhận kế tiếp. Nếu bản báo cáo ghi Gmail SMTP, cập nhật theo cơ chế Brevo trong [email_alerts.py](backend/app/services/email_alerts.py).
 
 ## Chatbot Text-to-SQL
 
-Dùng tài khoản PostgreSQL quản trị chạy [chatbot_role.sql](backend/app/db/chatbot_role.sql) sau `init_db`. Script cấp cho role `ngapsense_chatbot` quyền SELECT trên bốn bảng giám sát. Đặt mật khẩu riêng cho role bằng `\password ngapsense_chatbot` trong `psql` và dùng URL của role đó cho `CHATBOT_DATABASE_URL`. Quyền hiệu lực của role phải chặn ghi và đọc `users`. Điền ba biến `LLM_…` rồi khởi động lại backend.
+Sau khi tạo bảng, dùng tài khoản PostgreSQL quản trị chạy [chatbot_role.sql](backend/app/db/chatbot_role.sql). Đặt mật khẩu bằng `\password ngapsense_chatbot` trong `psql`. Dùng thông tin của role này cho `CHATBOT_DATABASE_URL`. Role đọc được ba bảng giám sát, không có quyền ghi hoặc đọc `users`. Điền biến `LLM_…` và khởi động lại FastAPI.
 
-Model sinh SQL hoặc trả lời cần bổ sung thông tin. Backend chạy SQL qua engine SQLAlchemy riêng với transaction chỉ đọc, timeout 3 giây và tối đa 50 dòng kết quả. Backend đưa câu hỏi và kết quả cho model diễn giải tiếng Việt, rồi Streamlit hiển thị `answer`. Nếu bước diễn giải thất bại, câu trả lời chứa kết quả truy vấn dạng JSON. Ví dụ hỏi “Trạm nào đang offline?” hoặc “Mực nước cao nhất của trạm esp32-01-7f3a9c trong 2 giờ qua là bao nhiêu?”.
+Model sinh một câu SQL từ câu hỏi. Backend chạy qua engine riêng, transaction chỉ đọc và timeout 3 giây, lấy tối đa 50 dòng để model diễn giải thành tiếng Việt. Thử hỏi “Trạm nào online?” hoặc “Tổng mưa ghi nhận của trạm demo-esp32-01 trong giờ qua là bao nhiêu?”.
 
 ## Trình diễn và kiểm thử
 
-- **Wokwi.** Nhấn **R** để tăng counter mưa. Nhấn **S** kiểm tra nút servo. Với ngưỡng mặc định, chỉnh khoảng cách HC-SR04 95 → 85 → 65 → 50 cm để thấy bốn mức. Ở Warning, thử tắt LED và giữ mực nước cùng mức. Khi tăng lên Danger, kiểm tra LED nhấp nháy, buzzer phát và servo mở. Dừng Wokwi, đợi 15 giây từ mẫu cuối rồi kiểm tra trạng thái offline.
-- **Live demo.** Chạy `uv run --locked --directory backend python -m app.db.live_demo --stations 3 --seconds 30`. Trình mô phỏng tạo hoặc tái sử dụng trạm `demo-esp32-…`, bù lịch sử 6 giờ, rồi ghi mỗi 5 giây. Trạm hết hạn online theo mẫu cuối. Live demo chỉ ghi số đo và sự kiện, không gửi lệnh hoặc email.
-- **Reset dữ liệu development.** `uv run --locked --directory backend python -m app.db.reset_db` xem trước mục tiêu và số dòng. Chỉ chạy với `--confirm` sau khi đã kiểm tra đúng database và dừng các tiến trình ghi. Reset giữ tài khoản và thông tin đăng nhập.
-- **Test.** Chạy `uv run --locked --group ai pytest -q`. Đặt `NGAPSENSE_TEST_POSTGRES_BIN` tới thư mục chứa executable PostgreSQL để chạy thêm integration test với cluster loopback tạm. Test mô phỏng dịch vụ Brevo và model.
+- **Live demo.** `uv run --locked --directory backend python -m app.db.live_demo --seconds 30` chạy mặc định 12 trạm từ `demo-esp32-01` đến `demo-esp32-12`. Dùng `--stations 3` để chạy thử với ba trạm. Mỗi trạm mới có hai giờ lịch sử và nhận mẫu mỗi 5 giây. Các lần sau ghi nối tiếp từ thời điểm chạy. Simulator chỉ lưu telemetry và sự kiện.
+- **Wokwi.** Nhấn **R** xem lượng mưa trong từng khoảng, nhấn **S** đổi góc servo. Chỉnh khoảng cách HC-SR04 95 → 85 → 65 → 50 cm để kiểm tra bốn cấp. Thử tắt LED ngay ở Warning rồi giữ mực nước cùng cấp. Khi chuyển Danger, kiểm tra LED nhấp nháy, còi định kỳ và servo mở. Dừng Wokwi, đợi 15 giây từ mẫu cuối rồi kiểm tra offline.
+- **Test.** Chạy `uv run --locked --group ai pytest -q`. Đặt `NGAPSENSE_TEST_POSTGRES_BIN` tới thư mục executable PostgreSQL để chạy cả kiểm thử tích hợp trên cluster tạm ở loopback. Kiểm thử dùng Brevo và model sinh SQL giả lập.
+- **Xóa dữ liệu demo thủ công.** Chỉ chạy trên database demo đã được sao lưu, sau khi xác minh `SELECT current_database();` và dừng các tiến trình ghi. `TRUNCATE public.alerts, public.telemetry, public.stations RESTART IDENTITY;` xóa toàn bộ trạm, lịch sử và cảnh báo trong database đích. Bảng `users` giữ tài khoản.

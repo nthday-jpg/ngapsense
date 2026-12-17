@@ -8,13 +8,13 @@ from sqlalchemy.orm import Session
 from app.core import config
 from app.core.enums import AlertLevel
 from app.models.tables import User
-from app.services.water_alerts import WaterAlertTransition
+from app.services.ingestion import AlertUpdate
 
 logger = logging.getLogger(__name__)
 LEVEL_LABELS = {AlertLevel.WATCH: "Theo dõi", AlertLevel.WARNING: "Cảnh báo", AlertLevel.DANGER: "Nguy hiểm"}
 
 
-def send_alert(engine: Engine, alert: WaterAlertTransition) -> None:
+def send_alert(engine: Engine, alert: AlertUpdate) -> None:
     try:
         with Session(engine) as db:
             recipients = db.scalars(select(User.email).where(User.email != "")).all()
@@ -29,7 +29,7 @@ def send_alert(engine: Engine, alert: WaterAlertTransition) -> None:
     content = (
         f"Trạm: {alert.device_id}\n"
         f"Mức cảnh báo: {level}\n"
-        f"Mực nước: {alert.water_level_cm:g} cm\n"
+        f"Mực nước: {alert.water_level:g} cm\n"
         f"Ngưỡng tương ứng: {alert.crossed_threshold_cm:g} cm\n"
         f"Thời điểm nhận số đo (UTC): {alert.timestamp.isoformat()}\n"
     )

@@ -8,6 +8,7 @@
 #include <freertos/task.h>
 
 #include "config.h"
+#include "buzzer_control.h"
 
 static Servo localServo;
 static std::atomic<bool> servoOpenRequested{false};
@@ -16,7 +17,7 @@ inline void requestServoOpen() {
   servoOpenRequested.store(true);
 }
 
-static void runServoControl(void *) {
+static void runLocalControls(void *) {
   // Require a release before accepting a press if the button is held at boot.
   bool stablePressed = digitalRead(SERVO_BUTTON_PIN) == LOW;
   bool lastPressed = stablePressed;
@@ -25,6 +26,7 @@ static void runServoControl(void *) {
   const TickType_t pollTicks = pdMS_TO_TICKS(5);
 
   for (;;) {
+    updateBuzzer();
     // The servo task owns the position used by both MQTT and the button.
     if (servoOpenRequested.exchange(false) && !open) {
       open = true;
@@ -59,8 +61,8 @@ inline void setupServoControl() {
   localServo.write(SERVO_CLOSED_ANGLE);
 
   // Network retries in loop() must not block button polling.
-  if (xTaskCreate(runServoControl, "servo_button", 2048, nullptr, 1, nullptr) != pdPASS) {
-    Serial.println("Servo button task setup failed");
+  if (xTaskCreate(runLocalControls, "local_controls", 2048, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("Local controls task setup failed");
   }
 }
 

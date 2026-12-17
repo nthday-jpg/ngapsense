@@ -15,7 +15,7 @@ from app.models.tables import Base, Telemetry
 REAL_CLIENT = mqtt.mqtt.Client
 
 
-def test_broker_lifecycle_and_telemetry_ack_subscriptions(monkeypatch):
+def test_broker_lifecycle_subscribes_only_to_telemetry(monkeypatch):
     monkeypatch.setattr(config, "MQTT_HOST", "127.0.0.1")
     monkeypatch.setattr(config, "MQTT_PORT", 1884)
     monkeypatch.setattr(config, "MQTT_TOPIC_ROOT", "lab/ngapsense")
@@ -30,10 +30,10 @@ def test_broker_lifecycle_and_telemetry_ack_subscriptions(monkeypatch):
         client.loop_start.assert_called_once_with()
         client.on_connect(client, None, None, 5, None)
         client.subscribe.assert_not_called()
-        topics = [("lab/ngapsense/+/telemetry", 0), ("lab/ngapsense/+/cmd/ack", 0)]
+        topic = "lab/ngapsense/+/telemetry"
         for _ in range(2):
             client.on_connect(client, None, None, 0, None)
-        assert client.subscribe.call_args_list == [call(topics), call(topics)]
+        assert client.subscribe.call_args_list == [call(topic), call(topic)]
     assert [entry[0] for entry in calls.mock_calls[-3:]] == ["mqtt.disconnect", "mqtt.loop_stop", "dispose"]
 
 

@@ -7,10 +7,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core import config
-from app.models.tables import Alert, Base, Station, Telemetry, WaterAlertRule
+from app.models.tables import Alert, Base, Station, Telemetry
 from app.services import ingestion
 from app.services.ingestion import ingest_message
-from app.services.stations import is_online
 
 TOPIC = "ngapsense/station/telemetry"
 NOW = datetime(2026, 12, 7, tzinfo=UTC)
@@ -26,31 +25,30 @@ def engine(monkeypatch):
 
 
 def test_ingestion_uses_topic_id_utc_receipt_and_nullable_readings(engine):
-    payload = b'{"device_id":"ignored","timestamp":"ignored","water_level":null,"rain_mm":0,"rain_rate":0}'
+    payload = b'{"device_id":"ignored","timestamp":"ignored","water_level":null,"rain_mm":0,"rain_delta_mm":0,"rain_rate":0}'
     assert ingest_message(engine, TOPIC, payload) is None
     with Session(engine) as db:
         station = db.get_one(Station, "station")
         reading = db.scalars(select(Telemetry)).one()
         assert reading.device_id == "station"
-        assert reading.timestamp.replace(tzinfo=UTC) == station.last_seen_at.replace(tzinfo=UTC) == NOW
-        assert is_online(station, NOW)
+        assert reading.timestamp.replace(tzinfo=UTC) == NOW
         assert reading.water_level is None and reading.rain_mm == 0
-        assert db.scalar(select(WaterAlertRule)) is None
+        assert station.current_level == 0 and reading.rain_delta_mm == 0
 
 
-def test_live_samples_update_seen_and_repeat_without_duplication_of_alerts(engine, monkeypatch):
+def test_repeated_level_stores_all_samples_but_one_alert(engine, monkeypatch):
     from datetime import timedelta
 
     payload = b'{"water_level":46,"rain_mm":0,"rain_rate":0}'
     assert ingest_message(engine, TOPIC, payload, retained=True) is None
-    assert ingest_message(engine, TOPIC, payload).level == "danger"
+    assert ingest_message(engine, TOPIC, payload).level == 3
     received = NOW + timedelta(seconds=5)
     monkeypatch.setattr(ingestion, "datetime", SimpleNamespace(now=lambda tz: received))
     assert ingest_message(engine, TOPIC, payload) is None
     with Session(engine) as db:
-        assert db.get_one(Station, "station").last_seen_at.replace(tzinfo=UTC) == received
+        assert db.get_one(Station, "station").current_level == 3
         assert len(db.scalars(select(Telemetry)).all()) == 2
-        assert db.scalars(select(Alert.level)).all() == ["danger"]
+        assert db.scalars(select(Alert.level)).all() == [3]
 
 
 def test_ignored_topics_and_bad_json_create_no_rows(engine, monkeypatch):
@@ -81,4 +79,4 @@ def test_failed_insert_rolls_back_station_and_next_message_succeeds(engine):
     with Session(engine) as db:
         assert db.scalar(select(Station)) is None
         assert db.scalar(select(Alert)) is None
-    assert ingest_message(engine, TOPIC, b'{"water_level":35}').level == "warning"
+    assert ingest_message(engine, TOPIC, b'{"water_level":35}').level == 2

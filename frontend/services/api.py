@@ -57,12 +57,8 @@ def station_path(device_id: str, resource: str) -> str:
     return f"/stations/{quote(device_id, safe='')}/{resource}"
 
 
-def get_dashboard() -> list[dict]:
+def get_dashboard() -> dict:
     return get_json("/dashboard")
-
-
-def get_alerts() -> list[dict]:
-    return get_json("/alerts")
 
 
 def get_history(device_id: str, start: datetime, end: datetime) -> list[dict]:
@@ -72,16 +68,12 @@ def get_history(device_id: str, start: datetime, end: datetime) -> list[dict]:
     })
 
 
-def send_command(device_id: str, action: str) -> dict:
-    return get_json(station_path(device_id, "command"), method="POST", body={"action": action})
+def send_command(device_id: str, action: str) -> None:
+    get_json(station_path(device_id, "command"), method="POST", body={"action": action})
 
 
 def send_chat(message: str) -> str:
     return get_json("/chat", method="POST", body={"message": message}, timeout=75)["answer"]
-
-
-def get_water_alert(device_id: str) -> dict:
-    return get_json(station_path(device_id, "water-alert"))
 
 
 def save_water_alert(device_id: str, watch_cm: float, warning_cm: float, danger_cm: float) -> dict:

@@ -24,7 +24,6 @@
 #define TOPIC_ROOT      "ngapsense"
 #define TOPIC_TELEMETRY TOPIC_ROOT "/" DEVICE_ID "/telemetry"
 #define TOPIC_CMD       TOPIC_ROOT "/" DEVICE_ID "/cmd"
-#define TOPIC_CMD_ACK   TOPIC_ROOT "/" DEVICE_ID "/cmd/ack"
 
 #define TELEMETRY_INTERVAL_MS 5000UL
 

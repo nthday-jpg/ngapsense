@@ -49,8 +49,7 @@ def test_registration_login_email_and_public_access(accounts, registration_key):
         assert saved.json() == {"email": email}
         assert client.post("/auth/login", json=credentials).json()["email"] == email
     assert client.put("/auth/email", json={"user_id": user_id + 1, "email": ""}).status_code == 404
-    assert client.get("/dashboard").json() == []
-    assert client.get("/alerts").json() == []
+    assert client.get("/dashboard").json() == {"stations": [], "alerts": []}
 
 
 def test_empty_username_is_a_valid_account(accounts, registration_key):

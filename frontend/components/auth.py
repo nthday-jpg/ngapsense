@@ -17,12 +17,8 @@ def submit_auth(registering: bool) -> None:
     password = state.pop("auth_password")
     try:
         if registering:
-            confirmation = state.pop("auth_confirmation")
             registration_key = state.pop("auth_registration_key")
             email = state.pop("auth_email")
-            if password != confirmation:
-                state.auth_error = "Mật khẩu xác nhận không khớp."
-                return
             api.register(username, password, registration_key, email)
             state.auth_view = LOGIN
             state.auth_notice = "Đăng ký thành công. Hãy đăng nhập bằng tài khoản vừa tạo."
@@ -46,7 +42,6 @@ def render_auth() -> None:
         st.text_input("Tên đăng nhập", key="auth_username")
         st.text_input("Mật khẩu", key="auth_password", type="password")
         if registering:
-            st.text_input("Xác nhận mật khẩu", key="auth_confirmation", type="password")
             st.text_input("Mã đăng ký", key="auth_registration_key", type="password")
             st.text_input("Email nhận cảnh báo (không bắt buộc)", key="auth_email")
         st.form_submit_button(REGISTER if registering else LOGIN, on_click=submit_auth, args=(registering,))

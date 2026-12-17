@@ -1,11 +1,11 @@
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 
 
-class AlertLevel(StrEnum):
-    NORMAL = "normal"
-    WATCH = "watch"
-    WARNING = "warning"
-    DANGER = "danger"
+class AlertLevel(IntEnum):
+    NORMAL = 0
+    WATCH = 1
+    WARNING = 2
+    DANGER = 3
 
 
 class CommandAction(StrEnum):
@@ -14,9 +14,3 @@ class CommandAction(StrEnum):
     LED_BLINK = "led_blink"
     BUZZER_BEEP = "buzzer_beep"
     BUZZER_STOP = "buzzer_stop"
-
-
-class CommandResult(StrEnum):
-    SUCCESS = "success"
-    ERROR = "error"
-    TIMEOUT = "timeout"

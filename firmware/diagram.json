@@ -19,7 +19,7 @@
       "left": 430,
       "attrs": {
         "color": "blue",
-        "label": "Rain gauge (1 tip = 0.28 mm)",
+        "label": "Rain gauge (1 tip = 0.2794 mm)",
         "key": "r",
         "bounce": "0"
       }

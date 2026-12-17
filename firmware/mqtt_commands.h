@@ -2,68 +2,24 @@
 #define MQTT_COMMANDS_H
 
 #include <Arduino.h>
-#include <PubSubClient.h>
-#include <string>
 
-// Arduino's prototype pass preserves macro comments. Disable the library's
-// versioned namespace so that pass does not paste comments into identifiers.
-// Keep this include here, after the define, when bundle.py hoists includes.
+// Keep the versioned namespace out of Arduino's generated prototypes.
 #define NLOHMANN_JSON_NAMESPACE_NO_VERSION 1
 # include <json.hpp>
 
-#include "config.h"
 #include "led_control.h"
 #include "buzzer_control.h"
 #include "servo_control.h"
 
-static std::string buzzerCommandId;
+enum class AlertLevel : int { Normal = 0, Watch = 1, Warning = 2, Danger = 3 };
 
-inline void publishCommandAck(PubSubClient &client, const std::string &commandId,
-                              const char *error) {
-  nlohmann::json ack = {{"command_id", commandId},
-                        {"result", *error ? "error" : "success"},
-                        {"error", error}};
-
-  const std::string payload = ack.dump();
-  if (!client.publish(TOPIC_CMD_ACK, payload.c_str(), false)) {
-    Serial.println("MQTT command ACK publish failed");
-  }
-}
-
-inline void publishBuzzerAckIfFinished(PubSubClient &client) {
-  BuzzerState state = getBuzzerState();
-  if (buzzerCommandId.empty() || state == BuzzerState::Playing) {
-    return;
-  }
-
-  publishCommandAck(client, buzzerCommandId,
-                    state == BuzzerState::Stopped ? "" : "buzzer_unavailable");
-  buzzerCommandId.clear();
-}
-
-inline void interruptBuzzerCommand(PubSubClient &client) {
-  publishBuzzerAckIfFinished(client);
-  if (!buzzerCommandId.empty()) {
-    publishCommandAck(client, buzzerCommandId, "buzzer_interrupted");
-    buzzerCommandId.clear();
-  }
-}
-
-inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
-                              unsigned int length) {
+inline void handleMqttCommand(const uint8_t *payload, unsigned int length) {
   nlohmann::json command = nlohmann::json::parse(payload, payload + length, nullptr, false);
   if (!command.is_object()) {
     return;
   }
 
-  const std::string *commandId = command["command_id"].get_ptr<const std::string *>();
-  if (commandId == nullptr || commandId->empty()) {
-    return;
-  }
-
-  // Only exact JSON strings match these actions. A missing field is null.
   const nlohmann::json &action = command["action"];
-  const char *error = "";
   if (action == "led_on") {
     setLedMode(LedMode::On);
   } else if (action == "led_off") {
@@ -71,33 +27,30 @@ inline void handleMqttCommand(PubSubClient &client, const uint8_t *payload,
   } else if (action == "led_blink") {
     setLedMode(LedMode::Blink);
   } else if (action == "buzzer_beep") {
-    interruptBuzzerCommand(client);
-    if (setBuzzerMode(BuzzerMode::OneShot)) {
-      buzzerCommandId = *commandId;
-      return;
-    }
-    error = "buzzer_unavailable";
+    setBuzzerMode(BuzzerMode::OneShot);
   } else if (action == "buzzer_stop") {
-    interruptBuzzerCommand(client);
-    if (!setBuzzerMode(BuzzerMode::Off)) {
-      error = "buzzer_unavailable";
-    }
-  } else if (action == "set_alert_level") {
-    const nlohmann::json &level = command["level"];
-    const bool danger = level == "danger";
-    if (danger || level == "warning" || level == "watch" || level == "normal") {
-      setLedMode(level == "normal" ? LedMode::Off : level == "watch" ? LedMode::On : LedMode::Blink);
-      interruptBuzzerCommand(client);
-      setBuzzerMode(danger ? BuzzerMode::Periodic : BuzzerMode::Off);
-      if (danger) {
+    setBuzzerMode(BuzzerMode::Off);
+  } else if (action == "set_alert_level" && command["level"].is_number_integer()) {
+    switch (command["level"].get<AlertLevel>()) {
+      case AlertLevel::Normal:
+        setLedMode(LedMode::Off);
+        setBuzzerMode(BuzzerMode::Off);
+        break;
+      case AlertLevel::Watch:
+        setLedMode(LedMode::On);
+        setBuzzerMode(BuzzerMode::Off);
+        break;
+      case AlertLevel::Warning:
+        setLedMode(LedMode::Blink);
+        setBuzzerMode(BuzzerMode::Off);
+        break;
+      case AlertLevel::Danger:
+        setLedMode(LedMode::Blink);
+        setBuzzerMode(BuzzerMode::Periodic);
         requestServoOpen();
-      }
+        break;
     }
-    return;
-  } else {
-    error = "invalid_action";
   }
-  publishCommandAck(client, *commandId, error);
 }
 
 #endif

@@ -32,7 +32,7 @@ def load_forecast_model():
 
 
 def station_features(readings: list[dict], end: datetime) -> pd.Series:
-    data = pd.DataFrame(readings, columns=["timestamp", "water_level", "rain_mm", "uptime_ms"])
+    data = pd.DataFrame(readings, columns=["timestamp", "water_level", "rain_delta_mm"])
     data["timestamp"] = pd.to_datetime(data["timestamp"], format="ISO8601", utc=True)
     data = data.set_index("timestamp").sort_index(kind="stable")
     edges = pd.date_range(end=end, periods=13, freq="5min")
@@ -44,17 +44,17 @@ def station_features(readings: list[dict], end: datetime) -> pd.Series:
     for minutes in (5, 15, 30):
         features[f"water_level_lag_{minutes}m"] = levels.iloc[-1 - minutes // 5]
 
-    # rain_mm is a counter. Do not subtract endpoints across a reset or missing samples.
-    rain = data.dropna(subset=["rain_mm"])
+    # Sum measured increments over the same windows bounded by nearby samples.
+    rain = data["rain_delta_mm"].dropna()
     rain = rain.loc[~rain.index.duplicated(keep="last")]
-    gap = rain.index.to_series().diff().gt(TELEMETRY_CHART_GAP)
-    segment = (gap | rain["rain_mm"].diff().lt(0) | rain["uptime_ms"].diff().lt(0)).cumsum()
-    counters = rain["rain_mm"].reindex(edges, method="ffill", tolerance=TELEMETRY_CHART_GAP)
-    segments = segment.reindex(edges, method="ffill", tolerance=TELEMETRY_CHART_GAP)
+    sample_times = rain.index.to_series().reindex(edges, method="ffill", tolerance=TELEMETRY_CHART_GAP)
     for minutes in (5, 15, 60):
         steps = minutes // 5
-        if segments.iloc[-1] == segments.iloc[-1 - steps]:
-            features[f"rainfall_mm_{minutes}m"] = counters.iloc[-1] - counters.iloc[-1 - steps]
+        start, finish = sample_times.iloc[-1 - steps], sample_times.iloc[-1]
+        if pd.notna(start) and pd.notna(finish):
+            window = rain.loc[start:finish]
+            if not window.index.to_series().diff().gt(TELEMETRY_CHART_GAP).any():
+                features[f"rainfall_mm_{minutes}m"] = window.iloc[1:].sum()
     return pd.Series(features, dtype=float)
 
 

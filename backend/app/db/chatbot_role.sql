@@ -12,6 +12,6 @@ END
 $$;
 
 GRANT USAGE ON SCHEMA public TO ngapsense_chatbot;
-GRANT SELECT ON public.stations, public.telemetry, public.alerts, public.water_alert_rules TO ngapsense_chatbot;
+GRANT SELECT ON public.stations, public.telemetry, public.alerts TO ngapsense_chatbot;
 
 COMMIT;

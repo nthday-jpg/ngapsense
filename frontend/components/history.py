@@ -1,12 +1,11 @@
 from datetime import datetime, timedelta
 
-import plotly.graph_objects as go
+import pandas as pd
+import plotly.express as px
 import streamlit as st
-from plotly.subplots import make_subplots
 
 from constants import LOCAL_TIME, TELEMETRY_CHART_GAP
 from services.api import ApiError, get_history
-from utils.rainfall import rainfall_buckets
 
 PRESETS = {
     "15 phút gần nhất": timedelta(minutes=15),
@@ -18,89 +17,64 @@ PRESETS = {
 }
 
 
-def water_trace(readings: list[dict]) -> go.Scatter:
-    dates, values = [], []
-    previous = None
-    for reading in readings:
-        timestamp = datetime.fromisoformat(reading["timestamp"])
-        if previous is not None and timestamp - previous > TELEMETRY_CHART_GAP:
-            dates.append(None)
-            values.append(None)
-        dates.append(timestamp.astimezone(LOCAL_TIME).replace(tzinfo=None))
-        values.append(reading["water_level"])
-        previous = timestamp
-    return go.Scatter(x=dates, y=values, name="Mực nước", mode="lines+markers", connectgaps=False)
-
-
-def plot_readings(readings: list[dict], start: datetime, end: datetime) -> None:
-    has_water = any(row["water_level"] is not None for row in readings)
-    step, totals = rainfall_buckets(readings, start, end)
-    recorded = [total for total in totals if total is not None]
-    if not has_water:
+def plot_readings(readings: list[dict], duration: timedelta) -> None:
+    data = pd.DataFrame(readings)
+    times = pd.to_datetime(data["timestamp"], format="ISO8601", utc=True)
+    data["time"] = times.dt.tz_convert(LOCAL_TIME).dt.tz_localize(None)
+    data["segment"] = data["time"].diff().gt(TELEMETRY_CHART_GAP).cumsum()
+    if data["water_level"].notna().any():
+        water = px.line(data, x="time", y="water_level", line_group="segment", markers=True, labels={
+            "time": "Thời điểm (UTC+7)", "water_level": "Mực nước (cm)",
+        })
+        st.plotly_chart(water, key="water_chart", width="stretch")
+    else:
         st.info("Chưa có số đo mực nước trong khoảng thời gian này.")
-    if not recorded:
-        st.info("Chưa đủ cặp số đo mưa liên tiếp để tính lượng mưa.")
-    if not has_water and not recorded:
-        return
 
-    chart = make_subplots(rows=2 if has_water and recorded else 1, cols=1, shared_xaxes=True)
-    if has_water:
-        chart.add_trace(water_trace(readings), row=1, col=1)
-        chart.update_yaxes(title_text="Mực nước (cm)", row=1, col=1)
-    if recorded:
-        plot_start, plot_end = start.replace(tzinfo=None), end.replace(tzinfo=None)
-        midpoints = [
-            left + (min(left + step, plot_end) - left) / 2
-            for left in (plot_start + i * step for i in range(len(totals)))
-        ]
-        row = 2 if has_water else 1
-        chart.add_trace(go.Bar(x=midpoints, y=totals, name="Lượng mưa"), row=row, col=1)
-        zeroes = [time for time, total in zip(midpoints, totals) if total == 0]
-        if zeroes:
-            chart.add_trace(go.Scatter(
-                x=zeroes, y=[0] * len(zeroes), mode="markers", name="0 mm", cliponaxis=False,
-            ), row=row, col=1)
-        chart.update_yaxes(title_text=f"Mưa / {step // timedelta(minutes=1)} phút (mm)", rangemode="tozero", row=row, col=1)
-        st.markdown(f"**Tổng mưa ghi nhận trong khoảng đang xem: {sum(recorded):.2f} mm**")
-        st.caption("Khoảng trống thiếu cặp số đo hợp lệ. Tổng ghi nhận có thể thấp hơn lượng mưa thực tế.")
-
-    chart.update_xaxes(range=[start.replace(tzinfo=None), end.replace(tzinfo=None)], tickformat="%H:%M:%S\n%d/%m")
-    chart.update_layout(showlegend=False, height=480 if has_water and recorded else 280)
-    st.plotly_chart(chart, key="history_chart", width="stretch")
+    if data["rain_delta_mm"].notna().any():
+        minutes = 1 if duration <= timedelta(hours=1) else 5 if duration <= timedelta(hours=6) else 15
+        rain = (
+            data.set_index("time")["rain_delta_mm"].resample(f"{minutes}min").sum(min_count=1)
+            .rename("rain_mm").reset_index()
+        )
+        chart = px.bar(rain, x="time", y="rain_mm", labels={
+            "time": "Thời điểm (UTC+7)", "rain_mm": f"Mưa / {minutes} phút (mm)",
+        })
+        zero = rain.loc[rain["rain_mm"] == 0, "time"]
+        if not zero.empty:
+            chart.add_scatter(x=zero, y=[0] * len(zero), mode="markers", name="0 mm", showlegend=False)
+        st.caption(f"Tổng mưa ghi nhận {rain['rain_mm'].sum():.2f} mm. Khoảng mất mẫu không có số đo.")
+        st.plotly_chart(chart, key="rain_chart", width="stretch")
+    else:
+        st.info("Chưa có số đo lượng mưa trong khoảng thời gian này.")
 
 
-@st.fragment
 def render_history(device_id: str | None) -> None:
     with st.container(border=True, key="history_panel"):
         st.subheader("Dữ liệu lịch sử", anchor="history")
-        st.caption("Giờ Việt Nam (UTC+7)")
         if device_id is None:
-            st.session_state.pop("history_snapshot", None)
             st.info("Chưa có trạm để xem lịch sử.")
             return
 
         filters, actions = st.columns([2, 1], vertical_alignment="bottom")
         choice = filters.selectbox("Khoảng thời gian", list(PRESETS), index=1, key="history_range")
         refresh = actions.button("Làm mới lịch sử", key="refresh_history", width="stretch")
-        request = (device_id, choice)
-        snapshot = st.session_state.get("history_snapshot")
-        if refresh or snapshot is None or snapshot["request"] != request:
+        selection = (device_id, choice)
+        if refresh or st.session_state.get("history_selection") != selection:
             end = datetime.now(LOCAL_TIME)
             start = end - PRESETS[choice]
             try:
-                readings = get_history(device_id, start, end)
+                st.session_state.history_readings = get_history(device_id, start, end)
             except ApiError as error:
-                snapshot = {"request": request, "error": error.user_message}
-            else:
-                snapshot = {"request": request, "bounds": (start, end), "data": readings, "error": None}
-            st.session_state.history_snapshot = snapshot
+                st.session_state.history_readings = error.user_message
+            st.session_state.history_selection = selection
+            st.session_state.history_bounds = (start, end)
 
-        if snapshot["error"]:
-            st.warning(f"Lịch sử chưa tải được. {snapshot['error']}")
+        readings = st.session_state.history_readings
+        start, end = st.session_state.history_bounds
+        st.caption(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S} (UTC+7)")
+        if isinstance(readings, str):
+            st.warning(f"Lịch sử chưa tải được. {readings}")
+        elif readings:
+            plot_readings(readings, PRESETS[choice])
         else:
-            start, end = snapshot["bounds"]
-            st.caption(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S}")
-            if snapshot["data"]:
-                plot_readings(snapshot["data"], start, end)
-            else:
-                st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")
+            st.info("Trạm chưa có số đo trong khoảng thời gian đã chọn.")

@@ -18,7 +18,7 @@ bool bootPending = true;
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   if (strcmp(topic, TOPIC_CMD) == 0) {
-    handleMqttCommand(mqttClient, payload, length);
+    handleMqttCommand(payload, length);
   }
 }
 
@@ -27,26 +27,24 @@ void setup() {
 
   setupWaterSensor();
   setupRainSensor();
-  setupServoControl();
   setupLed();
   setupBuzzer();
+  setupServoControl();
+  lastTelemetry = millis();
   setupWiFi();
   netClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
   setupMqtt(mqttClient, onMqttMessage);
 }
 
-void publishTelemetry() {
+void publishTelemetry(float rainTotal, float rainDelta, float rainRate) {
   float waterLevel = readWaterLevel();
   bool waterAvailable = waterLevel != WATER_LEVEL_UNAVAILABLE;
-  float rainTotal;
-  float rainRate;
-  readRainSensor(rainTotal, rainRate);
 
   nlohmann::json telemetry = {
       {"water_level", waterAvailable ? nlohmann::json(waterLevel) : nlohmann::json(nullptr)},
       {"rain_mm", rainTotal},
+      {"rain_delta_mm", rainDelta},
       {"rain_rate", rainRate},
-      {"rssi", WiFi.RSSI()},
       {"uptime_ms", millis()},
       {"boot", bootPending && waterAvailable},
   };
@@ -62,18 +60,18 @@ void publishTelemetry() {
 }
 
 void loop() {
-  bool wifiConnected = ensureWiFi();
-  if (wifiConnected && ensureMqtt(mqttClient)) {
-    publishBuzzerAckIfFinished(mqttClient);
-    mqttClient.loop();
-  }
-
   unsigned long now = millis();
   updateLed(now);
-  updateBuzzer(now);
-  if (wifiConnected && mqttClient.connected() && now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
+  if (now - lastTelemetry >= TELEMETRY_INTERVAL_MS) {
     lastTelemetry = now;
-    publishTelemetry();
+    // Advance the rain interval even offline so lost samples stay unobserved.
+    RainReading rain = readRainSensor();
+    if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+      publishTelemetry(rain.totalMm, rain.deltaMm, rain.rateMmH);
+    }
+  }
+  if (ensureWiFi() && ensureMqtt(mqttClient)) {
+    mqttClient.loop();
   }
   delay(10);
 }

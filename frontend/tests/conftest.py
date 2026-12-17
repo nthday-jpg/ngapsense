@@ -11,25 +11,25 @@ FRONTEND = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 7, 6, 10, tzinfo=UTC)
 
 
-def sample(timestamp, water_level=None, rain_mm=None, rain_rate=None):
+def sample(timestamp, water_level=None, rain_mm=None, rain_rate=None, rain_delta_mm=None):
     return {
         "device_id": "station-1",
         "timestamp": f"2026-12-07T{timestamp}Z",
         "water_level": water_level,
         "rain_mm": rain_mm,
         "rain_rate": rain_rate,
-        "rssi": -58,
+        "rain_delta_mm": rain_delta_mm,
         "uptime_ms": 100_000,
     }
 
 
 READINGS = [
-    sample("06:00:06", 10.0, 0.28, 16.8),
-    sample("06:00:11", rain_mm=0.56, rain_rate=16.8),
+    sample("06:00:06", 10.0, 0.28, 16.8, 0.28),
+    sample("06:00:11", rain_mm=0.56, rain_rate=16.8, rain_delta_mm=0.28),
     sample("06:00:16", 11.0),
-    sample("06:00:31", 12.0, 0.56, 16.8),
-    sample("06:00:47", 12.0, 0.56, 16.8),
-    sample("06:01:08", rain_mm=0.0, rain_rate=0.0),
+    sample("06:00:31", 12.0, 0.56, 0.0, 0.0),
+    sample("06:00:47", 12.0, 0.56, 0.0, 0.0),
+    sample("06:01:08", rain_mm=0.0, rain_rate=0.0, rain_delta_mm=0.0),
 ]
 LATEST = sample("06:05:09", 12.0, 0.0, 0.0)
 TEST_USER_ID = 1
@@ -52,18 +52,17 @@ def api(monkeypatch):
 
 @pytest.fixture
 def dashboard_session(api, monkeypatch):
-    from components import dashboard, forecast, history
-    from services import monitoring
+    from components import forecast, history
 
     snapshots = [
-        {"device_id": device, "online": device == "station-1", "last_seen_at": None}
+        {"device_id": device, "online": device == "station-1"}
         for device in ("station-1", "station-2")
     ]
     state = {
         "stations": snapshots, "clock": 100, "history": READINGS, "latest": LATEST,
         "latest_by_device": {},
         "alerts": [], "water_alerts": {}, "http_errors": {}, "transport_errors": set(), "unavailable": False,
-        "commands": [], "command_result": {"result": "success", "error": ""},
+        "commands": [],
         "chat_requests": [], "emails": {"admin": ""},
     }
     requests = []
@@ -74,10 +73,7 @@ def dashboard_session(api, monkeypatch):
             return (NOW + timedelta(seconds=state["clock"] - 100)).astimezone(tz)
 
     monkeypatch.setattr(history, "datetime", Clock)
-    monkeypatch.setattr(dashboard, "datetime", Clock)
     monkeypatch.setattr(forecast, "datetime", Clock)
-    monkeypatch.setattr(monitoring, "datetime", Clock)
-    monkeypatch.setattr(monitoring, "monotonic", lambda: state["clock"])
 
     def respond(request):
         url = urlsplit(str(request.url))
@@ -112,15 +108,16 @@ def dashboard_session(api, monkeypatch):
             assert set(body) == {"email"}
             state["emails"]["admin"] = body["email"]
         elif url.path == "/dashboard":
-            body = []
+            stations = []
             for station in state["stations"]:
                 device_id = station["device_id"]
                 reading = state["latest_by_device"].get(device_id, state["latest"])
-                body.append({"current_level": 0} | station | {
+                defaults = {"watch_cm": 10.0, "warning_cm": 30.0, "danger_cm": 45.0}
+                settings = state["water_alerts"].get(device_id, defaults)
+                stations.append({"current_level": 0} | station | settings | {
                     "reading": reading | {"device_id": device_id} if reading is not None else None,
                 })
-        elif url.path == "/alerts":
-            body = state["alerts"]
+            body = {"stations": stations, "alerts": state["alerts"]}
         elif url.path == "/chat":
             assert request.method == "POST" and timeout == 75
             assert request.headers["content-type"] == "application/json"
@@ -129,17 +126,15 @@ def dashboard_session(api, monkeypatch):
         else:
             device, endpoint = url.path.split("/")[-2:]
             if endpoint == "water-alert":
-                if request.method == "PUT":
-                    state["water_alerts"][device] = json.loads(request.content)
-                defaults = {"watch_cm": 10.0, "warning_cm": 30.0, "danger_cm": 45.0}
-                body = state["water_alerts"].get(device, defaults) | {"current_level": 0}
+                assert request.method == "PUT"
+                body = state["water_alerts"][device] = json.loads(request.content)
             elif endpoint == "command":
                 assert request.method == "POST" and timeout > 3
                 assert request.headers["content-type"] == "application/json"
                 payload = json.loads(request.content)
                 assert set(payload) == {"action"}
                 state["commands"].append((device, payload["action"]))
-                body = {"command_id": "test-command", **state["command_result"]}
+                body = {"status": "sent"}
             elif endpoint == "history":
                 params = parse_qs(url.query)
                 start, end = (datetime.fromisoformat(params[key][0]) for key in ("start", "end"))

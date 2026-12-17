@@ -1,6 +1,7 @@
 """Configuration shared by the backend and its command-line tools."""
 
 import os
+from datetime import timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -8,6 +9,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 
 DEMO_PREFIX = "demo-esp32-"
+ONLINE_WINDOW = timedelta(seconds=15)
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 REGISTRATION_KEY = os.getenv("REGISTRATION_KEY", "")
 MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io")
